@@ -1,21 +1,46 @@
 import { act, render, waitFor } from "@testing-library/react";
-import { expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
+import type * as monaco from "monaco-editor/editor/editor.api.js";
 import CodeEditor from "./CodeEditor";
 // @ts-expect-error Monaco's internal filter has no public type declarations.
 import { fuzzyScore } from "monaco-editor/base/common/filters.js";
 
-const { invoke, mounted, completionProvider } = vi.hoisted(() => ({
+const { invoke, mounted, completionProvider, hoverProvider } = vi.hoisted(() => ({
   invoke: vi.fn(),
   mounted: { callback: undefined as undefined | ((editor: unknown) => void) },
   completionProvider: { dispose: vi.fn(), current: undefined as undefined | { resolveCompletionItem: (item: unknown) => Promise<{ tags?: number[] }>; provideCompletionItems: (model: unknown, position: unknown) => { suggestions: {label: string; insertText: string; filterText?: string}[] }; } },
+  hoverProvider: { current: undefined as monaco.languages.HoverProvider | undefined },
 }));
 const disposable = () => ({ dispose: vi.fn() });
-function mountEditor() {
-  act(() => mounted.callback?.({
-    addCommand: vi.fn(), getModel: () => ({}),
+const initialPosition = { lineNumber: 1, column: 5 };
+function mountEditor(model?: unknown) {
+  let onEdit = () => {};
+  let version = 1;
+  let position = initialPosition;
+  const textModel = model ?? {
+    getVersionId: () => version,
+    getWordUntilPosition: ({ column }: monaco.Position) => ({ startColumn: column, endColumn: column }),
+  };
+  const editor = {
+    addCommand: vi.fn(),
+    addAction: vi.fn((_action: monaco.editor.IActionDescriptor) => disposable()),
+    trigger: vi.fn(),
+    getModel: () => textModel,
+    getPosition: () => position,
     getDomNode: () => document.body, getOption: () => false,
-    onDidChangeModelContent: disposable,
-  }));
+    getValue: vi.fn(() => ""),
+    onDidChangeModelContent: (listener: () => void) => {
+      onEdit = listener;
+      return disposable();
+    },
+  };
+  act(() => mounted.callback?.(editor));
+  return { editor, edit: (source: string, cursor = position) => {
+    version += 1;
+    position = cursor;
+    editor.getValue.mockReturnValue(source);
+    onEdit();
+  } };
 }
 vi.mock("@tauri-apps/api/core", () => ({
   invoke,
@@ -29,16 +54,25 @@ vi.mock("./MonacoEditor", () => ({
 }));
 vi.mock("monaco-editor/editor/editor.api.js", () => ({
   editor: { setModelMarkers: vi.fn(), EditorOption: { readOnly: 1 } },
-  KeyMod: { CtrlCmd: 1 }, KeyCode: { Enter: 1 },
-  Range: class {},
+  KeyMod: { CtrlCmd: 2048 }, KeyCode: { Enter: 3, Period: 89 },
+  Range: class {
+    constructor(
+      readonly startLineNumber: number, readonly startColumn: number,
+      readonly endLineNumber: number, readonly endColumn: number,
+    ) {}
+  },
   languages: {
     CompletionItemTag: { Deprecated: 1 },
     CompletionItemKind: { Struct: 22, Field: 5, Keyword: 17 },
+    CompletionTriggerKind: { Invoke: 0, TriggerCharacter: 1, TriggerForIncompleteCompletions: 2 },
     registerCompletionItemProvider: (_: string, provider: unknown) => {
       completionProvider.current = provider as typeof completionProvider.current;
       return { dispose: completionProvider.dispose };
     },
-    registerHoverProvider: () => ({ dispose: vi.fn() }),
+    registerHoverProvider: (_: string, provider: monaco.languages.HoverProvider) => {
+      hoverProvider.current = provider;
+      return disposable();
+    },
   },
   MarkerSeverity: { Error: 8 },
 }));
@@ -48,6 +82,18 @@ vi.mock("monaco-editor/languages/definitions/sql/register.js", () => ({}));
 vi.mock("monaco-editor/languages/definitions/typescript/register.js", () => ({}));
 vi.mock("monaco-editor/languages/definitions/rust/register.js", () => ({}));
 vi.mock("monaco-editor/editor/editor.worker.js?worker", () => ({ default: class {} }));
+
+test.each(["python", "sql", "plaintext"])("Ctrl+. opens suggestions in %s", (language) => {
+  const view = render(<CodeEditor id="shortcut" language={language} source="" onChange={vi.fn()} onRun={vi.fn()} />);
+  const { editor } = mountEditor();
+  const [action] = editor.addAction.mock.calls[0] ?? [];
+  expect(action?.keybindings).toEqual([2048 | 89]);
+  action.run(editor as unknown as monaco.editor.ICodeEditor);
+  expect(editor.trigger).toHaveBeenCalledWith("keyboard", "editor.action.triggerSuggest", {});
+  const registration = editor.addAction.mock.results[0].value;
+  view.unmount();
+  expect(registration.dispose).toHaveBeenCalledOnce();
+});
 
 test("prepares the latest TypeScript snapshot and starts the language server", async () => {
   invoke.mockClear();
@@ -218,6 +264,320 @@ test("reports editor readiness before starting intelligence and preserves resolv
   expect(resolved.tags).toEqual([1]);
 });
 
+const COMPLETION_URI = "file:///script.py";
+const activeToken: monaco.CancellationToken = {
+  isCancellationRequested: false,
+  onCancellationRequested: disposable,
+};
+
+function mountCompletionEditor() {
+  const diagnostics = vi.fn();
+  const props = { id: "completion", source: "obj.", onChange: vi.fn(), onRun: vi.fn(), onDiagnostics: diagnostics };
+  const view = render(<CodeEditor {...props} />);
+  const mounted = mountEditor();
+  const provider = completionProvider.current as unknown as monaco.languages.CompletionItemProvider;
+  const model = mounted.editor.getModel() as monaco.editor.ITextModel;
+  return {
+    ...mounted,
+    diagnostics,
+    restart: () => view.rerender(<CodeEditor {...props} toolchainVersion={1} />),
+    ready: () => waitFor(() => expect(diagnostics).toHaveBeenLastCalledWith(
+      expect.objectContaining({ message: "Checking types…" }),
+    )),
+    complete: (context: monaco.languages.CompletionContext = { triggerKind: 0 }, token = activeToken) =>
+      provider.provideCompletionItems(
+        model,
+        mounted.editor.getPosition() as monaco.Position,
+        context,
+        token,
+      ),
+    hover: () => hoverProvider.current!.provideHover(model, initialPosition as monaco.Position, activeToken),
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (result: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+afterEach(() => vi.useRealTimers());
+
+test.each([
+  [{ triggerKind: 0 }, { triggerKind: 1 }],
+  [{ triggerKind: 1, triggerCharacter: "." }, { triggerKind: 2, triggerCharacter: "." }],
+  [{ triggerKind: 2 }, { triggerKind: 3 }],
+] as const)("translates Monaco completion context %o to LSP context %o", async (context, expected) => {
+  invoke.mockReset();
+  invoke.mockImplementation(async (command) =>
+    command === "start_language_server" ? { uri: COMPLETION_URI } : { items: [], isIncomplete: false },
+  );
+  const { ready, complete } = mountCompletionEditor();
+  await ready();
+  expect(await complete(context)).toEqual({ suggestions: [], incomplete: false });
+  expect(invoke).toHaveBeenCalledWith("request_language_server", {
+    scriptId: "completion",
+    method: "textDocument/completion",
+    params: {
+      textDocument: { uri: COMPLETION_URI },
+      position: { line: 0, character: 4 },
+      context: expected,
+    },
+  });
+});
+
+test("returns completions requested before language server startup finishes", async () => {
+  invoke.mockReset();
+  const startup = deferred<{ uri: string }>();
+  invoke.mockImplementation(async (command) => {
+    if (command === "start_language_server") return startup.promise;
+    if (command === "request_language_server") return [{ label: "member" }];
+  });
+  const { complete, edit } = mountCompletionEditor();
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_language_server", expect.anything()));
+  vi.useFakeTimers();
+  const result = complete();
+  edit("obj.member", { lineNumber: 1, column: 11 });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(invoke).not.toHaveBeenCalledWith("request_language_server", expect.anything());
+  startup.resolve({ uri: COMPLETION_URI });
+  expect(await result).toMatchObject({
+    suggestions: [{ label: "member", range: { startLineNumber: 1, startColumn: 11 } }],
+  });
+  expect(invoke).toHaveBeenCalledWith("change_language_server", { scriptId: "completion", source: "obj.member" });
+  expect(invoke).toHaveBeenCalledWith("request_language_server", expect.objectContaining({
+    params: expect.objectContaining({ position: { line: 0, character: 10 } }),
+  }));
+});
+
+test("returns immediately after language server startup fails", async () => {
+  invoke.mockReset();
+  invoke.mockImplementation(async (command) => {
+    if (command === "start_language_server") throw new Error("toolchain missing");
+  });
+  const { complete, diagnostics } = mountCompletionEditor();
+  await waitFor(() => expect(diagnostics).toHaveBeenLastCalledWith(expect.objectContaining({
+    message: expect.stringContaining("toolchain missing"),
+  })));
+  vi.useFakeTimers();
+  const settled = vi.fn();
+  void Promise.resolve(complete()).then(settled);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(settled).toHaveBeenCalledWith({ suggestions: [] });
+  expect(invoke).not.toHaveBeenCalledWith("request_language_server", expect.anything());
+});
+
+test("settles pending completions when the language server effect restarts", async () => {
+  invoke.mockReset();
+  const original = deferred<{ uri: string }>();
+  const replacement = deferred<{ uri: string }>();
+  const start = vi.fn().mockReturnValueOnce(original.promise).mockReturnValueOnce(replacement.promise);
+  invoke.mockImplementation(async (command) => {
+    if (command === "start_language_server") return start();
+    if (command === "request_language_server") return [{ label: "member" }];
+  });
+  const { complete, ready, restart } = mountCompletionEditor();
+  await waitFor(() => expect(start).toHaveBeenCalledOnce());
+  const settled = vi.fn();
+  void Promise.resolve(complete()).then(settled);
+  restart();
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+  expect(settled).toHaveBeenCalledWith({ suggestions: [] });
+  original.resolve({ uri: "file:///stale.py" });
+  replacement.resolve({ uri: COMPLETION_URI });
+  await ready();
+  expect(invoke).not.toHaveBeenCalledWith("request_language_server", expect.anything());
+  expect(await complete()).toMatchObject({ suggestions: [{ label: "member" }] });
+});
+
+test("ends the startup wait at the safety cap", async () => {
+  invoke.mockReset();
+  const startup = deferred<{ uri: string }>();
+  invoke.mockImplementation(async (command) =>
+    command === "start_language_server" ? startup.promise : undefined,
+  );
+  const { complete } = mountCompletionEditor();
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_language_server", expect.anything()));
+  vi.useFakeTimers();
+  const result = complete();
+  await vi.runOnlyPendingTimersAsync();
+  expect(await result).toEqual({ suggestions: [] });
+  expect(invoke).not.toHaveBeenCalledWith("request_language_server", expect.anything());
+});
+
+test("cancels a completion waiting for startup", async () => {
+  invoke.mockReset();
+  const startup = deferred<{ uri: string }>();
+  invoke.mockImplementation(async (command) =>
+    command === "start_language_server" ? startup.promise : undefined,
+  );
+  const { complete, ready } = mountCompletionEditor();
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_language_server", expect.anything()));
+  let cancel = () => {};
+  const listener = disposable();
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested: (callback: () => void) => {
+      cancel = () => {
+        token.isCancellationRequested = true;
+        callback();
+      };
+      return listener;
+    },
+  };
+  const result = complete({ triggerKind: 0 }, token);
+  cancel();
+  expect(listener.dispose).toHaveBeenCalledOnce();
+  expect(await result).toEqual({ suggestions: [] });
+  startup.resolve({ uri: COMPLETION_URI });
+  await ready();
+  expect(invoke).not.toHaveBeenCalledWith("request_language_server", expect.anything());
+});
+
+test("retries a null reply after an edit at the current cursor", async () => {
+  invoke.mockReset();
+  const firstReply = deferred<null>();
+  const request = vi.fn().mockReturnValueOnce(firstReply.promise).mockReturnValueOnce([{ label: "member" }]);
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "request_language_server") return request(args.params.position);
+  });
+  const { ready, edit, complete } = mountCompletionEditor();
+  await ready();
+  const result = complete();
+  await waitFor(() => expect(request).toHaveBeenCalledWith({ line: 0, character: 4 }));
+  edit("obj.me", { lineNumber: 1, column: 7 });
+  firstReply.resolve(null);
+  expect(await result).toMatchObject({
+    suggestions: [{ label: "member", range: { startLineNumber: 1, startColumn: 7 } }],
+  });
+  expect(request.mock.calls).toEqual([[{ line: 0, character: 4 }], [{ line: 0, character: 6 }]]);
+  expect(invoke.mock.calls.slice(-2)).toEqual([
+    ["change_language_server", { scriptId: "completion", source: "obj.me" }],
+    ["request_language_server", expect.objectContaining({
+      params: expect.objectContaining({ position: { line: 0, character: 6 } }),
+    })],
+  ]);
+});
+
+test("stops after two retries if edits keep superseding the replies", async () => {
+  invoke.mockReset();
+  const request = vi.fn();
+  invoke.mockImplementation(async (command) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "request_language_server") return request();
+  });
+  const { ready, edit, complete } = mountCompletionEditor();
+  await ready();
+  request.mockImplementation(() => {
+    edit(`obj.${"m".repeat(request.mock.calls.length)}`);
+    return null;
+  });
+  expect(await complete()).toEqual({ suggestions: [] });
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+test("bounds re-flushes when every flush is superseded by another edit", async () => {
+  invoke.mockReset();
+  const changes = vi.fn();
+  invoke.mockImplementation(async (command) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "change_language_server") return changes();
+    if (command === "request_language_server") return [{ label: "member" }];
+  });
+  const { ready, edit, complete } = mountCompletionEditor();
+  await ready();
+  edit("obj.");
+  changes.mockImplementation(() => edit(`obj.${"m".repeat(changes.mock.calls.length)}`));
+  expect(await complete()).toEqual({ suggestions: [] });
+  expect(changes).toHaveBeenCalledTimes(3);
+  expect(invoke).not.toHaveBeenCalledWith("request_language_server", expect.anything());
+});
+
+test("does not request completions when an edit moved the cursor to another line", async () => {
+  invoke.mockReset();
+  const request = vi.fn().mockReturnValueOnce(null);
+  invoke.mockImplementation(async (command) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "request_language_server") return request();
+  });
+  const { ready, edit, complete } = mountCompletionEditor();
+  await ready();
+  const result = complete();
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+  edit("obj.\nnext", { lineNumber: 2, column: 5 });
+  expect(await result).toEqual({ suggestions: [] });
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+test.each(["null", "rejected"])("does not retry a %s reply for an unchanged document", async (reply) => {
+  invoke.mockReset();
+  invoke.mockImplementation(async (command) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "request_language_server") {
+      if (reply === "rejected") throw new Error("request failed");
+      return null;
+    }
+  });
+  const { ready, complete } = mountCompletionEditor();
+  await ready();
+  const firstResult = await complete();
+  expect(firstResult).toEqual({ suggestions: [] });
+  expect(invoke.mock.calls.filter(([command]) => command === "request_language_server")).toHaveLength(1);
+  expect(await complete()).not.toBe(firstResult);
+});
+
+test("requests completion and hover even when document sync fails", async () => {
+  invoke.mockReset();
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "change_language_server") throw new Error("document sync failed");
+    if (command === "request_language_server") {
+      return args.method === "textDocument/hover"
+        ? { contents: "member docs" }
+        : [{ label: "member" }];
+    }
+  });
+  const { ready, edit, complete, hover } = mountCompletionEditor();
+  await ready();
+  edit("obj.me");
+  expect(await complete()).toMatchObject({ suggestions: [{ label: "member" }] });
+  expect(await hover()).toEqual({ contents: [{ value: "member docs" }] });
+  expect(invoke.mock.calls.slice(-4).map(([command]) => command)).toEqual([
+    "change_language_server", "request_language_server",
+    "change_language_server", "request_language_server",
+  ]);
+});
+
+test("flushes edits in order and refreshes the cursor when the document changes during a flush", async () => {
+  invoke.mockReset();
+  const firstChange = deferred<void>();
+  const changes = vi.fn((source: string) => source === "obj" ? firstChange.promise : undefined);
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "change_language_server") return changes(args.source);
+    if (command === "request_language_server") return [{ label: "member" }];
+  });
+  const { ready, edit, complete } = mountCompletionEditor();
+  await ready();
+  vi.useFakeTimers();
+  edit("obj");
+  await vi.advanceTimersByTimeAsync(120);
+  expect(changes.mock.calls).toEqual([["obj"]]);
+  edit("obj.");
+  const result = complete({ triggerKind: 1, triggerCharacter: "." });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(changes.mock.calls).toEqual([["obj"]]);
+  expect(invoke).not.toHaveBeenCalledWith("request_language_server", expect.anything());
+  edit("obj.m", { lineNumber: 1, column: 6 });
+  firstChange.resolve();
+  expect(await result).toMatchObject({ suggestions: [{ label: "member" }] });
+  expect(changes.mock.calls).toEqual([["obj"], ["obj."], ["obj.m"]]);
+  expect(invoke).toHaveBeenCalledWith("request_language_server", expect.objectContaining({
+    params: expect.objectContaining({ position: { line: 0, character: 5 } }),
+  }));
+});
+
 
 test("SQL provider reads live snapshots locally, isolates its model, and disposes on unmount", () => {
   invoke.mockClear();
@@ -226,7 +586,7 @@ test("SQL provider reads live snapshots locally, isolates its model, and dispose
   const schema = { kind: "sqlite" as const, tables: [{ schema: "main", name: "users", columns: [{name:"email",dataType:"TEXT",references:[]}]}] };
   const view = render(<CodeEditor {...props} sqlSchema={schema} />);
   const model = { getValue: () => props.source, getOffsetAt: () => 9, getPositionAt: (offset: number) => ({lineNumber:1,column:offset+1}) };
-  act(() => mounted.callback?.({ addCommand: vi.fn(), getModel: () => model, getDomNode: () => document.body, getOption: () => false }));
+  mountEditor(model);
   const provider = completionProvider.current!;
   expect(provider.provideCompletionItems(model, {} as never).suggestions.map((s) => s.label)).toEqual(["email"]);
   expect(provider.provideCompletionItems({}, {} as never).suggestions).toEqual([]);
@@ -254,10 +614,7 @@ test.each(['"', '[', '`'])("SQL quoted suggestions survive Monaco's real filter 
     getOffsetAt: () => offset,
     getPositionAt: (offset: number) => ({ lineNumber: 1, column: offset + 1 }),
   };
-  act(() => mounted.callback?.({
-    addCommand: vi.fn(), getModel: () => model,
-    getDomNode: () => document.body, getOption: () => false,
-  }));
+  mountEditor(model);
   // Use Monaco's production matcher; the editor shell alone is mocked.
   const score = (pattern: string, word: string) => fuzzyScore(
     pattern, pattern.toLowerCase(), 0, word, word.toLowerCase(), 0,

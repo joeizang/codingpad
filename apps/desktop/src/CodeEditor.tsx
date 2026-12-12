@@ -97,9 +97,26 @@ const EMPTY_DIAGNOSTICS: CompileDiagnostic[] = [];
 
 const COMPLETION_TRIGGERS = [".", "'", '"', "/", "`", "@", "<"];
 
+const COMPLETION_READY_TIMEOUT = 30_000;
+const MAX_COMPLETION_ATTEMPTS = 3;
+
+type LspState = "starting" | "ready" | "failed" | "unsupported";
+type LspEndpoint = { id: string; uri: string; change: Promise<void> };
+
 type MonacoCompletionItem = monaco.languages.CompletionItem & {
   data?: unknown;
 };
+
+function lspCompletionContext(context: monaco.languages.CompletionContext) {
+  switch (context.triggerKind) {
+    case monaco.languages.CompletionTriggerKind.TriggerCharacter:
+      return { triggerKind: 2, triggerCharacter: context.triggerCharacter };
+    case monaco.languages.CompletionTriggerKind.TriggerForIncompleteCompletions:
+      return { triggerKind: 3 };
+    default:
+      return { triggerKind: 1 };
+  }
+}
 
 function toRange(range: LspRange): monaco.Range {
   return new monaco.Range(
@@ -198,7 +215,9 @@ export default function CodeEditor({
   const [interactive, setInteractive] = useState(false);
   const connectionKey = parseHeader(source)?.settings.connection ?? "";
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
-  const lsp = useRef<{ id: string; uri: string; ready: boolean } | null>(null);
+  const lsp = useRef<LspEndpoint | null>(null);
+  const lspState = useRef<LspState>("unsupported");
+  const completionWaiters = useRef(new Set<(endpoint: LspEndpoint | null) => void>());
   const pendingDiagnostics = useRef<LspDiagnostic[] | null>(null);
   const pendingChange = useRef<string | null>(null);
   const changeTimer = useRef<number | null>(null);
@@ -212,19 +231,45 @@ export default function CodeEditor({
 
   onDiagnosticsRef.current = onDiagnostics;
 
-  const flushChange = async () => {
+  const waitForLanguageServer = (token: monaco.CancellationToken) => {
+    if (token.isCancellationRequested) return Promise.resolve(null);
+    if (lspState.current !== "starting") return Promise.resolve(lsp.current);
+    return new Promise<LspEndpoint | null>((resolve) => {
+      const finish = (endpoint: LspEndpoint | null) => {
+        window.clearTimeout(timer);
+        cancellation.dispose();
+        completionWaiters.current.delete(finish);
+        resolve(endpoint);
+      };
+      const timer = window.setTimeout(() => finish(null), COMPLETION_READY_TIMEOUT);
+      const cancellation = token.onCancellationRequested(() => finish(null));
+      completionWaiters.current.add(finish);
+    });
+  };
+
+  const flushChange = () => {
     if (changeTimer.current !== null) {
       window.clearTimeout(changeTimer.current);
       changeTimer.current = null;
     }
     const value = pendingChange.current;
     const endpoint = lsp.current;
-    if (value === null || !endpoint?.ready) return;
+    if (!endpoint || value === null) return endpoint?.change;
     pendingChange.current = null;
-    await invoke("change_language_server", {
-      scriptId: endpoint.id,
-      source: value,
-    }).catch(() => {});
+    // A debounce callback may already be sending a change. Queue newer
+    // snapshots behind it, and let requests await the last queued snapshot.
+    const change = endpoint.change.then(async () => {
+      if (lsp.current !== endpoint) return;
+      try {
+        await invoke("change_language_server", { scriptId: endpoint.id, source: value });
+      } catch {
+        if (lsp.current === endpoint && endpoint.change === change && pendingChange.current === null) {
+          pendingChange.current = value;
+        }
+      }
+    });
+    endpoint.change = change;
+    return change;
   };
 
   const [dependencyKey, setDependencyKey] = useState(() =>
@@ -350,6 +395,7 @@ export default function CodeEditor({
   }, [id, source, language, interactive]);
 
   useEffect(() => {
+    lspState.current = "unsupported";
     // Let the editor paint before starting the background language server.
     if (!interactive) return;
     if (!supportsCodeIntelligence(language)) {
@@ -376,6 +422,7 @@ export default function CodeEditor({
     rustDiagnostics.current = null;
     pendingDiagnostics.current = null;
     lsp.current = null;
+    lspState.current = "starting";
 
     const channel = new Channel<LspEvent>();
     channel.onmessage = (event) => {
@@ -406,8 +453,12 @@ export default function CodeEditor({
         });
       })
       .then((result) => {
-        if (!result || stopped || current !== generation.current) return;
-        lsp.current = { id, uri: result.uri, ready: true };
+        if (stopped || current !== generation.current) return;
+        if (!result) throw new Error("Language server returned no document");
+        const endpoint = { id, uri: result.uri, change: Promise.resolve() };
+        lsp.current = endpoint;
+        lspState.current = "ready";
+        for (const finish of completionWaiters.current) finish(endpoint);
         if (!seenDiagnostics.current) {
           onDiagnosticsRef.current?.({
             errors: 0,
@@ -419,6 +470,9 @@ export default function CodeEditor({
       })
       .catch((error) => {
         if (stopped || current !== generation.current) return;
+        lsp.current = null;
+        lspState.current = "failed";
+        for (const finish of completionWaiters.current) finish(null);
         onDiagnosticsRef.current?.({
           errors: 0,
           warnings: 0,
@@ -429,6 +483,8 @@ export default function CodeEditor({
     return () => {
       stopped = true;
       lsp.current = null;
+      lspState.current = "unsupported";
+      for (const finish of completionWaiters.current) finish(null);
       if (changeTimer.current !== null) {
         window.clearTimeout(changeTimer.current);
         changeTimer.current = null;
@@ -466,6 +522,7 @@ export default function CodeEditor({
       value={source}
       onChange={(value) => onChange(value ?? "")}
       onMount={(editor) => {
+        cleanup.current?.();
         editorRef.current = editor;
         const position = editor.getPosition?.();
         if (position) onCursorRef.current?.(position.lineNumber, position.column);
@@ -491,6 +548,14 @@ export default function CodeEditor({
           }));
         };
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, onRun);
+        const suggest = editor.addAction({
+          id: "codingpad.triggerSuggest",
+          label: "Trigger Suggestions",
+          keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Period],
+          keybindingContext: "editorTextFocus",
+          run: (editor) => editor.trigger("keyboard", "editor.action.triggerSuggest", {}),
+        });
+        cleanup.current = () => suggest.dispose();
         if (language === "sql") {
           const completion = monaco.languages.registerCompletionItemProvider("sql", {
             triggerCharacters: ["."],
@@ -514,7 +579,10 @@ export default function CodeEditor({
               };
             },
           });
-          cleanup.current = () => completion.dispose();
+          cleanup.current = () => {
+            suggest.dispose();
+            completion.dispose();
+          };
         }
         if (language === "csharp" || language === "rust") applyCompileDiagnostics();
         if (!supportsCodeIntelligence(language)) {
@@ -548,42 +616,57 @@ export default function CodeEditor({
           language,
           {
             triggerCharacters: language === "rust" ? [".", ":"] : COMPLETION_TRIGGERS,
-            provideCompletionItems: async (model, position) => {
-              const endpoint = lsp.current;
+            provideCompletionItems: async (model, position, context, token) => {
+              if (model !== editor.getModel()) return { suggestions: [] };
+              const initialVersion = model.getVersionId();
+              const endpoint = await waitForLanguageServer(token);
               if (!endpoint) return { suggestions: [] };
-              await flushChange();
-              const result = await invoke<
-                LspCompletionList | LspCompletionItem[]
-              >("request_language_server", {
-                scriptId: endpoint.id,
-                method: "textDocument/completion",
-                params: {
-                  textDocument: { uri: endpoint.uri },
-                  position: {
-                    line: position.lineNumber - 1,
-                    character: position.column - 1,
+              const isCurrent = () =>
+                !token.isCancellationRequested && lsp.current === endpoint &&
+                editorRef.current === editor && editor.getModel() === model;
+              const lspContext = lspCompletionContext(context);
+              // Each pass (a re-flush after an edit, or a superseded request) uses an attempt.
+              for (let attempts = 0; attempts < MAX_COMPLETION_ATTEMPTS && isCurrent(); attempts += 1) {
+                const version = model.getVersionId();
+                await flushChange();
+                if (!isCurrent()) break;
+                // An edit may have arrived while a queued snapshot was being sent.
+                if (model.getVersionId() !== version) continue;
+                const cursor = version === initialVersion ? position : editor.getPosition();
+                // Monaco drops items whose range starts on another line than the request.
+                if (!cursor || cursor.lineNumber !== position.lineNumber) break;
+                const word = model.getWordUntilPosition(cursor);
+                const fallback = new monaco.Range(
+                  cursor.lineNumber,
+                  word.startColumn,
+                  cursor.lineNumber,
+                  word.endColumn,
+                );
+                const result = await invoke<
+                  LspCompletionList | LspCompletionItem[] | null
+                >("request_language_server", {
+                  scriptId: endpoint.id,
+                  method: "textDocument/completion",
+                  params: {
+                    textDocument: { uri: endpoint.uri },
+                    position: {
+                      line: cursor.lineNumber - 1,
+                      character: cursor.column - 1,
+                    },
+                    context: lspContext,
                   },
-                  context: { triggerKind: 1 },
-                },
-              }).catch(() => null);
-              if (!result) return { suggestions: [] };
-              const items = Array.isArray(result)
-                ? result
-                : (result.items ?? []);
-              const incomplete = !Array.isArray(result) && !!result.isIncomplete;
-              const word = model.getWordUntilPosition(position);
-              const fallback = new monaco.Range(
-                position.lineNumber,
-                word.startColumn,
-                position.lineNumber,
-                word.endColumn,
-              );
-              return {
-                suggestions: items.map((item) =>
-                  toCompletionItem(item, fallback),
-                ),
-                incomplete,
-              };
+                }).catch(() => undefined);
+                if (!isCurrent()) break;
+                // The proxy can return null when an edit supersedes a request.
+                if (result === null && model.getVersionId() !== version) continue;
+                if (!result) break;
+                const items = Array.isArray(result) ? result : (result.items ?? []);
+                return {
+                  suggestions: items.map((item) => toCompletionItem(item, fallback)),
+                  incomplete: items.length > 0 && !Array.isArray(result) && !!result.isIncomplete,
+                };
+              }
+              return { suggestions: [] };
             },
             resolveCompletionItem: async (item) => {
               const endpoint = lsp.current;
@@ -617,10 +700,12 @@ export default function CodeEditor({
         );
 
         const hover = monaco.languages.registerHoverProvider(language, {
-          provideHover: async (_model, position) => {
+          provideHover: async (model, position) => {
             const endpoint = lsp.current;
-            if (!endpoint) return null;
+            if (!endpoint || model !== editor.getModel()) return null;
+            const version = model.getVersionId();
             await flushChange();
+            if (lsp.current !== endpoint || model !== editor.getModel() || model.getVersionId() !== version) return null;
             const result = await invoke<LspHover | null>(
               "request_language_server",
               {
@@ -636,13 +721,13 @@ export default function CodeEditor({
               },
             ).catch(() => null);
             const contents = hoverMarkdown(result);
-            if (!contents) return null;
+            if (!contents || lsp.current !== endpoint) return null;
             return { contents: [{ value: contents }] };
           },
         });
 
-        cleanup.current?.();
         cleanup.current = () => {
+          suggest.dispose();
           change.dispose();
           completion.dispose();
           hover.dispose();

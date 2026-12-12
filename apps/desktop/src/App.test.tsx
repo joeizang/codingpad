@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App from "./App";
@@ -80,8 +81,16 @@ beforeEach(() => {
   localStorage.clear();
 });
 
-test("the sidebar toggle hides and restores the same sidebar", () => {
-  invoke.mockResolvedValue(undefined);
+test("hiding the sidebar moves focus to the toggle and preserves the expanded library tree", async () => {
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "load_library_settings")
+      return { libraryPath: "/library", pinnedFolders: [] };
+    if (command === "list_folder")
+      return args.path === "/library"
+        ? [{ name: "sub", path: "/library/sub", isDir: true }]
+        : [{ name: "x.py", path: "/library/sub/x.py", isDir: false }];
+    return undefined;
+  });
   render(<App />);
 
   const sidebar = screen.getByRole("complementary", { name: "Library" });
@@ -90,53 +99,61 @@ test("the sidebar toggle hides and restores the same sidebar", () => {
   expect(sidebar.id).not.toBe("");
   expect(toggle).toHaveAttribute("aria-expanded", "true");
 
-  fireEvent.click(toggle);
+  fireEvent.click(await within(sidebar).findByRole("button", { name: /sub/ }));
+  const file = await within(sidebar).findByRole("button", { name: "x.py" });
+  const folderCalls = () =>
+    invoke.mock.calls.filter(([command]) => command === "list_folder");
+  expect(folderCalls()).toHaveLength(2);
+  file.focus();
+  expect(file).toHaveFocus();
+  fireEvent.keyDown(file, { key: "b", ctrlKey: true });
+  expect(toggle).toHaveFocus();
   expect(toggle).toHaveAccessibleName("Show sidebar");
   expect(toggle).toHaveAttribute("aria-expanded", "false");
   expect(sidebar).toBeInTheDocument();
-  expect(sidebar).not.toBeVisible();
+  expect(sidebar).toHaveAttribute("hidden");
+  expect(file).not.toBeVisible();
 
   fireEvent.click(toggle);
   expect(toggle).toHaveAccessibleName("Hide sidebar");
   expect(toggle).toHaveAttribute("aria-expanded", "true");
   expect(sidebar).toBeVisible();
+  expect(file).toBeVisible();
+  expect(folderCalls()).toHaveLength(2);
 });
 
-test("the sidebar shortcut is captured from the focused Monaco editor", async () => {
+test("the sidebar shortcut bubbles from the focused editor", () => {
   invoke.mockResolvedValue(undefined);
-  vi.stubGlobal("matchMedia", (media: string) => ({
-    media,
-    matches: false,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    addListener: vi.fn(),
-    removeListener: vi.fn(),
-  }));
-  const monaco = await import("monaco-editor/editor/editor.api.js");
-  await import("./monacoFeatures");
   render(<App />);
-  const host = document.createElement("div");
-  screen.getByRole("region", { name: "Python editor" }).append(host);
-  const editor = monaco.editor.create(host, {
-    value: "print(1)",
-    ariaContainerElement: host,
-  });
-  const editorKeyDown = vi.fn((event: { stopPropagation(): void }) => event.stopPropagation());
-  editor.onKeyDown(editorKeyDown);
+  const pane = screen.getByRole("region", { name: "Python editor" });
+  const editor = within(pane).getByLabelText("Code");
+  const editorKeyDown = vi.fn();
+  editor.addEventListener("keydown", editorKeyDown);
+  editor.focus();
 
-  try {
-    editor.focus();
-    const focused = document.activeElement;
-    expect(host.contains(focused)).toBe(true);
-    if (!focused) throw new Error("Monaco did not focus its input");
-    expect(fireEvent.keyDown(focused, { key: "b", ctrlKey: true })).toBe(false);
-    expect(screen.getByRole("button", { name: "Show sidebar" })).toBeInTheDocument();
-    expect(fireEvent.keyDown(focused, { key: "b", metaKey: true })).toBe(false);
-    expect(screen.getByRole("button", { name: "Hide sidebar" })).toBeInTheDocument();
-    expect(editorKeyDown).not.toHaveBeenCalled();
-  } finally {
-    editor.dispose();
-  }
+  expect(fireEvent.keyDown(editor, { key: "b", ctrlKey: true })).toBe(false);
+  expect(screen.getByRole("button", { name: "Show sidebar" })).toBeInTheDocument();
+  expect(fireEvent.keyDown(editor, { key: "b", metaKey: true })).toBe(false);
+  expect(screen.getByRole("button", { name: "Hide sidebar" })).toBeInTheDocument();
+  expect(editorKeyDown).toHaveBeenCalledTimes(2);
+  expect(editor).toHaveFocus();
+});
+
+test("the sidebar shortcut is ignored while a modal is open", async () => {
+  invoke.mockResolvedValue([]);
+  render(<App />);
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  const modal = screen.getByRole("dialog", { name: "Connections" });
+  const close = within(modal).getByRole("button", { name: "Close connections" });
+  close.focus();
+
+  expect(fireEvent.keyDown(close, { key: "b", ctrlKey: true })).toBe(true);
+  expect(screen.getByRole("button", { name: "Hide sidebar" })).toBeInTheDocument();
+  await act(async () => {
+    fireEvent.click(close);
+  });
+  expect(fireEvent.keyDown(window, { key: "b", ctrlKey: true })).toBe(false);
+  expect(screen.getByRole("button", { name: "Show sidebar" })).toBeInTheDocument();
 });
 
 test("the sidebar preference is restored after remounting", () => {
@@ -149,8 +166,7 @@ test("the sidebar preference is restored after remounting", () => {
   render(<App />);
   const toggle = screen.getByRole("button", { name: "Show sidebar" });
   expect(toggle).toHaveAttribute("aria-expanded", "false");
-  expect(screen.queryByRole("complementary", { name: "Library" }))
-    .not.toBeInTheDocument();
+  expect(screen.getByRole("complementary", { hidden: true })).toHaveAttribute("hidden");
 });
 
 test("the sidebar toggle works when storage reads and writes throw", () => {
@@ -171,8 +187,10 @@ test("the sidebar toggle works when storage reads and writes throw", () => {
   expect(setItem).toHaveBeenCalledWith("codingpad.sidebarCollapsed", "true");
 });
 
-test("a narrow window starts with the sidebar hidden and can explicitly show it", () => {
+test("a narrow window starts hidden and keeps sidebar changes for the session", () => {
   invoke.mockResolvedValue(undefined);
+  localStorage.setItem("codingpad.sidebarCollapsed", "false");
+  const setItem = vi.spyOn(Storage.prototype, "setItem");
   const query = Object.assign(new EventTarget(), { matches: true });
   vi.stubGlobal("matchMedia", () => query);
   const app = render(<App />);
@@ -185,18 +203,26 @@ test("a narrow window starts with the sidebar hidden and can explicitly show it"
     query.dispatchEvent(Object.assign(new Event("change"), { matches: false }));
   });
   expect(toggle).toHaveAccessibleName("Hide sidebar");
+  const connections = screen.getByRole("button", { name: "Connections" });
+  connections.focus();
   act(() => {
     query.matches = true;
     query.dispatchEvent(Object.assign(new Event("change"), { matches: true }));
   });
   expect(toggle).toHaveAccessibleName("Show sidebar");
+  expect(toggle).toHaveFocus();
 
   fireEvent.click(toggle);
   expect(screen.getByRole("complementary", { name: "Library" })).toBeVisible();
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAccessibleName("Show sidebar");
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAccessibleName("Hide sidebar");
+  expect(setItem).not.toHaveBeenCalled();
   app.unmount();
 
   render(<App />);
-  expect(screen.getByRole("button", { name: "Hide sidebar" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Show sidebar" })).toBeInTheDocument();
 });
 
 /** Opens the new-script panel and creates a script in `language`. */

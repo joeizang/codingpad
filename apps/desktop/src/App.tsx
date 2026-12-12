@@ -285,14 +285,27 @@ export default function App() {
   );
   const [narrowSidebarQuery] = useState(() => window.matchMedia?.("(max-width: 640px)"));
   const [isNarrow, setIsNarrow] = useState(() => narrowSidebarQuery?.matches ?? false);
-  const [sidebarPreference, setSidebarPreference] = useState(() => {
-    const stored = readStored(SIDEBAR_COLLAPSED_KEY);
-    return stored === "true" || stored === "false" ? stored === "true" : null;
-  });
-  const sidebarCollapsed = sidebarPreference ?? isNarrow;
+  const [wideSidebarCollapsed, setWideSidebarCollapsed] = useState(
+    () => readStored(SIDEBAR_COLLAPSED_KEY) === "true",
+  );
+  const [narrowSidebarOpen, setNarrowSidebarOpen] = useState(false);
+  const sidebarCollapsed = isNarrow ? !narrowSidebarOpen : wideSidebarCollapsed;
+  const sidebarToggle = useRef<HTMLButtonElement>(null);
+  const moveFocusFromSidebar = useCallback(() => {
+    if (document.getElementById(SIDEBAR_ID)?.contains(document.activeElement)) {
+      sidebarToggle.current?.focus();
+    }
+  }, []);
   const toggleSidebar = useCallback(() => {
-    setSidebarPreference((previous) => !(previous ?? isNarrow));
-  }, [isNarrow]);
+    if (!sidebarCollapsed) moveFocusFromSidebar();
+    if (isNarrow) {
+      setNarrowSidebarOpen(sidebarCollapsed);
+    } else {
+      const nextCollapsed = !sidebarCollapsed;
+      setWideSidebarCollapsed(nextCollapsed);
+      writeStored(SIDEBAR_COLLAPSED_KEY, String(nextCollapsed));
+    }
+  }, [isNarrow, moveFocusFromSidebar, sidebarCollapsed]);
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
   const [split, setSplit] = useState(() => {
     const stored = Number(readStored(SPLIT_KEY));
@@ -313,15 +326,15 @@ export default function App() {
   };
   useEffect(() => {
     if (!narrowSidebarQuery) return;
-    const onChange = (event: MediaQueryListEvent) => setIsNarrow(event.matches);
+    const onChange = (event: MediaQueryListEvent) => {
+      if (event.matches ? !narrowSidebarOpen : wideSidebarCollapsed) {
+        moveFocusFromSidebar();
+      }
+      setIsNarrow(event.matches);
+    };
     narrowSidebarQuery.addEventListener("change", onChange);
     return () => narrowSidebarQuery.removeEventListener("change", onChange);
-  }, [narrowSidebarQuery]);
-  useEffect(() => {
-    if (sidebarPreference !== null) {
-      writeStored(SIDEBAR_COLLAPSED_KEY, String(sidebarPreference));
-    }
-  }, [sidebarPreference]);
+  }, [moveFocusFromSidebar, narrowSidebarOpen, narrowSidebarQuery, wideSidebarCollapsed]);
   useEffect(() => {
     invoke<LibrarySettings | null>("load_library_settings")
       .then((loaded) => {
@@ -993,42 +1006,28 @@ export default function App() {
       unlisten?.();
     };
   }, []);
+  const modalOpen =
+    connectionsOpen || secretsOpen || rustBuildCacheOpen || Boolean(pendingCrash);
   useEffect(() => {
-    const onSidebarShortcut = (event: KeyboardEvent) => {
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        !event.shiftKey &&
-        !event.altKey &&
-        event.key.toLowerCase() === "b"
-      ) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!event.repeat) toggleSidebar();
-      }
-    };
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+      if (!event.metaKey && !event.ctrlKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "s") {
         event.preventDefault();
         saveActive.current();
       }
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        !event.shiftKey &&
-        !event.altKey &&
-        event.key.toLowerCase() === "n"
-      ) {
+      if (event.shiftKey || event.altKey) return;
+      if (key === "n") {
         event.preventDefault();
         setNewScriptOpen(true);
+      } else if (key === "b" && !modalOpen) {
+        event.preventDefault();
+        if (!event.repeat) toggleSidebar();
       }
     };
-    // Capture the sidebar shortcut before Monaco can handle it at the editor.
-    window.addEventListener("keydown", onSidebarShortcut, true);
     window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onSidebarShortcut, true);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [toggleSidebar]);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [modalOpen, toggleSidebar]);
 
   const packages = language === "python" ? scriptPackages(active.source) : [];
   const otherHeader = activeHeader
@@ -1059,6 +1058,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <button
+            ref={sidebarToggle}
             type="button"
             className="sidebar-toggle"
             aria-label={sidebarToggleLabel}

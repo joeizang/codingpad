@@ -80,6 +80,125 @@ beforeEach(() => {
   localStorage.clear();
 });
 
+test("the sidebar toggle hides and restores the same sidebar", () => {
+  invoke.mockResolvedValue(undefined);
+  render(<App />);
+
+  const sidebar = screen.getByRole("complementary", { name: "Library" });
+  const toggle = screen.getByRole("button", { name: "Hide sidebar" });
+  expect(toggle).toHaveAttribute("aria-controls", sidebar.id);
+  expect(sidebar.id).not.toBe("");
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAccessibleName("Show sidebar");
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(sidebar).toBeInTheDocument();
+  expect(sidebar).not.toBeVisible();
+
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAccessibleName("Hide sidebar");
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  expect(sidebar).toBeVisible();
+});
+
+test("the sidebar shortcut is captured from the focused Monaco editor", async () => {
+  invoke.mockResolvedValue(undefined);
+  vi.stubGlobal("matchMedia", (media: string) => ({
+    media,
+    matches: false,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+  }));
+  const monaco = await import("monaco-editor/editor/editor.api.js");
+  await import("./monacoFeatures");
+  render(<App />);
+  const host = document.createElement("div");
+  screen.getByRole("region", { name: "Python editor" }).append(host);
+  const editor = monaco.editor.create(host, {
+    value: "print(1)",
+    ariaContainerElement: host,
+  });
+  const editorKeyDown = vi.fn((event: { stopPropagation(): void }) => event.stopPropagation());
+  editor.onKeyDown(editorKeyDown);
+
+  try {
+    editor.focus();
+    const focused = document.activeElement;
+    expect(host.contains(focused)).toBe(true);
+    if (!focused) throw new Error("Monaco did not focus its input");
+    expect(fireEvent.keyDown(focused, { key: "b", ctrlKey: true })).toBe(false);
+    expect(screen.getByRole("button", { name: "Show sidebar" })).toBeInTheDocument();
+    expect(fireEvent.keyDown(focused, { key: "b", metaKey: true })).toBe(false);
+    expect(screen.getByRole("button", { name: "Hide sidebar" })).toBeInTheDocument();
+    expect(editorKeyDown).not.toHaveBeenCalled();
+  } finally {
+    editor.dispose();
+  }
+});
+
+test("the sidebar preference is restored after remounting", () => {
+  invoke.mockResolvedValue(undefined);
+  const app = render(<App />);
+  fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
+  expect(localStorage.getItem("codingpad.sidebarCollapsed")).toBe("true");
+  app.unmount();
+
+  render(<App />);
+  const toggle = screen.getByRole("button", { name: "Show sidebar" });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("complementary", { name: "Library" }))
+    .not.toBeInTheDocument();
+});
+
+test("the sidebar toggle works when storage reads and writes throw", () => {
+  invoke.mockResolvedValue(undefined);
+  const error = new Error("storage unavailable");
+  const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    throw error;
+  });
+  const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw error;
+  });
+  render(<App />);
+
+  const toggle = screen.getByRole("button", { name: "Hide sidebar" });
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAccessibleName("Show sidebar");
+  expect(getItem).toHaveBeenCalledWith("codingpad.sidebarCollapsed");
+  expect(setItem).toHaveBeenCalledWith("codingpad.sidebarCollapsed", "true");
+});
+
+test("a narrow window starts with the sidebar hidden and can explicitly show it", () => {
+  invoke.mockResolvedValue(undefined);
+  const query = Object.assign(new EventTarget(), { matches: true });
+  vi.stubGlobal("matchMedia", () => query);
+  const app = render(<App />);
+
+  const toggle = screen.getByRole("button", { name: "Show sidebar" });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+  act(() => {
+    query.matches = false;
+    query.dispatchEvent(Object.assign(new Event("change"), { matches: false }));
+  });
+  expect(toggle).toHaveAccessibleName("Hide sidebar");
+  act(() => {
+    query.matches = true;
+    query.dispatchEvent(Object.assign(new Event("change"), { matches: true }));
+  });
+  expect(toggle).toHaveAccessibleName("Show sidebar");
+
+  fireEvent.click(toggle);
+  expect(screen.getByRole("complementary", { name: "Library" })).toBeVisible();
+  app.unmount();
+
+  render(<App />);
+  expect(screen.getByRole("button", { name: "Hide sidebar" })).toBeInTheDocument();
+});
+
 /** Opens the new-script panel and creates a script in `language`. */
 function createScript(language: "Python" | "C#" | "TypeScript" | "Rust" | "SQL" = "Python") {
   fireEvent.click(screen.getByRole("button", { name: "New script" }));
@@ -242,6 +361,7 @@ test("running script cannot be submitted twice", async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 

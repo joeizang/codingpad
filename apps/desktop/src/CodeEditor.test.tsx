@@ -1,5 +1,6 @@
 import { act, render, waitFor } from "@testing-library/react";
-import { expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
+import type * as monaco from "monaco-editor/editor/editor.api.js";
 import CodeEditor from "./CodeEditor";
 // @ts-expect-error Monaco's internal filter has no public type declarations.
 import { fuzzyScore } from "monaco-editor/base/common/filters.js";
@@ -10,12 +11,25 @@ const { invoke, mounted, completionProvider } = vi.hoisted(() => ({
   completionProvider: { dispose: vi.fn(), current: undefined as undefined | { resolveCompletionItem: (item: unknown) => Promise<{ tags?: number[] }>; provideCompletionItems: (model: unknown, position: unknown) => { suggestions: {label: string; insertText: string; filterText?: string}[] }; } },
 }));
 const disposable = () => ({ dispose: vi.fn() });
-function mountEditor() {
-  act(() => mounted.callback?.({
-    addCommand: vi.fn(), getModel: () => ({}),
+function mountEditor(model: unknown = { getWordUntilPosition: () => ({ startColumn: 1, endColumn: 1 }) }) {
+  let onEdit = () => {};
+  const editor = {
+    addCommand: vi.fn(),
+    addAction: vi.fn((_action: monaco.editor.IActionDescriptor) => disposable()),
+    trigger: vi.fn(),
+    getModel: () => model,
     getDomNode: () => document.body, getOption: () => false,
-    onDidChangeModelContent: disposable,
-  }));
+    getValue: vi.fn(() => ""),
+    onDidChangeModelContent: (listener: () => void) => {
+      onEdit = listener;
+      return disposable();
+    },
+  };
+  act(() => mounted.callback?.(editor));
+  return { editor, edit: (source: string) => {
+    editor.getValue.mockReturnValue(source);
+    onEdit();
+  } };
 }
 vi.mock("@tauri-apps/api/core", () => ({
   invoke,
@@ -29,7 +43,7 @@ vi.mock("./MonacoEditor", () => ({
 }));
 vi.mock("monaco-editor/editor/editor.api.js", () => ({
   editor: { setModelMarkers: vi.fn(), EditorOption: { readOnly: 1 } },
-  KeyMod: { CtrlCmd: 1 }, KeyCode: { Enter: 1 },
+  KeyMod: { CtrlCmd: 2048 }, KeyCode: { Enter: 3, Period: 89 },
   Range: class {},
   languages: {
     CompletionItemTag: { Deprecated: 1 },
@@ -48,6 +62,18 @@ vi.mock("monaco-editor/languages/definitions/sql/register.js", () => ({}));
 vi.mock("monaco-editor/languages/definitions/typescript/register.js", () => ({}));
 vi.mock("monaco-editor/languages/definitions/rust/register.js", () => ({}));
 vi.mock("monaco-editor/editor/editor.worker.js?worker", () => ({ default: class {} }));
+
+test.each(["python", "sql", "plaintext"])("Ctrl+. opens suggestions in %s", (language) => {
+  const view = render(<CodeEditor id="shortcut" language={language} source="" onChange={vi.fn()} onRun={vi.fn()} />);
+  const { editor } = mountEditor();
+  const [action] = editor.addAction.mock.calls[0] ?? [];
+  expect(action?.keybindings).toEqual([2048 | 89]);
+  action.run(editor as unknown as monaco.editor.ICodeEditor);
+  expect(editor.trigger).toHaveBeenCalledWith("keyboard", "editor.action.triggerSuggest", {});
+  const registration = editor.addAction.mock.results[0].value;
+  view.unmount();
+  expect(registration.dispose).toHaveBeenCalledOnce();
+});
 
 test("prepares the latest TypeScript snapshot and starts the language server", async () => {
   invoke.mockClear();
@@ -226,7 +252,7 @@ test("SQL provider reads live snapshots locally, isolates its model, and dispose
   const schema = { kind: "sqlite" as const, tables: [{ schema: "main", name: "users", columns: [{name:"email",dataType:"TEXT",references:[]}]}] };
   const view = render(<CodeEditor {...props} sqlSchema={schema} />);
   const model = { getValue: () => props.source, getOffsetAt: () => 9, getPositionAt: (offset: number) => ({lineNumber:1,column:offset+1}) };
-  act(() => mounted.callback?.({ addCommand: vi.fn(), getModel: () => model, getDomNode: () => document.body, getOption: () => false }));
+  mountEditor(model);
   const provider = completionProvider.current!;
   expect(provider.provideCompletionItems(model, {} as never).suggestions.map((s) => s.label)).toEqual(["email"]);
   expect(provider.provideCompletionItems({}, {} as never).suggestions).toEqual([]);
@@ -254,10 +280,7 @@ test.each(['"', '[', '`'])("SQL quoted suggestions survive Monaco's real filter 
     getOffsetAt: () => offset,
     getPositionAt: (offset: number) => ({ lineNumber: 1, column: offset + 1 }),
   };
-  act(() => mounted.callback?.({
-    addCommand: vi.fn(), getModel: () => model,
-    getDomNode: () => document.body, getOption: () => false,
-  }));
+  mountEditor(model);
   // Use Monaco's production matcher; the editor shell alone is mocked.
   const score = (pattern: string, word: string) => fuzzyScore(
     pattern, pattern.toLowerCase(), 0, word, word.toLowerCase(), 0,

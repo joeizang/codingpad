@@ -466,6 +466,7 @@ export default function CodeEditor({
       value={source}
       onChange={(value) => onChange(value ?? "")}
       onMount={(editor) => {
+        cleanup.current?.();
         editorRef.current = editor;
         const position = editor.getPosition?.();
         if (position) onCursorRef.current?.(position.lineNumber, position.column);
@@ -491,6 +492,14 @@ export default function CodeEditor({
           }));
         };
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, onRun);
+        const suggest = editor.addAction({
+          id: "codingpad.triggerSuggest",
+          label: "Trigger Suggestions",
+          keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Period],
+          keybindingContext: "editorTextFocus",
+          run: (editor) => editor.trigger("keyboard", "editor.action.triggerSuggest", {}),
+        });
+        cleanup.current = () => suggest.dispose();
         if (language === "sql") {
           const completion = monaco.languages.registerCompletionItemProvider("sql", {
             triggerCharacters: ["."],
@@ -514,7 +523,10 @@ export default function CodeEditor({
               };
             },
           });
-          cleanup.current = () => completion.dispose();
+          cleanup.current = () => {
+            suggest.dispose();
+            completion.dispose();
+          };
         }
         if (language === "csharp" || language === "rust") applyCompileDiagnostics();
         if (!supportsCodeIntelligence(language)) {
@@ -641,8 +653,8 @@ export default function CodeEditor({
           },
         });
 
-        cleanup.current?.();
         cleanup.current = () => {
+          suggest.dispose();
           change.dispose();
           completion.dispose();
           hover.dispose();

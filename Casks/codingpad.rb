@@ -1,9 +1,9 @@
 cask "codingpad" do
   arch arm: "aarch64", intel: "x64"
 
-  version "0.3.1"
-  sha256 arm:   "698ad517a6ccf4e5010b0836bba765a922c94e09ac414e8c1ef15d8a79bbbf4e",
-         intel: "7d0b6bcd6a8c5fcf13364028e0ee701010014ce4a4001e9d50cc7a7006e96c04"
+  version "0.3.2"
+  sha256 arm:   "a62a7cf089e7fe4c675dc94e49df29a06d58b893fff6395a06b581085b621ecf",
+         intel: "471bb65b6944521794bdb25b2529e6befbb90843ceb7301abe9581dbda151b1b"
 
   url "https://github.com/joeizang/codingpad/releases/download/v#{version}/CodingPad_#{version}_#{arch}.dmg"
   name "CodingPad"

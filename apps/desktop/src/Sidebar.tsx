@@ -13,6 +13,8 @@ import {
 } from "./samples";
 
 type SidebarProps = {
+  id: string;
+  hidden: boolean;
   settings: LibrarySettings | null;
   samples: Sample[];
   samplesError?: string;
@@ -192,6 +194,8 @@ function SampleGroup({
 }
 
 export function Sidebar({
+  id,
+  hidden,
   settings,
   samples,
   samplesError,
@@ -209,7 +213,7 @@ export function Sidebar({
   bottom,
 }: SidebarProps) {
   return (
-    <aside className="sidebar" aria-label="Library">
+    <aside id={id} className="sidebar" aria-label="Library" hidden={hidden}>
       <div className="sidebar-scroll">
         {top}
         {error && <div className="sidebar-error">{error}</div>}

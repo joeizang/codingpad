@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -221,6 +227,8 @@ const EMPTY_DIAGNOSTICS: CompileDiagnostic[] = [];
 
 const SPLIT_KEY = "codingpad.editorSplit";
 const LAST_CONNECTION_KEY = "codingpad.lastConnection";
+const SIDEBAR_COLLAPSED_KEY = "codingpad.sidebarCollapsed";
+const SIDEBAR_ID = "library-sidebar";
 const clampSplit = (value: number) => Math.min(0.85, Math.max(0.2, value));
 
 // Browser storage can be unavailable; these are conveniences, never required.
@@ -275,6 +283,29 @@ export default function App() {
   const [lastConnection, setLastConnection] = useState(
     () => readStored(LAST_CONNECTION_KEY) ?? undefined,
   );
+  const [narrowSidebarQuery] = useState(() => window.matchMedia?.("(max-width: 640px)"));
+  const [isNarrow, setIsNarrow] = useState(() => narrowSidebarQuery?.matches ?? false);
+  const [wideSidebarCollapsed, setWideSidebarCollapsed] = useState(
+    () => readStored(SIDEBAR_COLLAPSED_KEY) === "true",
+  );
+  const [narrowSidebarOpen, setNarrowSidebarOpen] = useState(false);
+  const sidebarCollapsed = isNarrow ? !narrowSidebarOpen : wideSidebarCollapsed;
+  const sidebarToggle = useRef<HTMLButtonElement>(null);
+  const moveFocusFromSidebar = useCallback(() => {
+    if (document.getElementById(SIDEBAR_ID)?.contains(document.activeElement)) {
+      sidebarToggle.current?.focus();
+    }
+  }, []);
+  const toggleSidebar = useCallback(() => {
+    if (!sidebarCollapsed) moveFocusFromSidebar();
+    if (isNarrow) {
+      setNarrowSidebarOpen(sidebarCollapsed);
+    } else {
+      const nextCollapsed = !sidebarCollapsed;
+      setWideSidebarCollapsed(nextCollapsed);
+      writeStored(SIDEBAR_COLLAPSED_KEY, String(nextCollapsed));
+    }
+  }, [isNarrow, moveFocusFromSidebar, sidebarCollapsed]);
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
   const [split, setSplit] = useState(() => {
     const stored = Number(readStored(SPLIT_KEY));
@@ -293,6 +324,17 @@ export default function App() {
     if (frame !== undefined) cancelAnimationFrame(frame);
     frames.current.delete(id);
   };
+  useEffect(() => {
+    if (!narrowSidebarQuery) return;
+    const onChange = (event: MediaQueryListEvent) => {
+      if (event.matches ? !narrowSidebarOpen : wideSidebarCollapsed) {
+        moveFocusFromSidebar();
+      }
+      setIsNarrow(event.matches);
+    };
+    narrowSidebarQuery.addEventListener("change", onChange);
+    return () => narrowSidebarQuery.removeEventListener("change", onChange);
+  }, [moveFocusFromSidebar, narrowSidebarOpen, narrowSidebarQuery, wideSidebarCollapsed]);
   useEffect(() => {
     invoke<LibrarySettings | null>("load_library_settings")
       .then((loaded) => {
@@ -964,25 +1006,28 @@ export default function App() {
       unlisten?.();
     };
   }, []);
+  const modalOpen =
+    connectionsOpen || secretsOpen || rustBuildCacheOpen || Boolean(pendingCrash);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+      if (!event.metaKey && !event.ctrlKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "s") {
         event.preventDefault();
         saveActive.current();
       }
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        !event.shiftKey &&
-        !event.altKey &&
-        event.key.toLowerCase() === "n"
-      ) {
+      if (event.shiftKey || event.altKey) return;
+      if (key === "n") {
         event.preventDefault();
         setNewScriptOpen(true);
+      } else if (key === "b" && !modalOpen) {
+        event.preventDefault();
+        if (!event.repeat) toggleSidebar();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [modalOpen, toggleSidebar]);
 
   const packages = language === "python" ? scriptPackages(active.source) : [];
   const otherHeader = activeHeader
@@ -1003,14 +1048,37 @@ export default function App() {
   const diagnostics = intelligenceLabel(intelligence);
   const runDisabled =
     !runnable || active.running || active.controlling || installProgress !== null;
+  const sidebarToggleLabel = sidebarCollapsed ? "Show sidebar" : "Hide sidebar";
 
   return (
-    <main className="app">
+    <main className={sidebarCollapsed ? "app sidebar-collapsed" : "app"}>
       {pendingCrash && (
         <CrashScreen details={pendingCrash} onDismiss={dismissPendingCrash} />
       )}
       <header className="topbar">
         <div className="brand">
+          <button
+            ref={sidebarToggle}
+            type="button"
+            className="sidebar-toggle"
+            aria-label={sidebarToggleLabel}
+            aria-expanded={!sidebarCollapsed}
+            aria-controls={SIDEBAR_ID}
+            title={`${sidebarToggleLabel} (Ctrl+B / ⌘B)`}
+            onClick={toggleSidebar}
+          >
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 18 18"
+              fill="none"
+              stroke="currentColor"
+              aria-hidden="true"
+            >
+              <rect x="2.5" y="3.5" width="13" height="11" rx="1.5" />
+              <path d="M7 3.5v11" />
+            </svg>
+          </button>
           <span className="brand-mark" aria-hidden>
             c.
           </span>
@@ -1144,6 +1212,8 @@ export default function App() {
       </div>
       <div className="main-area">
         <Sidebar
+          id={SIDEBAR_ID}
+          hidden={sidebarCollapsed}
           settings={settings}
           samples={samples}
           samplesError={samplesError}

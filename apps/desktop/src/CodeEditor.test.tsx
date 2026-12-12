@@ -477,6 +477,39 @@ test("stops after two retries if edits keep superseding the replies", async () =
   expect(request).toHaveBeenCalledTimes(3);
 });
 
+test("bounds re-flushes when every flush is superseded by another edit", async () => {
+  invoke.mockReset();
+  const changes = vi.fn();
+  invoke.mockImplementation(async (command) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "change_language_server") return changes();
+    if (command === "request_language_server") return [{ label: "member" }];
+  });
+  const { ready, edit, complete } = mountCompletionEditor();
+  await ready();
+  edit("obj.");
+  changes.mockImplementation(() => edit(`obj.${"m".repeat(changes.mock.calls.length)}`));
+  expect(await complete()).toEqual({ suggestions: [] });
+  expect(changes).toHaveBeenCalledTimes(3);
+  expect(invoke).not.toHaveBeenCalledWith("request_language_server", expect.anything());
+});
+
+test("does not request completions when an edit moved the cursor to another line", async () => {
+  invoke.mockReset();
+  const request = vi.fn().mockReturnValueOnce(null);
+  invoke.mockImplementation(async (command) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "request_language_server") return request();
+  });
+  const { ready, edit, complete } = mountCompletionEditor();
+  await ready();
+  const result = complete();
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+  edit("obj.\nnext", { lineNumber: 2, column: 5 });
+  expect(await result).toEqual({ suggestions: [] });
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
 test.each(["null", "rejected"])("does not retry a %s reply for an unchanged document", async (reply) => {
   invoke.mockReset();
   invoke.mockImplementation(async (command) => {

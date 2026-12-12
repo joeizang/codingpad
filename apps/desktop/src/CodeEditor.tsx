@@ -625,14 +625,16 @@ export default function CodeEditor({
                 !token.isCancellationRequested && lsp.current === endpoint &&
                 editorRef.current === editor && editor.getModel() === model;
               const lspContext = lspCompletionContext(context);
-              for (let attempts = 0; attempts < MAX_COMPLETION_ATTEMPTS && isCurrent();) {
+              // Each pass (a re-flush after an edit, or a superseded request) uses an attempt.
+              for (let attempts = 0; attempts < MAX_COMPLETION_ATTEMPTS && isCurrent(); attempts += 1) {
                 const version = model.getVersionId();
                 await flushChange();
                 if (!isCurrent()) break;
                 // An edit may have arrived while a queued snapshot was being sent.
                 if (model.getVersionId() !== version) continue;
                 const cursor = version === initialVersion ? position : editor.getPosition();
-                if (!cursor) break;
+                // Monaco drops items whose range starts on another line than the request.
+                if (!cursor || cursor.lineNumber !== position.lineNumber) break;
                 const word = model.getWordUntilPosition(cursor);
                 const fallback = new monaco.Range(
                   cursor.lineNumber,
@@ -640,7 +642,6 @@ export default function CodeEditor({
                   cursor.lineNumber,
                   word.endColumn,
                 );
-                attempts += 1;
                 const result = await invoke<
                   LspCompletionList | LspCompletionItem[] | null
                 >("request_language_server", {

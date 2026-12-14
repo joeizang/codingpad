@@ -55,7 +55,7 @@ import {
   SAMPLE_CONNECTION,
 } from "./NewScriptMenu";
 import { RustBuildCacheDialog } from "./RustBuildCacheDialog";
-import { SecretsDialog } from "./SecretsDialog";
+import { SecretsDialog, type SecretEntry } from "./SecretsDialog";
 import { SchemaPanel } from "./SchemaPanel";
 import { UpdateNotice } from "./UpdateNotice";
 import { useAvailableUpdate } from "./updates";
@@ -337,8 +337,14 @@ export default function App() {
   const [pendingCrash, dismissPendingCrash] = usePendingCrash();
   const [connections, setConnections] = useState<Connection[]>([]);
   const [connectionsRevision, setConnectionsRevision] = useState(0);
+  const [secrets, setSecrets] = useState<SecretEntry[]>([]);
+  const [secretsRevision, setSecretsRevision] = useState(0);
   const [newScriptOpen, setNewScriptOpen] = useState(false);
+  const [newScriptSource, setNewScriptSource] = useState<"topbar" | "sidebar">("topbar");
   const newScriptButton = useRef<HTMLButtonElement>(null);
+  const newScriptAnchor = useRef<HTMLElement | null>(null);
+  const [findFocusToken, setFindFocusToken] = useState(0);
+  const findReturnFocus = useRef<HTMLElement | null>(null);
   const [lastConnection, setLastConnection] = useState(
     () => readStored(LAST_CONNECTION_KEY) ?? undefined,
   );
@@ -367,6 +373,58 @@ export default function App() {
       writeStored(SIDEBAR_COLLAPSED_KEY, String(nextCollapsed));
     }
   }, [isNarrow, moveFocusFromSidebar, sidebarCollapsed]);
+  const openFindScripts = useCallback(() => {
+    const activeEl = document.activeElement;
+    if (
+      activeEl instanceof HTMLElement &&
+      !activeEl.closest(".sidebar-search")
+    ) {
+      findReturnFocus.current = activeEl;
+    }
+    if (sidebarCollapsed) {
+      if (isNarrow) {
+        setNarrowSidebarOpen(true);
+      } else {
+        setWideSidebarCollapsed(false);
+        writeStored(SIDEBAR_COLLAPSED_KEY, "false");
+      }
+    }
+    setFindFocusToken((token) => token + 1);
+  }, [isNarrow, sidebarCollapsed]);
+  const returnFocusFromFind = useCallback(() => {
+    const target = findReturnFocus.current;
+    findReturnFocus.current = null;
+    if (target?.closest(".monaco-editor")) {
+      editor.current?.focus();
+      return;
+    }
+    if (target && target.isConnected && !target.closest("[hidden]")) {
+      target.focus();
+      return;
+    }
+    if (editor.current) {
+      editor.current.focus();
+      return;
+    }
+    const fallback = document.querySelector<HTMLElement>(".editor textarea");
+    if (fallback) {
+      fallback.focus();
+    } else if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  }, []);
+  const toggleNewScript = useCallback(
+    (source: "topbar" | "sidebar", anchorEl: HTMLElement | null) => {
+      if (newScriptOpen && newScriptSource === source) {
+        setNewScriptOpen(false);
+        return;
+      }
+      newScriptAnchor.current = anchorEl ?? newScriptButton.current;
+      setNewScriptSource(source);
+      setNewScriptOpen(true);
+    },
+    [newScriptOpen, newScriptSource],
+  );
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
   const [split, setSplit] = useState(() => {
     const stored = Number(readStored(SPLIT_KEY));
@@ -473,6 +531,19 @@ export default function App() {
       cancelled = true;
     };
   }, [connectionsRevision]);
+  useEffect(() => {
+    let cancelled = false;
+    invoke<SecretEntry[]>("list_secrets")
+      .then((loaded) => {
+        if (!cancelled && Array.isArray(loaded)) setSecrets(loaded);
+      })
+      .catch(() => {
+        // The sidebar list is a convenience; the Secrets dialog reports errors.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [secretsRevision]);
   useEffect(
     () => () => {
       for (const frame of frames.current.values()) cancelAnimationFrame(frame);
@@ -1229,15 +1300,20 @@ export default function App() {
       if (event.shiftKey || event.altKey) return;
       if (key === "n") {
         event.preventDefault();
+        newScriptAnchor.current = newScriptButton.current;
+        setNewScriptSource("topbar");
         setNewScriptOpen(true);
       } else if (key === "b" && !modalOpen) {
         event.preventDefault();
         if (!event.repeat) toggleSidebar();
+      } else if (key === "p") {
+        event.preventDefault();
+        if (!modalOpen && !event.repeat) openFindScripts();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalOpen, toggleSidebar]);
+  }, [modalOpen, openFindScripts, toggleSidebar]);
 
   const packages = language === "python" ? scriptPackages(active.source) : [];
   const otherHeader = activeHeader
@@ -1348,12 +1424,12 @@ export default function App() {
           <button
             ref={newScriptButton}
             type="button"
-            className={`new-script-button ${newScriptOpen ? "open" : ""}`}
+            className={`new-script-button ${newScriptOpen && newScriptSource === "topbar" ? "open" : ""}`}
             aria-label="New script"
             aria-haspopup="dialog"
-            aria-expanded={newScriptOpen}
+            aria-expanded={newScriptOpen && newScriptSource === "topbar"}
             title="New script (Ctrl+N)"
-            onClick={() => setNewScriptOpen((open) => !open)}
+            onClick={() => toggleNewScript("topbar", newScriptButton.current)}
           >
             <Plus size={16} strokeWidth={1.75} aria-hidden="true" />
           </button>
@@ -1401,7 +1477,7 @@ export default function App() {
       </header>
       <NewScriptMenu
         open={newScriptOpen}
-        anchor={newScriptButton}
+        anchor={newScriptAnchor}
         lastConnection={lastConnection}
         onCreate={addScript}
         onClose={() => setNewScriptOpen(false)}
@@ -1417,26 +1493,37 @@ export default function App() {
           activePath={active.path}
           activeSample={active.sample}
           refresh={refresh}
+          findFocusToken={findFocusToken}
+          newScriptOpen={newScriptOpen && newScriptSource === "sidebar"}
+          onNewScript={(anchor) => toggleNewScript("sidebar", anchor)}
           onOpen={(path) => void openPath(path)}
           onOpenSample={openSample}
           onOpenFile={() => void openFile()}
           onChangeLibrary={() => void changeLibrary()}
           onAddPinned={() => void addPinnedFolder()}
           onRemovePinned={(path) => void removePinnedFolder(path)}
+          onFindFocusOrigin={(origin) => {
+            findReturnFocus.current = origin;
+          }}
+          onReturnFocusFromFind={returnFocusFromFind}
           error={libraryError}
-          top={
-            connectionName && (
-              <SchemaPanel
-                key={connectionName}
-                name={connectionName}
-                {...schemaState}
-                onRefresh={() => setSchemaRevision((value) => value + 1)}
-              />
-            )
+          schema={
+            <SchemaPanel
+              key={connectionName ?? "none"}
+              name={connectionName}
+              {...schemaState}
+              onRefresh={() => setSchemaRevision((value) => value + 1)}
+            />
+          }
+          schemaCount={
+            connectionName && schemaState.schema
+              ? schemaState.schema.tables.length
+              : undefined
           }
           bottom={
             <ConnectionList
               connections={connections}
+              secrets={secrets}
               attached={connectionName}
               onManage={() => setConnectionsOpen(true)}
               onSecrets={() => setSecretsOpen(true)}
@@ -1754,7 +1841,13 @@ export default function App() {
           setConnectionsRevision((value) => value + 1);
         }}
       />
-      <SecretsDialog open={secretsOpen} onClose={() => setSecretsOpen(false)} />
+      <SecretsDialog
+        open={secretsOpen}
+        onClose={() => {
+          setSecretsOpen(false);
+          setSecretsRevision((value) => value + 1);
+        }}
+      />
       {rustBuildCacheOpen && <RustBuildCacheDialog onClose={() => setRustBuildCacheOpen(false)} />}
       <footer className="statusbar">
         {(active.path || active.dirty) && (

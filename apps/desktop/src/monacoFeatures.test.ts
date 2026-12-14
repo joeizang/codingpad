@@ -63,4 +63,6 @@ test("long lines wrap at the editor's width instead of scrolling sideways", asyn
   expect(wrapping.isViewportWrapping).toBe(true);
   expect(editor.getOption(monaco.editor.EditorOption.wrappingIndent))
     .toBe(monaco.editor.WrappingIndent.Indent);
+  expect(editor.getOption(monaco.editor.EditorOption.fixedOverflowWidgets))
+    .toBe(true);
 });

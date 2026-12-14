@@ -9,8 +9,11 @@ export const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions 
   renderLineHighlight: "line",
   minimap: { enabled: false },
   automaticLayout: true,
+  // Position hover tooltips, completion lists, and parameter hints in viewport
+  // coordinates so the side-by-side editor/results boundary never clips them.
+  fixedOverflowWidgets: true,
   scrollBeyondLastLine: false,
-  padding: { top: 20 },
+  padding: { top: 16 },
   tabSize: 4,
   // Wrap long lines at the editor's width instead of scrolling sideways.
   // Continuation rows sit one indent deeper so they read as part of the line

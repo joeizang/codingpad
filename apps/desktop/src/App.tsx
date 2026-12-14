@@ -253,26 +253,26 @@ const newScript = (
 const EMPTY_DIAGNOSTICS: CompileDiagnostic[] = [];
 
 const SPLIT_KEY = "codingpad.editorSplit";
-const DEFAULT_SPLIT = 0.55;
+const DEFAULT_SPLIT = 0.58;
 const MIN_SPLIT = 0.2;
 const MAX_SPLIT = 0.85;
-const MIN_SIDE_PANE_PX = 220;
-const MIN_STACKED_PANE_PX = 120;
+const MIN_PANE_PX = 120;
 const SPLITTER_LAYOUT_PX = 1;
 const LAST_CONNECTION_KEY = "codingpad.lastConnection";
 const SIDEBAR_COLLAPSED_KEY = "codingpad.sidebarCollapsed";
 const SIDEBAR_ID = "library-sidebar";
 
-export function splitBoundsForAxis(
-  axisLength: number,
-  stacked: boolean,
-): { min: number; max: number } {
+// The editor sits above Results; bounds keep both panes at least MIN_PANE_PX tall.
+export function splitBoundsForAxis(axisLength: number): {
+  min: number;
+  max: number;
+} {
   if (!Number.isFinite(axisLength) || axisLength <= 0) {
     return { min: MIN_SPLIT, max: MAX_SPLIT };
   }
-  const paneMin = stacked ? MIN_STACKED_PANE_PX : MIN_SIDE_PANE_PX;
-  const minForEditor = paneMin / axisLength;
-  const maxForResults = (axisLength - paneMin - SPLITTER_LAYOUT_PX) / axisLength;
+  const minForEditor = MIN_PANE_PX / axisLength;
+  const maxForResults =
+    (axisLength - MIN_PANE_PX - SPLITTER_LAYOUT_PX) / axisLength;
   if (minForEditor > maxForResults) {
     return { min: 0.5, max: 0.5 };
   }
@@ -350,8 +350,6 @@ export default function App() {
   );
   const [narrowSidebarQuery] = useState(() => window.matchMedia?.("(max-width: 640px)"));
   const [isNarrow, setIsNarrow] = useState(() => narrowSidebarQuery?.matches ?? false);
-  const [stackedLayoutQuery] = useState(() => window.matchMedia?.("(max-width: 900px)"));
-  const [isStacked, setIsStacked] = useState(() => stackedLayoutQuery?.matches ?? false);
   const [wideSidebarCollapsed, setWideSidebarCollapsed] = useState(
     () => readStored(SIDEBAR_COLLAPSED_KEY) === "true",
   );
@@ -493,12 +491,6 @@ export default function App() {
     narrowSidebarQuery.addEventListener("change", onChange);
     return () => narrowSidebarQuery.removeEventListener("change", onChange);
   }, [moveFocusFromSidebar, narrowSidebarOpen, narrowSidebarQuery, wideSidebarCollapsed]);
-  useEffect(() => {
-    if (!stackedLayoutQuery) return;
-    const onChange = (event: MediaQueryListEvent) => setIsStacked(event.matches);
-    stackedLayoutQuery.addEventListener("change", onChange);
-    return () => stackedLayoutQuery.removeEventListener("change", onChange);
-  }, [stackedLayoutQuery]);
   useLayoutEffect(() => {
     const area = workspace.current;
     if (!area) return;
@@ -519,7 +511,7 @@ export default function App() {
     }
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [sidebarCollapsed, isStacked]);
+  }, [sidebarCollapsed]);
   useEffect(() => {
     invoke<LibrarySettings | null>("load_library_settings")
       .then((loaded) => {
@@ -921,8 +913,7 @@ export default function App() {
     }
   }
 
-  const splitAxisLength = isStacked ? workspaceSize.height : workspaceSize.width;
-  const splitBounds = splitBoundsForAxis(splitAxisLength, isStacked);
+  const splitBounds = splitBoundsForAxis(workspaceSize.height);
   const effectiveSplit = clampSplit(split, splitBounds);
   const ariaSplitMin = Math.round(splitBounds.min * 100);
   const ariaSplitMax = Math.max(ariaSplitMin, Math.round(splitBounds.max * 100));
@@ -1031,17 +1022,10 @@ export default function App() {
     handle.setPointerCapture?.(event.pointerId);
     const move = (moved: PointerEvent) => {
       const rect = area.getBoundingClientRect();
-      if (isStacked) {
-        if (rect.height > 0) {
-          resizeTo(
-            (moved.clientY - rect.top) / rect.height,
-            splitBoundsForAxis(rect.height, true),
-          );
-        }
-      } else if (rect.width > 0) {
+      if (rect.height > 0) {
         resizeTo(
-          (moved.clientX - rect.left) / rect.width,
-          splitBoundsForAxis(rect.width, false),
+          (moved.clientY - rect.top) / rect.height,
+          splitBoundsForAxis(rect.height),
         );
       }
     };
@@ -1568,7 +1552,7 @@ export default function App() {
           }
         />
         <div
-          className={isStacked ? "workspace stacked" : "workspace"}
+          className="workspace"
           ref={workspace}
         >
           <section
@@ -1696,7 +1680,7 @@ export default function App() {
           <div
             className="splitter"
             role="separator"
-            aria-orientation={isStacked ? "horizontal" : "vertical"}
+            aria-orientation="horizontal"
             aria-label="Resize editor and results"
             aria-valuemin={ariaSplitMin}
             aria-valuemax={ariaSplitMax}
@@ -1705,21 +1689,10 @@ export default function App() {
             onPointerDown={startResize}
             onDoubleClick={() => resizeTo(DEFAULT_SPLIT)}
             onKeyDown={(event) => {
-              if (
-                isStacked &&
-                (event.key === "ArrowUp" || event.key === "ArrowDown")
-              ) {
+              if (event.key === "ArrowUp" || event.key === "ArrowDown") {
                 event.preventDefault();
                 resizeTo(
                   effectiveSplit + (event.key === "ArrowUp" ? -0.05 : 0.05),
-                );
-              } else if (
-                !isStacked &&
-                (event.key === "ArrowLeft" || event.key === "ArrowRight")
-              ) {
-                event.preventDefault();
-                resizeTo(
-                  effectiveSplit + (event.key === "ArrowLeft" ? -0.05 : 0.05),
                 );
               }
             }}

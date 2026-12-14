@@ -4,6 +4,17 @@ export type FolderEntry = {
   isDir: boolean;
 };
 
+export type ScriptMatch = {
+  name: string;
+  path: string;
+  folder: string;
+};
+
+export type FindScriptsResult = {
+  matches: ScriptMatch[];
+  truncated: boolean;
+};
+
 export type ScriptHeader = {
   line: string;
   settings: Record<string, string>;

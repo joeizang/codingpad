@@ -2,13 +2,26 @@
 //! single-line `codingpad:` script header.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     fs,
     io::Write,
     path::{Path, PathBuf},
 };
 
 const HEADER_MARKER: &str = "codingpad:";
+pub const MAX_FIND_RESULTS: usize = 200;
+pub const MAX_FIND_DEPTH: usize = 12;
+
+// Must stay in sync with SCRIPT_LANGUAGES in apps/desktop/src/scriptLanguages.ts.
+const SCRIPT_EXTENSIONS: &[&str] = &["py", "cs", "ts", "rs", "sql"];
+const SKIPPED_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "bin",
+    "obj",
+    "__pycache__",
+    "venv",
+];
 
 /// The CodingPad-only settings stored in a script's leading comment line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +258,192 @@ pub fn list_folder(path: &Path) -> Result<Vec<FolderEntry>, String> {
     Ok(entries)
 }
 
+/// One script matched by `find_scripts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptMatch {
+    pub name: String,
+    pub path: String,
+    pub folder: String,
+}
+
+/// Results from recursively searching roots for script file names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindScriptsResult {
+    pub matches: Vec<ScriptMatch>,
+    pub truncated: bool,
+}
+
+fn is_script_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            SCRIPT_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
+fn is_skipped_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || SKIPPED_DIRS
+            .iter()
+            .any(|skipped| name.eq_ignore_ascii_case(skipped))
+}
+
+fn root_label(root: &Path) -> String {
+    root.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned())
+}
+
+fn display_folder(root: &Path, label: &str, file: &Path) -> String {
+    let Some(parent) = file.parent() else {
+        return label.to_string();
+    };
+    let Ok(relative) = parent.strip_prefix(root) else {
+        return label.to_string();
+    };
+    let parts: Vec<String> = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}/{}", parts.join("/"))
+    }
+}
+
+/// Walk `roots` recursively and match script file names containing `query`
+/// (case-insensitive substring). Skips hidden entries and common heavy
+/// directories, and caps both recursion depth and result count.
+pub fn find_scripts(roots: &[PathBuf], query: &str) -> Result<FindScriptsResult, String> {
+    find_scripts_with_limits(roots, query, MAX_FIND_RESULTS, MAX_FIND_DEPTH)
+}
+
+fn find_scripts_with_limits(
+    roots: &[PathBuf],
+    query: &str,
+    max_results: usize,
+    max_depth: usize,
+) -> Result<FindScriptsResult, String> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || roots.is_empty() || max_results == 0 {
+        return Ok(FindScriptsResult {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+
+    let mut queue: VecDeque<(PathBuf, PathBuf, String, usize)> = VecDeque::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+
+    for root in roots {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        let key = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if seen_dirs.insert(key) {
+            queue.push_back((root.clone(), root.clone(), root_label(root), 0));
+        }
+    }
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    let mut readable_roots = 0usize;
+    let mut first_root_error: Option<String> = None;
+
+    'walk: while let Some((dir, root, label, depth)) = queue.pop_front() {
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => {
+                if depth == 0 {
+                    readable_roots += 1;
+                }
+                read
+            }
+            Err(error) => {
+                if depth == 0 && first_root_error.is_none() {
+                    first_root_error = Some(format!("Could not search {}: {error}", dir.display()));
+                }
+                continue;
+            }
+        };
+
+        let mut entries: Vec<_> = read.filter_map(Result::ok).collect();
+        entries.sort_by(|left, right| {
+            left.file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .cmp(&right.file_name().to_string_lossy().to_lowercase())
+        });
+
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                if depth < max_depth && !is_skipped_dir(&name) {
+                    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if seen_dirs.insert(key) {
+                        queue.push_back((path, root.clone(), label.clone(), depth + 1));
+                    }
+                }
+                continue;
+            }
+            let is_file = file_type.is_file()
+                || (file_type.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file()));
+            if !is_file || !is_script_extension(&path) {
+                continue;
+            }
+            if !name.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let file_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen_files.insert(file_key) {
+                continue;
+            }
+            if matches.len() >= max_results {
+                truncated = true;
+                break 'walk;
+            }
+            let folder = display_folder(&root, &label, &path);
+            matches.push(ScriptMatch {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                folder,
+            });
+        }
+    }
+
+    if readable_roots == 0 {
+        if let Some(error) = first_root_error {
+            return Err(error);
+        }
+    }
+
+    matches.sort_by(|left, right| {
+        let left_prefix = left.name.to_lowercase().starts_with(&needle);
+        let right_prefix = right.name.to_lowercase().starts_with(&needle);
+        right_prefix
+            .cmp(&left_prefix)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.folder.to_lowercase().cmp(&right.folder.to_lowercase()))
+            .then_with(|| left.path.to_lowercase().cmp(&right.path.to_lowercase()))
+    });
+
+    Ok(FindScriptsResult { matches, truncated })
+}
+
 /// A script read from disk, with its parsed header.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -467,5 +666,102 @@ mod tests {
         let directory = tempdir().unwrap();
         let settings = LibrarySettings::new("  ");
         assert!(save_settings(&directory.path().join("settings.json"), &settings).is_err());
+    }
+
+    #[test]
+    fn find_scripts_walks_roots_filters_extensions_and_skips_heavy_and_hidden_dirs() {
+        let library = tempdir().unwrap();
+        let pinned = tempdir().unwrap();
+
+        fs::write(library.path().join("revenue.py"), "").unwrap();
+        fs::write(library.path().join("README.md"), "").unwrap();
+        fs::write(library.path().join(".hidden_revenue.py"), "").unwrap();
+        fs::create_dir_all(library.path().join("reports/q1")).unwrap();
+        fs::write(library.path().join("reports/q1/Revenue_Summary.SQL"), "").unwrap();
+
+        for skipped in [
+            "node_modules",
+            "target",
+            ".git",
+            "bin",
+            "obj",
+            ".venv",
+            "__pycache__",
+        ] {
+            fs::create_dir_all(library.path().join(skipped)).unwrap();
+            fs::write(library.path().join(skipped).join("revenue.py"), "").unwrap();
+        }
+
+        fs::create_dir_all(pinned.path().join("metrics")).unwrap();
+        fs::write(pinned.path().join("metrics/rev_check.rs"), "").unwrap();
+        fs::write(pinned.path().join("metrics/rev_notes.txt"), "").unwrap();
+        fs::write(pinned.path().join("parse_rev.cs"), "").unwrap();
+        fs::write(pinned.path().join("fetch_rev.ts"), "").unwrap();
+
+        let result = find_scripts(
+            &[library.path().to_path_buf(), pinned.path().to_path_buf()],
+            "REV",
+        )
+        .unwrap();
+        assert!(!result.truncated);
+        let names: Vec<_> = result.matches.iter().map(|m| m.name.as_str()).collect();
+        // Prefix matches sort first, then substring matches, all case-insensitively.
+        assert_eq!(
+            names,
+            vec![
+                "rev_check.rs",
+                "revenue.py",
+                "Revenue_Summary.SQL",
+                "fetch_rev.ts",
+                "parse_rev.cs",
+            ]
+        );
+        let summary = result
+            .matches
+            .iter()
+            .find(|m| m.name == "Revenue_Summary.SQL")
+            .unwrap();
+        assert!(summary.folder.ends_with("/reports/q1"));
+    }
+
+    #[test]
+    fn find_scripts_caps_results_and_depth_and_deduplicates_overlapping_roots() {
+        let root = tempdir().unwrap();
+        let nested = root.path().join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("alpha.py"), "").unwrap();
+
+        // Overlapping roots should not return duplicate matches.
+        let dedup = find_scripts(&[root.path().to_path_buf(), nested.clone()], "alpha").unwrap();
+        assert_eq!(dedup.matches.len(), 1);
+        assert!(!dedup.truncated);
+
+        // Depth limit excludes files deeper than max_depth.
+        let deep = root.path().join("d1/d2/d3");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("deep_script.py"), "").unwrap();
+        fs::write(root.path().join("d1/d2/shallow_script.py"), "").unwrap();
+        let bounded =
+            find_scripts_with_limits(&[root.path().to_path_buf()], "script", 50, 2).unwrap();
+        let names: Vec<_> = bounded.matches.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["shallow_script.py"]);
+
+        // Result cap sets truncated = true and returns at most max_results.
+        for i in 0..5 {
+            fs::write(root.path().join(format!("batch_{i}.py")), "").unwrap();
+        }
+        let capped = find_scripts_with_limits(&[root.path().to_path_buf()], "batch", 3, 4).unwrap();
+        assert_eq!(capped.matches.len(), 3);
+        assert!(capped.truncated);
+    }
+
+    #[test]
+    fn find_scripts_reports_unreadable_roots_and_handles_empty_query() {
+        let missing = tempdir().unwrap().path().join("does-not-exist");
+        assert!(find_scripts(std::slice::from_ref(&missing), "foo").is_err());
+
+        let empty = find_scripts(&[missing], "   ").unwrap();
+        assert!(empty.matches.is_empty());
+        assert!(!empty.truncated);
     }
 }

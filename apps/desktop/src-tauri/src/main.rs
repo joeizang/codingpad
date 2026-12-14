@@ -582,6 +582,19 @@ fn list_folder(path: String) -> Result<Vec<FolderEntry>, String> {
 }
 
 #[tauri::command]
+async fn find_scripts(
+    roots: Vec<String>,
+    query: String,
+) -> Result<store::FindScriptsResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths: Vec<PathBuf> = roots.into_iter().map(PathBuf::from).collect();
+        store::find_scripts(&paths, &query)
+    })
+    .await
+    .map_err(|error| format!("Could not search scripts: {error}"))?
+}
+
+#[tauri::command]
 fn read_script(path: String) -> Result<ScriptFile, String> {
     store::read_script(PathBuf::from(path).as_path())
 }
@@ -686,6 +699,7 @@ fn main() {
             load_library_settings,
             save_library_settings,
             list_folder,
+            find_scripts,
             read_script,
             write_script
         ])

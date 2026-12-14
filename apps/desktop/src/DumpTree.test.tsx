@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
-import { DumpTree } from "./DumpTree";
+import { DumpTree, isBarExcludedColumnName } from "./DumpTree";
 import type { DumpNode } from "./protocol";
 
 function tableRows(from: number, count: number): DumpNode[][] {
@@ -381,4 +381,281 @@ test("unknown totals show a running count and unmounting cancels the export", as
 test("tables without an export callback show no export buttons", () => {
   render(<DumpTree node={exportable} />);
   expect(screen.queryByRole("button", { name: "Export CSV" })).not.toBeInTheDocument();
+});
+
+test("table card header shows row count and Bars toggle, rendering proportional bars only on eligible numeric columns", () => {
+  const node: DumpNode = {
+    kind: "table",
+    type: "list",
+    columns: [
+      { name: "id" },
+      { name: "user_id" },
+      { name: "orderKey" },
+      { name: "year" },
+      { name: "month" },
+      { name: "delta" },
+      { name: "revenue" },
+      { name: "paid" },
+    ],
+    rows: [
+      [
+        { kind: "primitive", v: 1 },
+        { kind: "primitive", v: 10 },
+        { kind: "primitive", v: 100 },
+        { kind: "primitive", v: 2026 },
+        { kind: "string", v: "Jan" },
+        { kind: "primitive", v: -50 },
+        { kind: "primitive", v: 2500 },
+        { kind: "primitive", v: 100 },
+      ],
+      [
+        { kind: "primitive", v: 2 },
+        { kind: "primitive", v: 20 },
+        { kind: "primitive", v: 200 },
+        { kind: "primitive", v: 2026 },
+        { kind: "string", v: "Feb" },
+        { kind: "primitive", v: 120 },
+        { kind: "primitive", v: 5000 },
+        { kind: "primitive", v: 200 },
+      ],
+    ],
+    total: 2,
+    next: null,
+  };
+  const { container } = render(<DumpTree node={node} />);
+
+  // Header shows row count and Bars toggle starts OFF.
+  expect(screen.getByText("2 rows")).toBeInTheDocument();
+  const toggle = screen.getByRole("button", { name: "Bars" });
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  expect(container.querySelectorAll(".table-bar-track")).toHaveLength(0);
+
+  // Turning Bars on renders bars for revenue and paid only (never id, user_id, orderKey, year, month, or negative delta).
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+
+  const rows = Array.from(container.querySelectorAll(".table-row"));
+  expect(rows).toHaveLength(2);
+  for (const row of rows) {
+    const cells = Array.from(row.querySelectorAll('[role="cell"]'));
+    expect(cells[0].querySelector(".table-bar-track")).toBeNull(); // id
+    expect(cells[1].querySelector(".table-bar-track")).toBeNull(); // user_id
+    expect(cells[2].querySelector(".table-bar-track")).toBeNull(); // orderKey
+    expect(cells[3].querySelector(".table-bar-track")).toBeNull(); // year
+    expect(cells[4].querySelector(".table-bar-track")).toBeNull(); // month (string)
+    expect(cells[5].querySelector(".table-bar-track")).toBeNull(); // delta (has negative)
+    expect(cells[6].querySelector(".table-bar-track")).not.toBeNull(); // revenue
+    expect(cells[7].querySelector(".table-bar-track")).not.toBeNull(); // paid
+  }
+
+  // First row revenue is 2500/5000 = 50%, second row is 100%.
+  const revenueFills = rows.map(
+    (row) => row.querySelectorAll('[role="cell"]')[6].querySelector<HTMLElement>(".table-bar-fill")?.style.width,
+  );
+  expect(revenueFills).toEqual(["50%", "100%"]);
+
+  // Turning Bars off removes all bar tracks.
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  expect(container.querySelectorAll(".table-bar-track")).toHaveLength(0);
+});
+
+test("all-zero numeric columns render 0% bars without NaN", () => {
+  const node: DumpNode = {
+    kind: "table",
+    type: "list",
+    columns: [{ name: "amount" }],
+    rows: [[{ kind: "primitive", v: 0 }], [{ kind: "primitive", v: 0 }]],
+    total: 2,
+    next: null,
+  };
+  const { container } = render(<DumpTree node={node} />);
+  fireEvent.click(screen.getByRole("button", { name: "Bars" }));
+  const widths = Array.from(container.querySelectorAll<HTMLElement>(".table-bar-fill")).map(
+    (el) => el.style.width,
+  );
+  expect(widths).toEqual(["0%", "0%"]);
+});
+
+test.each([
+  // Must exclude identifier and year columns across camelCase, snake_case, and compounds
+  ["customerID", true],
+  ["CustomerId", true],
+  ["customer_id", true],
+  ["userid", true],
+  ["rowid", true],
+  ["uuid", true],
+  ["pk", true],
+  ["order_key", true],
+  ["year", true],
+  ["FiscalYearStart", true],
+  // Must keep bars on metric columns (including words ending in "id")
+  ["amount", false],
+  ["paid", false],
+  ["revenue", false],
+  ["total", false],
+  ["valid_count", false],
+] as const)("bar column name exclusion: %s -> excluded=%s", (columnName, excluded) => {
+  expect(isBarExcludedColumnName(columnName)).toBe(excluded);
+
+  const node: DumpNode = {
+    kind: "table",
+    type: "list",
+    columns: [{ name: columnName }],
+    rows: [[{ kind: "primitive", v: 42 }], [{ kind: "primitive", v: 100 }]],
+    total: 2,
+    next: null,
+  };
+  const { container } = render(<DumpTree node={node} />);
+  fireEvent.click(screen.getByRole("button", { name: "Bars" }));
+  const tracks = container.querySelectorAll(".table-bar-track");
+  expect(tracks).toHaveLength(excluded ? 0 : 2);
+});
+
+test("paged tables keep bar eligibility and max from page 0, clamp later values above max, and omit bars on later negatives", async () => {
+  const firstPage: DumpNode[][] = Array.from({ length: 100 }, (_, i) => [
+    { kind: "string", v: `row ${i}` },
+    { kind: "primitive", v: i + 1 }, // page 0 max = 100, all positive
+  ]);
+  const secondPage: DumpNode[][] = [
+    [{ kind: "string", v: "row 100" }, { kind: "primitive", v: 50 }],
+    [{ kind: "string", v: "row 101" }, { kind: "primitive", v: 250 }],
+    [{ kind: "string", v: "row 102" }, { kind: "primitive", v: -25 }],
+    [{ kind: "string", v: "row 103" }, { kind: "primitive", v: 0 }],
+  ];
+  const expand = vi.fn(async () => ({
+    kind: "table" as const,
+    type: "list",
+    columns: [{ name: "label" }, { name: "amount" }],
+    rows: secondPage,
+    total: 104,
+    totalKnown: true,
+    next: null,
+    handle: "paged-bars",
+  }));
+
+  const { container } = render(
+    <DumpTree
+      node={{
+        kind: "table",
+        type: "list",
+        columns: [{ name: "label" }, { name: "amount" }],
+        rows: firstPage,
+        total: 104,
+        totalKnown: true,
+        next: "100",
+        handle: "paged-bars",
+      }}
+      expand={expand}
+    />,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Bars" }));
+
+  // Scroll to page 1 (rows 100..103).
+  const viewport = container.querySelector(".table-viewport")!;
+  Object.defineProperty(viewport, "scrollTop", { value: 100 * 27, configurable: true });
+  fireEvent.scroll(viewport);
+
+  expect(await screen.findByText(/"row 102"/)).toBeInTheDocument();
+  expect(expand).toHaveBeenCalledWith("paged-bars", "100");
+
+  const findRow = (label: string) =>
+    Array.from(container.querySelectorAll(".table-row")).find((row) =>
+      row.textContent?.includes(label),
+    )!;
+
+  // 50 stays at 50% of page 0's max (100), not rescaled to 250.
+  const row100Cell = findRow("row 100").querySelectorAll('[role="cell"]')[1];
+  expect(row100Cell.querySelector<HTMLElement>(".table-bar-fill")?.style.width).toBe("50%");
+
+  // 250 exceeds page 0's max (100) and clamps to a full 100% bar.
+  const row101Cell = findRow("row 101").querySelectorAll('[role="cell"]')[1];
+  expect(row101Cell.querySelector<HTMLElement>(".table-bar-fill")?.style.width).toBe("100%");
+
+  // -25 renders no bar track while keeping the value visible.
+  const row102Cell = findRow("row 102").querySelectorAll('[role="cell"]')[1];
+  expect(row102Cell.querySelector(".table-bar-track")).toBeNull();
+  expect(row102Cell.textContent).toContain("-25");
+
+  // 0 still renders a 0% bar track.
+  const row103Cell = findRow("row 103").querySelectorAll('[role="cell"]')[1];
+  expect(row103Cell.querySelector<HTMLElement>(".table-bar-fill")?.style.width).toBe("0%");
+});
+
+test("wide decimals arriving on later pages widen the column without rescaling first-page bars", async () => {
+  const firstPage: DumpNode[][] = Array.from({ length: 100 }, (_, i) => [
+    { kind: "string", v: `row ${i}` },
+    { kind: "primitive", v: (i % 9) + 1 }, // 1-digit values only on page 0 (max = 9)
+  ]);
+  const secondPage: DumpNode[][] = [
+    [{ kind: "string", v: "row 100" }, { kind: "primitive", v: 1234567890.123456 }],
+    [{ kind: "string", v: "row 101" }, { kind: "primitive", v: 4.5 }],
+  ];
+  const expand = vi.fn(async () => ({
+    kind: "table" as const,
+    type: "list",
+    columns: [{ name: "label" }, { name: "precise" }],
+    rows: secondPage,
+    total: 102,
+    totalKnown: true,
+    next: null,
+    handle: "paged-wide",
+  }));
+
+  const parseNumericMinPx = (head: HTMLElement) => {
+    const matches = Array.from(
+      head.style.gridTemplateColumns.matchAll(/minmax\((\d+)px,/g),
+    ).map((m) => Number(m[1]));
+    return matches[1];
+  };
+
+  const { container } = render(
+    <DumpTree
+      node={{
+        kind: "table",
+        type: "list",
+        columns: [{ name: "label" }, { name: "precise" }],
+        rows: firstPage,
+        total: 102,
+        totalKnown: true,
+        next: "100",
+        handle: "paged-wide",
+      }}
+      expand={expand}
+    />,
+  );
+
+  const head = container.querySelector<HTMLElement>(".table-head")!;
+  const initialOffMin = parseNumericMinPx(head);
+  expect(initialOffMin).toBe(84);
+
+  // Scroll to page 2 so the 17-character decimal arrives.
+  const viewport = container.querySelector(".table-viewport")!;
+  Object.defineProperty(viewport, "scrollTop", { value: 100 * 27, configurable: true });
+  fireEvent.scroll(viewport);
+
+  expect(await screen.findByText("1234567890.123456")).toBeInTheDocument();
+  expect(screen.getByText("1234567890.123456")).toHaveAttribute("title", "1234567890.123456");
+
+  // With Bars off, the numeric column widens to accommodate the 17-character value.
+  const grownOffMin = parseNumericMinPx(head);
+  expect(grownOffMin).toBeGreaterThan(initialOffMin);
+  expect(grownOffMin).toBeGreaterThanOrEqual(177);
+
+  // Turning Bars on widens further for both bar track and full number, while keeping page-0 scale (max = 9).
+  fireEvent.click(screen.getByRole("button", { name: "Bars" }));
+  const grownOnMin = parseNumericMinPx(head);
+  expect(grownOnMin).toBeGreaterThanOrEqual(308);
+
+  const findRow = (label: string) =>
+    Array.from(container.querySelectorAll(".table-row")).find((row) =>
+      row.textContent?.includes(label),
+    )!;
+  expect(
+    findRow("row 100").querySelectorAll('[role="cell"]')[1].querySelector<HTMLElement>(".table-bar-fill")?.style.width,
+  ).toBe("100%");
+  expect(
+    findRow("row 101").querySelectorAll('[role="cell"]')[1].querySelector<HTMLElement>(".table-bar-fill")?.style.width,
+  ).toBe("50%");
 });

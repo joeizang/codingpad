@@ -227,7 +227,8 @@ test("a narrow window starts hidden and keeps sidebar changes for the session", 
 
 /** Opens the new-script panel and creates a script in `language`. */
 function createScript(language: "Python" | "C#" | "TypeScript" | "Rust" | "SQL" = "Python") {
-  fireEvent.click(screen.getByRole("button", { name: "New script" }));
+  const nav = screen.getByRole("navigation", { name: "Open scripts" });
+  fireEvent.click(within(nav).getByRole("button", { name: "New script" }));
   fireEvent.click(screen.getByRole("radio", { name: language }));
   fireEvent.click(screen.getByRole("button", { name: /^Create / }));
 }
@@ -409,6 +410,7 @@ test("many stream fragments flush once per animation frame and at completion", a
       command === "list_samples" ||
       command === "check_for_update" ||
       command === "list_connections" ||
+      command === "list_secrets" ||
       command === "take_pending_crash"
     )
       return Promise.resolve(undefined);
@@ -561,6 +563,7 @@ test("live updates share the animation-frame batch instead of re-rendering each"
       command === "list_samples" ||
       command === "check_for_update" ||
       command === "list_connections" ||
+      command === "list_secrets" ||
       command === "take_pending_crash"
     )
       return Promise.resolve(undefined);
@@ -1030,6 +1033,7 @@ test("samples open as unsaved copies and keep their original source", async () =
     return undefined;
   });
   render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Samples" }));
   fireEvent.click(
     await screen.findByRole("button", { name: /^Hello, world!/ }),
   );
@@ -1342,6 +1346,9 @@ test("SQL tabs run through the direct connection and render table results", asyn
     invoke.mock.calls.filter(([command]) => command === "run_sql"),
   ).toHaveLength(1);
   expect(invoke).toHaveBeenCalledWith("connection_schema", { name: "codingpad-sample" });
+  // Schema lives behind the Schema tab and never switches automatically.
+  expect(screen.queryByRole("button", { name: /main.sample_table/ })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("tab", { name: "Schema" }));
   expect(await screen.findByRole("button", { name: /main.sample_table/ })).toBeInTheDocument();
   expect(screen.getByText("42")).toBeInTheDocument();
   expect(screen.getByText("Finished")).toBeInTheDocument();
@@ -1394,7 +1401,8 @@ test("a new script attached to a connection starts with its header line", async 
     command === "list_connections" ? [{ id: "1", name: "shop", kind: "postgres" }] : undefined,
   );
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "New script" }));
+  const nav = screen.getByRole("navigation", { name: "Open scripts" });
+  fireEvent.click(within(nav).getByRole("button", { name: "New script" }));
   fireEvent.keyDown(screen.getByRole("dialog", { name: "New script" }), { key: "c" });
   fireEvent.click(await screen.findByRole("button", { name: /^shop/ }));
   fireEvent.click(screen.getByRole("button", { name: "Create C# script on shop" }));
@@ -1409,9 +1417,10 @@ test("a new script attached to a connection starts with its header line", async 
 test("Ctrl+N opens the new-script panel", () => {
   invoke.mockResolvedValue(undefined);
   render(<App />);
+  const nav = screen.getByRole("navigation", { name: "Open scripts" });
   fireEvent.keyDown(window, { key: "n", ctrlKey: true });
   expect(screen.getByRole("dialog", { name: "New script" })).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "New script" })).toHaveAttribute("aria-expanded", "true");
+  expect(within(nav).getByRole("button", { name: "New script" })).toHaveAttribute("aria-expanded", "true");
 });
 
 test("splitter is vertical side-by-side, persists ratio, and falls back to stacked <= 900px", () => {
@@ -1752,4 +1761,485 @@ test("Copy includes scrolled pages of a paged table and notes unloaded rows befo
   expect(afterScroll).toContain("row-104");
   expect(afterScroll).toContain("row-129");
   expect(afterScroll).not.toContain("not loaded");
+});
+
+test("Explorer and Schema tabs support keyboard arrows, empty state, and never switch automatically", async () => {
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "load_library_settings")
+      return { libraryPath: "/library", pinnedFolders: [] };
+    if (command === "list_folder") return [];
+    if (command === "connection_schema")
+      return {
+        kind: "sqlite",
+        tables: [{ schema: "main", name: "orders", columns: [] }],
+      };
+    return undefined;
+  });
+  render(<App />);
+
+  const tablist = screen.getByRole("tablist", { name: "Sidebar view" });
+  const explorerTab = within(tablist).getByRole("tab", { name: "Explorer" });
+  const schemaTab = within(tablist).getByRole("tab", { name: "Schema" });
+  expect(explorerTab).toHaveAttribute("aria-selected", "true");
+  expect(schemaTab).toHaveAttribute("aria-selected", "false");
+
+  // ArrowRight switches to Schema and moves focus.
+  explorerTab.focus();
+  fireEvent.keyDown(tablist, { key: "ArrowRight" });
+  expect(schemaTab).toHaveAttribute("aria-selected", "true");
+  expect(schemaTab).toHaveFocus();
+  expect(screen.getByText("No connection attached")).toBeInTheDocument();
+  expect(screen.getByText(/codingpad:/)).toBeInTheDocument();
+
+  // ArrowLeft returns to Explorer.
+  fireEvent.keyDown(tablist, { key: "ArrowLeft" });
+  expect(explorerTab).toHaveAttribute("aria-selected", "true");
+  expect(explorerTab).toHaveFocus();
+
+  // Creating a SQL script attaches codingpad-sample but does NOT auto-switch to Schema.
+  createScript("SQL");
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("connection_schema", { name: "codingpad-sample" }),
+  );
+  expect(explorerTab).toHaveAttribute("aria-selected", "true");
+  expect(schemaTab).toHaveAttribute("aria-selected", "false");
+
+  // Switching to Schema shows the attached schema and survives hiding/showing the sidebar.
+  fireEvent.click(schemaTab);
+  expect(await screen.findByRole("button", { name: /main\.orders/ })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
+  fireEvent.click(screen.getByRole("button", { name: "Show sidebar" }));
+  expect(schemaTab).toHaveAttribute("aria-selected", "true");
+});
+
+test("Ctrl+P focuses Find scripts from the editor, navigates results, and Escape restores focus", async () => {
+  invoke.mockImplementation(async (command: string, args?: { path?: string; query?: string }) => {
+    if (command === "load_library_settings")
+      return { libraryPath: "/library", pinnedFolders: ["/pinned"] };
+    if (command === "list_folder") return [];
+    if (command === "find_scripts") {
+      if (args?.query === "none") return { matches: [], truncated: false };
+      if (args?.query === "boom") throw "Disk offline";
+      return {
+        matches: [
+          { name: "revenue.py", path: "/library/revenue.py", folder: "library" },
+          { name: "retention.rs", path: "/pinned/sub/retention.rs", folder: "pinned/sub" },
+        ],
+        truncated: true,
+      };
+    }
+    if (command === "read_script") {
+      return { path: args?.path, name: "retention.rs", source: "fn main() {}" };
+    }
+    return undefined;
+  });
+  render(<App />);
+  await screen.findByText("Library");
+
+  // Switch to Schema and hide sidebar first to verify Ctrl+P unhides and switches to Explorer.
+  fireEvent.click(screen.getByRole("tab", { name: "Schema" }));
+  fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
+
+  const editor = screen.getByLabelText("Code");
+  editor.focus();
+  expect(fireEvent.keyDown(editor, { key: "p", ctrlKey: true })).toBe(false);
+
+  const search = screen.getByLabelText("Find scripts");
+  expect(search).toHaveFocus();
+  expect(screen.getByRole("tab", { name: "Explorer" })).toHaveAttribute("aria-selected", "true");
+
+  fireEvent.change(search, { target: { value: "re" } });
+  expect(await screen.findByText("retention.rs")).toBeInTheDocument();
+  expect(screen.getByText("pinned/sub")).toBeInTheDocument();
+  expect(screen.getByText("Showing first 2 matches.")).toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledWith("find_scripts", {
+    query: "re",
+    requestSeq: expect.any(Number),
+  });
+
+  // ArrowDown moves selection to second match and Enter opens it.
+  fireEvent.keyDown(search, { key: "ArrowDown" });
+  fireEvent.keyDown(search, { key: "Enter" });
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("read_script", {
+      path: "/pinned/sub/retention.rs",
+    }),
+  );
+
+  // Empty results and errors are reported honestly.
+  fireEvent.change(search, { target: { value: "none" } });
+  expect(await screen.findByText("No scripts match")).toBeInTheDocument();
+
+  fireEvent.change(search, { target: { value: "boom" } });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Disk offline");
+  expect(screen.queryByText("No scripts match")).not.toBeInTheDocument();
+
+  // Escape clears the query and returns focus to the active editor.
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(search).toHaveValue("");
+  expect(screen.getByLabelText("Code")).toHaveFocus();
+});
+
+test("Ctrl+K inside the editor is not intercepted by the app", () => {
+  invoke.mockResolvedValue(undefined);
+  render(<App />);
+  const editor = screen.getByLabelText("Code");
+  editor.focus();
+
+  const notCancelled = fireEvent.keyDown(editor, { key: "k", ctrlKey: true });
+  expect(notCancelled).toBe(true);
+  expect(editor).toHaveFocus();
+  expect(screen.getByLabelText("Find scripts")).not.toHaveFocus();
+});
+
+test("sidebar shows New script, language badges, collapsed Samples with session memory, and pinned Secrets names only", async () => {
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "load_library_settings")
+      return { libraryPath: "/library", pinnedFolders: [] };
+    if (command === "list_folder")
+      return [
+        { name: "revenue.py", path: "/library/revenue.py", isDir: false },
+        { name: "orders.sql", path: "/library/orders.sql", isDir: false },
+      ];
+    if (command === "list_samples")
+      return [
+        {
+          id: "python/hello",
+          name: "hello.py",
+          title: "Hello, world!",
+          language: "python",
+          source: "print(1)",
+        },
+      ];
+    if (command === "list_connections")
+      return [{ id: "c1", name: "analytics-pg", kind: "postgres" }];
+    if (command === "list_secrets")
+      return [
+        { name: "PG_READONLY", origin: "vault" },
+        { name: "SESSION_KEY", origin: "session" },
+      ];
+    return undefined;
+  });
+
+  render(<App />);
+  const sidebar = screen.getByRole("complementary", { name: "Library" });
+
+  // Sidebar New script button opens NewScriptMenu.
+  fireEvent.click(within(sidebar).getByRole("button", { name: "New script" }));
+  expect(screen.getByRole("dialog", { name: "New script" })).toBeInTheDocument();
+  fireEvent.keyDown(screen.getByRole("dialog", { name: "New script" }), { key: "Escape" });
+
+  // Library files show language chips matching tabs.
+  await within(sidebar).findByRole("button", { name: "revenue.py" });
+  const chips = Array.from(sidebar.querySelectorAll(".tree .language-chip")).map(
+    (el) => el.textContent,
+  );
+  expect(chips).toEqual(["Py", "SQL"]);
+
+  // Samples starts collapsed and remembers expanded state within the session.
+  const samplesBtn = within(sidebar).getByRole("button", { name: "Samples" });
+  expect(samplesBtn).toHaveAttribute("aria-expanded", "false");
+  expect(within(sidebar).queryByText("Opening one makes an unsaved copy.")).not.toBeInTheDocument();
+
+  fireEvent.click(samplesBtn);
+  expect(samplesBtn).toHaveAttribute("aria-expanded", "true");
+  expect(within(sidebar).getByText("Opening one makes an unsaved copy.")).toBeInTheDocument();
+
+  fireEvent.click(within(sidebar).getByRole("tab", { name: "Schema" }));
+  fireEvent.click(within(sidebar).getByRole("tab", { name: "Explorer" }));
+  expect(samplesBtn).toHaveAttribute("aria-expanded", "true");
+
+  // Connections and Secrets are separate pinned sections; Secrets shows names only.
+  expect(await within(sidebar).findByText("PG_READONLY")).toBeInTheDocument();
+  expect(within(sidebar).getByText("SESSION_KEY")).toBeInTheDocument();
+  expect(within(sidebar).getByRole("button", { name: "Connections" })).toHaveTextContent("Manage…");
+  expect(within(sidebar).getByRole("button", { name: "Secrets" })).toHaveTextContent("Manage…");
+});
+
+test("Find scripts ignores Enter while a newer query is pending, uses combobox/listbox semantics, scrolls active result into view, and handles warnings/stopped-early notes", async () => {
+  let resolveCohort: ((value: unknown) => void) | undefined;
+  invoke.mockImplementation(async (command: string, args?: { path?: string; query?: string }) => {
+    if (command === "load_library_settings")
+      return { libraryPath: "/library", pinnedFolders: ["/pinned"] };
+    if (command === "list_folder") return [];
+    if (command === "find_scripts") {
+      if (args?.query === "re") {
+        return {
+          matches: [
+            { name: "revenue.py", path: "/library/revenue.py", folder: "library" },
+            { name: "retention.rs", path: "/pinned/retention.rs", folder: "pinned" },
+            { name: "report.sql", path: "/library/report.sql", folder: "library" },
+          ],
+          truncated: true,
+          stoppedEarly: true,
+          warnings: ["Couldn't search missing-pin"],
+        };
+      }
+      if (args?.query === "cohort") {
+        return new Promise((resolve) => {
+          resolveCohort = resolve;
+        });
+      }
+      return { matches: [], truncated: false, stoppedEarly: false, warnings: [] };
+    }
+    if (command === "read_script") {
+      return { path: args?.path, name: "cohort.py", source: "print(1)\n" };
+    }
+    return undefined;
+  });
+
+  const scrollIntoView = vi.fn();
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = scrollIntoView;
+  try {
+    render(<App />);
+    await screen.findByText("Library");
+
+    const search = screen.getByRole("combobox", { name: "Find scripts" });
+    expect(search).toHaveAttribute("aria-expanded", "false");
+    expect(search).toHaveAttribute("aria-controls", "find-scripts-listbox");
+
+    fireEvent.change(search, { target: { value: "re" } });
+    expect(await screen.findByText("revenue.py")).toBeInTheDocument();
+    expect(search).toHaveAttribute("aria-expanded", "true");
+    expect(search).toHaveAttribute("aria-activedescendant", "find-match-0");
+
+    // Partial-search warning and stopped-early note are shown.
+    expect(screen.getByText("Couldn't search missing-pin")).toBeInTheDocument();
+    expect(screen.getByText(/Search stopped early/)).toBeInTheDocument();
+
+    // Options have role="option", are not separately tabbable, and scrollIntoView on ArrowUp.
+    const listbox = screen.getByRole("listbox", { name: "Matching scripts" });
+    expect(listbox).toHaveAttribute("id", "find-scripts-listbox");
+    const options = within(listbox).getAllByRole("option");
+    expect(options).toHaveLength(3);
+    for (const option of options) {
+      expect(option).toHaveAttribute("tabindex", "-1");
+    }
+    scrollIntoView.mockClear();
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    expect(search).toHaveAttribute("aria-activedescendant", "find-match-2");
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+
+    // Typing a new query invalidates old results so Enter while pending does NOT open stale revenue.py.
+    fireEvent.change(search, { target: { value: "cohort" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(invoke).not.toHaveBeenCalledWith("read_script", expect.anything());
+
+    // Once the pending query resolves, Enter opens the matching script for the current query.
+    await waitFor(() => expect(resolveCohort).toBeDefined());
+    resolveCohort?.({
+      matches: [{ name: "cohort.py", path: "/pinned/cohort.py", folder: "pinned" }],
+      truncated: false,
+      stoppedEarly: false,
+      warnings: [],
+    });
+    expect(await screen.findByText("cohort.py")).toBeInTheDocument();
+    fireEvent.keyDown(search, { key: "Enter" });
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("read_script", { path: "/pinned/cohort.py" }),
+    );
+
+    // Pressing Escape when a result button itself holds focus still clears Find and returns focus.
+    const resultOption = screen.getByRole("option", { name: /cohort\.py/ });
+    resultOption.focus();
+    fireEvent.keyDown(resultOption, { key: "Escape" });
+    expect(search).toHaveValue("");
+    expect(screen.getByLabelText("Code")).toHaveFocus();
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});
+
+test("at <=640px startup, Ctrl+P opens Find and Escape returns focus to the editor and re-hides the sidebar", async () => {
+  const originalMatchMedia = window.matchMedia;
+  window.matchMedia = vi.fn((query: string) => ({
+    matches: query === "(max-width: 640px)",
+    media: query,
+    onchange: null,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  })) as unknown as typeof window.matchMedia;
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "load_library_settings")
+      return { libraryPath: "/library", pinnedFolders: [] };
+    if (command === "list_folder") return [];
+    return undefined;
+  });
+  try {
+    render(<App />);
+    const sidebar = document.getElementById("library-sidebar")!;
+    expect(sidebar).toHaveAttribute("hidden");
+    expect(document.activeElement).toBe(document.body);
+
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+    expect(sidebar).not.toHaveAttribute("hidden");
+    const search = screen.getByRole("combobox", { name: "Find scripts" });
+    expect(search).toHaveFocus();
+
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(sidebar).toHaveAttribute("hidden");
+    expect(screen.getByLabelText("Code")).toHaveFocus();
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
+test("Ctrl+P and Ctrl+B close the New script popover before moving focus or hiding the sidebar", async () => {
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "load_library_settings")
+      return { libraryPath: "/library", pinnedFolders: [] };
+    if (command === "list_folder") return [];
+    return undefined;
+  });
+  render(<App />);
+  const sidebar = screen.getByRole("complementary", { name: "Library" });
+
+  // Open sidebar New script popover, then press Ctrl+P -> popover closes, Find gets focus.
+  fireEvent.click(within(sidebar).getByRole("button", { name: "New script" }));
+  expect(screen.getByRole("dialog", { name: "New script" })).toBeInTheDocument();
+  fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+  expect(screen.queryByRole("dialog", { name: "New script" })).not.toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "Find scripts" })).toHaveFocus();
+
+  // Open sidebar New script popover, then press Ctrl+B -> popover closes, sidebar hides.
+  fireEvent.click(within(sidebar).getByRole("button", { name: "New script" }));
+  expect(screen.getByRole("dialog", { name: "New script" })).toBeInTheDocument();
+  fireEvent.keyDown(window, { key: "b", ctrlKey: true });
+  expect(screen.queryByRole("dialog", { name: "New script" })).not.toBeInTheDocument();
+  expect(document.getElementById("library-sidebar")).toHaveAttribute("hidden");
+});
+
+test("Find scripts sends monotonic requestSeq, ignores stale aborts, and leaves Searching… if the active request aborts", async () => {
+  const seenSeqs: number[] = [];
+  let resolveFirst: ((value: unknown) => void) | undefined;
+  let resolveSecond: ((value: unknown) => void) | undefined;
+  invoke.mockImplementation(
+    async (command: string, args?: { query?: string; requestSeq?: number }) => {
+      if (command === "load_library_settings")
+        return { libraryPath: "/library", pinnedFolders: [] };
+      if (command === "list_folder") return [];
+      if (command === "find_scripts") {
+        if (typeof args?.requestSeq === "number") seenSeqs.push(args.requestSeq);
+        if (args?.query === "first") {
+          return new Promise((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        if (args?.query === "second") {
+          return new Promise((resolve) => {
+            resolveSecond = resolve;
+          });
+        }
+        if (args?.query === "aborted") {
+          return {
+            matches: [],
+            truncated: false,
+            stoppedEarly: false,
+            warnings: [],
+            aborted: true,
+          };
+        }
+      }
+      return undefined;
+    },
+  );
+
+  render(<App />);
+  await screen.findByText("Library");
+  const search = screen.getByRole("combobox", { name: "Find scripts" });
+
+  // Start request 1, wait for it to invoke, then type request 2.
+  fireEvent.change(search, { target: { value: "first" } });
+  await waitFor(() => expect(resolveFirst).toBeDefined());
+  fireEvent.change(search, { target: { value: "second" } });
+  await waitFor(() => expect(resolveSecond).toBeDefined());
+  expect(seenSeqs.length).toBeGreaterThanOrEqual(2);
+  expect(seenSeqs[1]).toBeGreaterThan(seenSeqs[0]);
+
+  // A stale aborted reply from request 1 must NOT clear Searching… for request 2.
+  resolveFirst?.({
+    matches: [],
+    truncated: false,
+    stoppedEarly: false,
+    warnings: [],
+    aborted: true,
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(screen.getByText("Searching…")).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  // Resolving request 2 settles normally.
+  resolveSecond?.({
+    matches: [{ name: "second.py", path: "/library/second.py", folder: "library" }],
+    truncated: false,
+    stoppedEarly: false,
+    warnings: [],
+    aborted: false,
+  });
+  expect(await screen.findByText("second.py")).toBeInTheDocument();
+
+  // If the active request itself settles with aborted: true, Find must leave Searching….
+  fireEvent.change(search, { target: { value: "aborted" } });
+  expect(await screen.findByRole("alert")).toHaveTextContent(/interrupted/i);
+  expect(screen.queryByText("Searching…")).not.toBeInTheDocument();
+});
+
+test("opening Find at <=640px, resizing to wide, and pressing Escape keeps wide sidebar open without persisting collapsed", async () => {
+  const narrowQuery = Object.assign(new EventTarget(), {
+    matches: true,
+    media: "(max-width: 640px)",
+  });
+  const stackedQuery = Object.assign(new EventTarget(), {
+    matches: true,
+    media: "(max-width: 900px)",
+  });
+  vi.stubGlobal("matchMedia", (query: string) =>
+    query.includes("640px") ? narrowQuery : stackedQuery,
+  );
+  const setItem = vi.spyOn(Storage.prototype, "setItem");
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "load_library_settings")
+      return { libraryPath: "/library", pinnedFolders: [] };
+    if (command === "list_folder") return [];
+    return undefined;
+  });
+
+  render(<App />);
+  const sidebar = document.getElementById("library-sidebar")!;
+  expect(sidebar).toHaveAttribute("hidden");
+
+  // Open Find at 640px -> temporarily reveals narrow sidebar.
+  fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+  expect(sidebar).not.toHaveAttribute("hidden");
+  const search = screen.getByRole("combobox", { name: "Find scripts" });
+  expect(search).toHaveFocus();
+
+  // Resize to 1500px while Find is still focused.
+  act(() => {
+    narrowQuery.matches = false;
+    narrowQuery.dispatchEvent(Object.assign(new Event("change"), { matches: false }));
+    stackedQuery.matches = false;
+    stackedQuery.dispatchEvent(Object.assign(new Event("change"), { matches: false }));
+  });
+  expect(sidebar).not.toHaveAttribute("hidden");
+
+  // Pressing Escape must keep the wide sidebar visible and never persist collapsed.
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(sidebar).not.toHaveAttribute("hidden");
+  expect(localStorage.getItem("codingpad.sidebarCollapsed")).toBeNull();
+  expect(setItem).not.toHaveBeenCalledWith("codingpad.sidebarCollapsed", expect.anything());
+  expect(screen.getByLabelText("Code")).toHaveFocus();
+
+  // Resizing back to 640px confirms the temporary narrow reveal was undone.
+  act(() => {
+    narrowQuery.matches = true;
+    narrowQuery.dispatchEvent(Object.assign(new Event("change"), { matches: true }));
+  });
+  expect(sidebar).toHaveAttribute("hidden");
 });

@@ -18,7 +18,10 @@ use std::{
     fs,
     io::Write,
     path::PathBuf,
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{ipc::Channel, Manager, State};
@@ -581,6 +584,41 @@ fn list_folder(path: String) -> Result<Vec<FolderEntry>, String> {
     store::list_folder(PathBuf::from(path).as_path())
 }
 
+#[derive(Default)]
+struct FindScriptsGeneration(Arc<AtomicU64>);
+
+#[tauri::command]
+async fn find_scripts(
+    app: tauri::AppHandle,
+    generation: State<'_, FindScriptsGeneration>,
+    query: String,
+    request_seq: Option<u64>,
+) -> Result<store::FindScriptsResult, String> {
+    let counter = Arc::clone(&generation.0);
+    let seq = match request_seq {
+        Some(seq) => {
+            counter.fetch_max(seq, Ordering::SeqCst);
+            seq
+        }
+        None => counter.fetch_add(1, Ordering::SeqCst) + 1,
+    };
+    if counter.load(Ordering::Acquire) > seq {
+        return Ok(store::FindScriptsResult::aborted());
+    }
+    let settings = store::load_settings(&settings_path(&app)?, &default_library(&app));
+    if counter.load(Ordering::Acquire) > seq {
+        return Ok(store::FindScriptsResult::aborted());
+    }
+    let mut paths = Vec::with_capacity(1 + settings.pinned_folders.len());
+    paths.push(PathBuf::from(settings.library_path));
+    paths.extend(settings.pinned_folders.into_iter().map(PathBuf::from));
+    tauri::async_runtime::spawn_blocking(move || {
+        store::find_scripts_cancellable(&paths, &query, &counter, seq)
+    })
+    .await
+    .map_err(|error| format!("Could not search scripts: {error}"))?
+}
+
 #[tauri::command]
 fn read_script(path: String) -> Result<ScriptFile, String> {
     store::read_script(PathBuf::from(path).as_path())
@@ -611,7 +649,12 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .on_page_load(|_, payload| {
+        .on_page_load(|window, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                if let Some(generation) = window.try_state::<FindScriptsGeneration>() {
+                    generation.0.store(0, Ordering::SeqCst);
+                }
+            }
             bench_phase(
                 match payload.event() {
                     tauri::webview::PageLoadEvent::Started => "webview_load_started",
@@ -639,6 +682,7 @@ fn main() {
             app.manage(supervisor);
             app.manage(Toolchains::new(data_dir.clone()));
             app.manage(Exports::default());
+            app.manage(FindScriptsGeneration::default());
             app.manage(
                 LanguageServers::with_data_dir_and_databases(data_dir, sql)
                     .with_shadow_projects(shadow_projects),
@@ -686,6 +730,7 @@ fn main() {
             load_library_settings,
             save_library_settings,
             list_folder,
+            find_scripts,
             read_script,
             write_script
         ])

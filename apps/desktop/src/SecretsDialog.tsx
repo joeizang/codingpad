@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-type SecretOrigin = "vault" | "session";
+export type SecretOrigin = "vault" | "session";
 
-type SecretEntry = {
+export type SecretEntry = {
   name: string;
   origin: SecretOrigin;
 };

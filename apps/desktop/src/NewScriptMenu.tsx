@@ -186,7 +186,7 @@ export function NewScriptMenu({ open, anchor, lastConnection, onCreate, onClose 
             data-language={item.id}
             onClick={() => choose(item.id)}
           >
-            <span className="language-chip">{item.chip}</span>
+            <span className={`language-chip lang-${item.id}`}>{item.chip}</span>
             <span>
               <strong>{item.name}</strong>
               <small>{item.detail}</small>

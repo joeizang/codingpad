@@ -1,10 +1,30 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import {
+  Check,
+  CircleAlert,
+  CircleCheck,
+  Copy,
+  Database,
+  Eraser,
+  FileText,
+  HardDrive,
+  Package,
+  PanelLeft,
+  Play,
+  Plus,
+  RotateCcw,
+  Save,
+  Square,
+  TriangleAlert,
+  X,
+} from "lucide-react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -54,6 +74,11 @@ import type { Sample } from "./samples";
 import {
   SCRIPT_LANGUAGES, languageLabel, scriptLanguage, scriptLanguageDetails, type ScriptLanguage,
 } from "./scriptLanguages";
+import {
+  formatResultsText,
+  hasCopyableResults,
+  type LoadedTableState,
+} from "./resultsText";
 
 const SAMPLE = `from codingpad import dump
 
@@ -114,6 +139,7 @@ type Script = {
   status: string;
   version: number;
   updates: Record<string, DumpNode>;
+  tablePages: Record<string, LoadedTableState>;
   controlling?: boolean;
   error?: string;
   missingToolchain?: Toolchain;
@@ -221,15 +247,48 @@ const newScript = (
   status: "Ready",
   version: 0,
   updates: {},
+  tablePages: {},
 });
 
 const EMPTY_DIAGNOSTICS: CompileDiagnostic[] = [];
 
 const SPLIT_KEY = "codingpad.editorSplit";
+const DEFAULT_SPLIT = 0.55;
+const MIN_SPLIT = 0.2;
+const MAX_SPLIT = 0.85;
+const MIN_SIDE_PANE_PX = 220;
+const MIN_STACKED_PANE_PX = 120;
+const SPLITTER_LAYOUT_PX = 1;
 const LAST_CONNECTION_KEY = "codingpad.lastConnection";
 const SIDEBAR_COLLAPSED_KEY = "codingpad.sidebarCollapsed";
 const SIDEBAR_ID = "library-sidebar";
-const clampSplit = (value: number) => Math.min(0.85, Math.max(0.2, value));
+
+export function splitBoundsForAxis(
+  axisLength: number,
+  stacked: boolean,
+): { min: number; max: number } {
+  if (!Number.isFinite(axisLength) || axisLength <= 0) {
+    return { min: MIN_SPLIT, max: MAX_SPLIT };
+  }
+  const paneMin = stacked ? MIN_STACKED_PANE_PX : MIN_SIDE_PANE_PX;
+  const minForEditor = paneMin / axisLength;
+  const maxForResults = (axisLength - paneMin - SPLITTER_LAYOUT_PX) / axisLength;
+  if (minForEditor > maxForResults) {
+    return { min: 0.5, max: 0.5 };
+  }
+  const min = Math.max(MIN_SPLIT, minForEditor);
+  const max = Math.min(MAX_SPLIT, maxForResults);
+  if (min > max) {
+    const mid = Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, (min + max) / 2));
+    return { min: mid, max: mid };
+  }
+  return { min, max };
+}
+
+const clampSplit = (
+  value: number,
+  bounds: { min: number; max: number } = { min: MIN_SPLIT, max: MAX_SPLIT },
+) => Math.min(bounds.max, Math.max(bounds.min, value));
 
 // Browser storage can be unavailable; these are conveniences, never required.
 function readStored(key: string): string | null {
@@ -285,6 +344,8 @@ export default function App() {
   );
   const [narrowSidebarQuery] = useState(() => window.matchMedia?.("(max-width: 640px)"));
   const [isNarrow, setIsNarrow] = useState(() => narrowSidebarQuery?.matches ?? false);
+  const [stackedLayoutQuery] = useState(() => window.matchMedia?.("(max-width: 900px)"));
+  const [isStacked, setIsStacked] = useState(() => stackedLayoutQuery?.matches ?? false);
   const [wideSidebarCollapsed, setWideSidebarCollapsed] = useState(
     () => readStored(SIDEBAR_COLLAPSED_KEY) === "true",
   );
@@ -309,8 +370,16 @@ export default function App() {
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
   const [split, setSplit] = useState(() => {
     const stored = Number(readStored(SPLIT_KEY));
-    return stored ? clampSplit(stored) : 0.58;
+    return Number.isFinite(stored) && stored > 0
+      ? clampSplit(stored)
+      : DEFAULT_SPLIT;
   });
+  const [workspaceSize, setWorkspaceSize] = useState({ width: 0, height: 0 });
+  const [copyFeedback, setCopyFeedback] = useState<{
+    scriptId: string;
+    status: "copied" | "failed";
+  } | null>(null);
+  const copiedTimer = useRef<number | null>(null);
   const workspace = useRef<HTMLDivElement>(null);
   const [installProgress, setInstallProgress] = useState<string | null>(null);
   const installingToolchain = useRef(false);
@@ -335,6 +404,33 @@ export default function App() {
     narrowSidebarQuery.addEventListener("change", onChange);
     return () => narrowSidebarQuery.removeEventListener("change", onChange);
   }, [moveFocusFromSidebar, narrowSidebarOpen, narrowSidebarQuery, wideSidebarCollapsed]);
+  useEffect(() => {
+    if (!stackedLayoutQuery) return;
+    const onChange = (event: MediaQueryListEvent) => setIsStacked(event.matches);
+    stackedLayoutQuery.addEventListener("change", onChange);
+    return () => stackedLayoutQuery.removeEventListener("change", onChange);
+  }, [stackedLayoutQuery]);
+  useLayoutEffect(() => {
+    const area = workspace.current;
+    if (!area) return;
+    const measure = () => {
+      const rect = area.getBoundingClientRect();
+      setWorkspaceSize((prev) =>
+        Math.abs(prev.width - rect.width) < 0.5 &&
+        Math.abs(prev.height - rect.height) < 0.5
+          ? prev
+          : { width: rect.width, height: rect.height },
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(measure);
+      observer.observe(area);
+      return () => observer.disconnect();
+    }
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [sidebarCollapsed, isStacked]);
   useEffect(() => {
     invoke<LibrarySettings | null>("load_library_settings")
       .then((loaded) => {
@@ -383,6 +479,7 @@ export default function App() {
       frames.current.clear();
       generation.current.clear();
       running.current.clear();
+      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
     },
     [],
   );
@@ -436,6 +533,7 @@ export default function App() {
       missingToolchain: undefined,
       version,
       updates: {},
+      tablePages: {},
       compilation: undefined,
       error: undefined,
       elapsed: undefined,
@@ -528,6 +626,7 @@ export default function App() {
       missingToolchain: undefined,
       version,
       updates: {},
+      tablePages: {},
       compilation: undefined,
       error: undefined,
       elapsed: undefined,
@@ -627,6 +726,7 @@ export default function App() {
           ...item,
           output: [],
           updates: {},
+          tablePages: {},
           version: item.version + 1,
           status: "Reset · cache cleared",
         }));
@@ -719,10 +819,106 @@ export default function App() {
     }
   }
 
-  function resizeTo(next: number) {
-    const value = clampSplit(next);
+  const splitAxisLength = isStacked ? workspaceSize.height : workspaceSize.width;
+  const splitBounds = splitBoundsForAxis(splitAxisLength, isStacked);
+  const effectiveSplit = clampSplit(split, splitBounds);
+  const ariaSplitMin = Math.round(splitBounds.min * 100);
+  const ariaSplitMax = Math.max(ariaSplitMin, Math.round(splitBounds.max * 100));
+  const ariaSplitNow = Math.min(
+    ariaSplitMax,
+    Math.max(ariaSplitMin, Math.round(effectiveSplit * 100)),
+  );
+
+  function resizeTo(next: number, bounds = splitBounds) {
+    const value = clampSplit(next, bounds);
     setSplit(value);
     writeStored(SPLIT_KEY, value.toFixed(3));
+  }
+
+  function recordTablePage(
+    scriptId: string,
+    version: number,
+    handle: string,
+    pageOffset: number,
+    rows: DumpNode[][],
+    total: number,
+    totalKnown: boolean,
+  ) {
+    update(scriptId, (item) => {
+      if (item.version !== version) return item;
+      const existing = item.tablePages[handle];
+      const nextTotalKnown = existing?.totalKnown ? true : totalKnown;
+      const nextTotal = existing?.totalKnown
+        ? existing.total
+        : totalKnown
+          ? total
+          : Math.max(existing?.total ?? 0, total);
+      return {
+        ...item,
+        tablePages: {
+          ...item.tablePages,
+          [handle]: {
+            pages: { ...(existing?.pages ?? {}), [pageOffset]: rows },
+            total: nextTotal,
+            totalKnown: nextTotalKnown,
+          },
+        },
+      };
+    });
+  }
+
+  function showCopyFeedback(scriptId: string, status: "copied" | "failed") {
+    setCopyFeedback({ scriptId, status });
+    if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
+    copiedTimer.current = window.setTimeout(
+      () => {
+        copiedTimer.current = null;
+        setCopyFeedback(null);
+      },
+      status === "failed" ? 2500 : 1500,
+    );
+  }
+
+  async function copyResults(script: Script) {
+    const text = formatResultsText(
+      script.output,
+      script.updates,
+      script.error,
+      script.tablePages,
+    );
+    if (text.length === 0) return;
+    const clipboard = navigator.clipboard;
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      showCopyFeedback(script.id, "failed");
+      return;
+    }
+    try {
+      await clipboard.writeText(text);
+      showCopyFeedback(script.id, "copied");
+    } catch {
+      // Clipboard access can be denied in restricted environments; never log the content.
+      showCopyFeedback(script.id, "failed");
+    }
+  }
+
+  function clearResults(script: Script) {
+    if (script.output.length === 0 && !script.error) return;
+    if (copyFeedback?.scriptId === script.id) {
+      if (copiedTimer.current !== null) {
+        window.clearTimeout(copiedTimer.current);
+        copiedTimer.current = null;
+      }
+      setCopyFeedback(null);
+    }
+    update(script.id, (item) => ({
+      ...item,
+      output: [],
+      updates: {},
+      tablePages: {},
+      error: undefined,
+      missingToolchain: undefined,
+      ...(item.running ? {} : { elapsed: undefined, status: "Ready" }),
+    }));
   }
 
   function startResize(event: ReactPointerEvent<HTMLDivElement>) {
@@ -733,7 +929,19 @@ export default function App() {
     handle.setPointerCapture?.(event.pointerId);
     const move = (moved: PointerEvent) => {
       const rect = area.getBoundingClientRect();
-      if (rect.height > 0) resizeTo((moved.clientY - rect.top) / rect.height);
+      if (isStacked) {
+        if (rect.height > 0) {
+          resizeTo(
+            (moved.clientY - rect.top) / rect.height,
+            splitBoundsForAxis(rect.height, true),
+          );
+        }
+      } else if (rect.width > 0) {
+        resizeTo(
+          (moved.clientX - rect.left) / rect.width,
+          splitBoundsForAxis(rect.width, false),
+        );
+      }
     };
     const stop = () => {
       handle.removeEventListener("pointermove", move);
@@ -803,6 +1011,7 @@ export default function App() {
         status: "Ready",
         version: 0,
         updates: {},
+        tablePages: {},
       };
       scriptsRef.current = [...scriptsRef.current, script];
       setScripts((all) =>
@@ -845,6 +1054,7 @@ export default function App() {
       status: "Ready",
       version: 0,
       updates: {},
+      tablePages: {},
     };
     scriptsRef.current = [...scriptsRef.current, script];
     setScripts((all) => [...all, script]);
@@ -1045,6 +1255,24 @@ export default function App() {
     : active.error || active.status === "Script error"
       ? "failed"
       : "idle";
+  const runSuccess =
+    !active.running && active.status === "Finished" && !active.error;
+  const hasResults = active.output.length > 0 || Boolean(active.error);
+  const canCopyResults = hasCopyableResults(active.output, active.error);
+  const copyStatus =
+    copyFeedback?.scriptId === active.id ? copyFeedback.status : "idle";
+  const copyLabel =
+    copyStatus === "copied"
+      ? "Copied"
+      : copyStatus === "failed"
+        ? "Copy failed"
+        : "Copy";
+  const copyTitle =
+    copyStatus === "copied"
+      ? "Copied results"
+      : copyStatus === "failed"
+        ? "Could not copy results to the clipboard"
+        : "Copy results";
   const diagnostics = intelligenceLabel(intelligence);
   const runDisabled =
     !runnable || active.running || active.controlling || installProgress !== null;
@@ -1057,6 +1285,10 @@ export default function App() {
       )}
       <header className="topbar">
         <div className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            c.
+          </span>
+          <strong>CodingPad</strong>
           <button
             ref={sidebarToggle}
             type="button"
@@ -1067,22 +1299,8 @@ export default function App() {
             title={`${sidebarToggleLabel} (Ctrl+B / ⌘B)`}
             onClick={toggleSidebar}
           >
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 18 18"
-              fill="none"
-              stroke="currentColor"
-              aria-hidden="true"
-            >
-              <rect x="2.5" y="3.5" width="13" height="11" rx="1.5" />
-              <path d="M7 3.5v11" />
-            </svg>
+            <PanelLeft size={16} strokeWidth={1.75} aria-hidden="true" />
           </button>
-          <span className="brand-mark" aria-hidden>
-            c.
-          </span>
-          <strong>CodingPad</strong>
         </div>
         <nav className="tabs" aria-label="Open scripts">
           {scripts.map((script) => {
@@ -1093,28 +1311,35 @@ export default function App() {
                 key={script.id}
               >
                 <button
+                  type="button"
                   className="tab-open"
                   aria-current={script.id === activeId ? "page" : undefined}
                   title={script.path}
                   onClick={() => setActiveId(script.id)}
                 >
-                  <span className="language-chip" aria-hidden>
-                    {scriptLanguageDetails(scriptLang)?.chip ?? "TXT"}
+                  <span
+                    className={`language-chip lang-${scriptLang}`}
+                    aria-hidden="true"
+                  >
+                    {scriptLanguageDetails(scriptLang)?.chip ?? "Txt"}
                   </span>
-                  {script.name}
+                  <span className="tab-name">{script.name}</span>
                   {script.dirty && (
-                    <span className="dirty-dot" aria-hidden />
+                    <span className="dirty-dot" aria-hidden="true" />
                   )}
-                  {script.running && <span className="tab-running"> · running</span>}
+                  {script.running && (
+                    <span className="tab-running"> · running</span>
+                  )}
                 </button>
                 {scripts.length > 1 && (
                   <button
+                    type="button"
                     className="tab-close"
                     aria-label={`Close ${script.name}`}
                     disabled={script.running || script.controlling || closing}
                     onClick={() => void closeScript(script)}
                   >
-                    ×
+                    <X size={13} strokeWidth={1.75} aria-hidden="true" />
                   </button>
                 )}
               </div>
@@ -1122,6 +1347,7 @@ export default function App() {
           })}
           <button
             ref={newScriptButton}
+            type="button"
             className={`new-script-button ${newScriptOpen ? "open" : ""}`}
             aria-label="New script"
             aria-haspopup="dialog"
@@ -1129,35 +1355,48 @@ export default function App() {
             title="New script (Ctrl+N)"
             onClick={() => setNewScriptOpen((open) => !open)}
           >
-            +
+            <Plus size={16} strokeWidth={1.75} aria-hidden="true" />
           </button>
         </nav>
         <div className="run-controls">
           <button
-            className="control-button"
-            disabled={!active.running || active.controlling}
-            onClick={() => void controlScript(active, "stop")}
-          >
-            Stop
-          </button>
-          <button
-            className="control-button"
+            type="button"
+            className="control-button reset-button"
             disabled={active.running || active.controlling}
+            title="Reset warm kernel and clear cache()"
             onClick={() => void controlScript(active, "reset")}
           >
-            Reset
+            <RotateCcw size={15} strokeWidth={1.75} aria-hidden="true" />
+            <span>Reset</span>
           </button>
-          <button
-            className="run-button"
-            disabled={runDisabled}
-            title={
-              runnable ? undefined : "Only Python, C# and SQL scripts run in this build"
-            }
-            onClick={() => void runScript(active)}
-          >
-            {active.running ? "Running…" : "▶ Run"}
-            <kbd aria-hidden>Ctrl ↵</kbd>
-          </button>
+          {active.running ? (
+            <button
+              type="button"
+              className="run-button is-running"
+              disabled={active.controlling}
+              title="Stop running script"
+              onClick={() => void controlScript(active, "stop")}
+            >
+              <Square size={13} strokeWidth={2} fill="currentColor" aria-hidden="true" />
+              <span>Stop</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="run-button"
+              disabled={runDisabled}
+              title={
+                runnable
+                  ? "Run script (Ctrl+Enter)"
+                  : "Only Python, C#, TypeScript, Rust and SQL scripts run in this build"
+              }
+              onClick={() => void runScript(active)}
+            >
+              <Play size={14} strokeWidth={2} fill="currentColor" aria-hidden="true" />
+              <span>Run</span>
+              <kbd aria-hidden="true">Ctrl ↵</kbd>
+            </button>
+          )}
         </div>
       </header>
       <NewScriptMenu
@@ -1168,48 +1407,6 @@ export default function App() {
         onClose={() => setNewScriptOpen(false)}
       />
       {availableUpdate && <UpdateNotice update={availableUpdate} />}
-      <div className="context-strip">
-        <div className="context-sidebar" />
-        <span className="context-item">
-          Language <b>{languageLabel(language)}</b>
-        </span>
-        <span className="context-item">
-          Connection{" "}
-          {connectionName ? (
-            <>
-              <b>{connectionName}</b>
-              {(attached || connectionName === SAMPLE_CONNECTION) && (
-                <span className="context-detail">
-                  {attached ? attached.kind : "sample"}
-                </span>
-              )}
-            </>
-          ) : (
-            <span className="context-detail">None</span>
-          )}
-        </span>
-        {packages.length > 0 && (
-          <span className="context-item" title={packages.join(", ")}>
-            Packages <b>{packages.join(", ")}</b>
-          </span>
-        )}
-        {otherHeader && (
-          <span className="context-item" title={activeHeader?.line}>
-            Header <b>{otherHeader}</b>
-          </span>
-        )}
-        <div className="context-actions">
-          {language === "rust" && (
-            <button onClick={() => setRustBuildCacheOpen(true)}>Build cache…</button>
-          )}
-          <button aria-label="Save" onClick={() => void saveScript(active)}>
-            Save
-          </button>
-          <button aria-label="Save as" onClick={() => void saveScript(active, true)}>
-            Save as…
-          </button>
-        </div>
-      </div>
       <div className="main-area">
         <Sidebar
           id={SIDEBAR_ID}
@@ -1246,12 +1443,105 @@ export default function App() {
             />
           }
         />
-        <div className="workspace" ref={workspace}>
+        <div
+          className={isStacked ? "workspace stacked" : "workspace"}
+          ref={workspace}
+        >
           <section
             className="editor-pane"
             aria-label={`${languageLabel(language)} editor`}
-            style={{ flexBasis: `${split * 100}%` }}
+            style={{ flexBasis: `${effectiveSplit * 100}%` }}
           >
+            <div className="pane-bar editor-bar">
+              <span
+                className="context-item context-lang"
+                title={`Language: ${languageLabel(language)}`}
+              >
+                <b>{languageLabel(language)}</b>
+              </span>
+              <span className="vsep" aria-hidden="true" />
+              <span
+                className={`context-item context-pill context-connection ${connectionName ? "attached" : ""}`}
+                title={
+                  connectionName
+                    ? `Attached connection: ${connectionName}`
+                    : "No connection attached"
+                }
+              >
+                <Database size={14} strokeWidth={1.75} aria-hidden="true" />
+                {connectionName ? (
+                  <>
+                    <b>{connectionName}</b>
+                    {(attached || connectionName === SAMPLE_CONNECTION) && (
+                      <span className="context-detail">
+                        {attached ? attached.kind : "sample"}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <span>Connection:</span>
+                    <span className="context-detail">None</span>
+                  </>
+                )}
+              </span>
+              {packages.length > 0 && (
+                <>
+                  <span className="vsep" aria-hidden="true" />
+                  <span
+                    className="context-item context-pill context-secondary"
+                    title={packages.join(", ")}
+                  >
+                    <Package size={14} strokeWidth={1.75} aria-hidden="true" />
+                    <span>Packages</span>
+                    <b>{packages.join(", ")}</b>
+                  </span>
+                </>
+              )}
+              {otherHeader && (
+                <>
+                  <span className="vsep" aria-hidden="true" />
+                  <span
+                    className="context-item context-pill context-secondary"
+                    title={activeHeader?.line}
+                  >
+                    <FileText size={14} strokeWidth={1.75} aria-hidden="true" />
+                    <span>Header</span>
+                    <b>{otherHeader}</b>
+                  </span>
+                </>
+              )}
+              <div className="context-actions">
+                {language === "rust" && (
+                  <button
+                    type="button"
+                    className="pane-action"
+                    onClick={() => setRustBuildCacheOpen(true)}
+                  >
+                    <HardDrive size={14} strokeWidth={1.75} aria-hidden="true" />
+                    <span>Build cache…</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="pane-action"
+                  aria-label="Save"
+                  title="Save script (Ctrl+S)"
+                  onClick={() => void saveScript(active)}
+                >
+                  <Save size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span>Save</span>
+                </button>
+                <button
+                  type="button"
+                  className="pane-action"
+                  aria-label="Save as"
+                  onClick={() => void saveScript(active, true)}
+                >
+                  <span>Save as…</span>
+                </button>
+              </div>
+            </div>
             <div className="editor">
               <CodeEditor
                 key={`${active.id}:${language}`}
@@ -1282,34 +1572,101 @@ export default function App() {
           <div
             className="splitter"
             role="separator"
-            aria-orientation="horizontal"
+            aria-orientation={isStacked ? "horizontal" : "vertical"}
             aria-label="Resize editor and results"
-            aria-valuemin={20}
-            aria-valuemax={85}
-            aria-valuenow={Math.round(split * 100)}
+            aria-valuemin={ariaSplitMin}
+            aria-valuemax={ariaSplitMax}
+            aria-valuenow={ariaSplitNow}
             tabIndex={0}
             onPointerDown={startResize}
-            onDoubleClick={() => resizeTo(0.58)}
+            onDoubleClick={() => resizeTo(DEFAULT_SPLIT)}
             onKeyDown={(event) => {
-              if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+              if (
+                isStacked &&
+                (event.key === "ArrowUp" || event.key === "ArrowDown")
+              ) {
                 event.preventDefault();
-                resizeTo(split + (event.key === "ArrowUp" ? -0.05 : 0.05));
+                resizeTo(
+                  effectiveSplit + (event.key === "ArrowUp" ? -0.05 : 0.05),
+                );
+              } else if (
+                !isStacked &&
+                (event.key === "ArrowLeft" || event.key === "ArrowRight")
+              ) {
+                event.preventDefault();
+                resizeTo(
+                  effectiveSplit + (event.key === "ArrowLeft" ? -0.05 : 0.05),
+                );
               }
             }}
           />
           <section className="results-pane" aria-label="Results">
-            <div className="results-heading">
+            <div className="pane-bar results-heading">
               <h2>Results</h2>
-              <span className={`run-status ${runState}`} role="status">
-                {active.status}
-              </span>
-              {!active.running && (dumpCount > 0 || active.elapsed !== undefined) && (
-                <span className="results-meta">
-                  {dumpCount > 0 && plural(dumpCount, "value")}
-                  {dumpCount > 0 && active.elapsed !== undefined && ", "}
-                  {active.elapsed !== undefined && `took ${formatElapsed(active.elapsed)}`}
+              <div className="results-summary">
+                <span
+                  className={`run-status ${runState}`}
+                  role="status"
+                  title={active.status}
+                >
+                  {active.status}
                 </span>
-              )}
+                {!active.running && active.elapsed !== undefined && (
+                  <span
+                    className={`results-elapsed ${runSuccess ? "success" : ""}`}
+                    title={formatElapsed(active.elapsed)}
+                  >
+                    {runSuccess && (
+                      <CircleCheck size={14} strokeWidth={1.85} aria-hidden="true" />
+                    )}
+                    <span>{formatElapsed(active.elapsed)}</span>
+                  </span>
+                )}
+                {!active.running && dumpCount > 0 && (
+                  <span
+                    className="results-meta"
+                    title={plural(dumpCount, "value")}
+                  >
+                    {plural(dumpCount, "value")}
+                  </span>
+                )}
+              </div>
+              <div className="results-actions">
+                <button
+                  type="button"
+                  className={`results-action ${
+                    copyStatus === "copied"
+                      ? "is-copied"
+                      : copyStatus === "failed"
+                        ? "is-error"
+                        : ""
+                  }`}
+                  disabled={!canCopyResults}
+                  aria-label={copyLabel}
+                  title={copyTitle}
+                  onClick={() => void copyResults(active)}
+                >
+                  {copyStatus === "copied" ? (
+                    <Check size={14} strokeWidth={2} aria-hidden="true" />
+                  ) : copyStatus === "failed" ? (
+                    <CircleAlert size={14} strokeWidth={1.85} aria-hidden="true" />
+                  ) : (
+                    <Copy size={14} strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                  <span className="results-action-label">{copyLabel}</span>
+                </button>
+                <button
+                  type="button"
+                  className="results-action"
+                  disabled={!hasResults}
+                  aria-label="Clear"
+                  title="Clear results"
+                  onClick={() => clearResults(active)}
+                >
+                  <Eraser size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span className="results-action-label">Clear</span>
+                </button>
+              </div>
             </div>
             <div className="results" aria-busy={active.running || installProgress !== null}>
               {installProgress && <p role="status">{installProgress}</p>}
@@ -1360,6 +1717,24 @@ export default function App() {
                     <DumpTree
                       node={output.node}
                       updates={active.updates}
+                      tablePages={active.tablePages}
+                      onTablePageLoaded={(
+                        handle,
+                        pageOffset,
+                        rows,
+                        total,
+                        totalKnown,
+                      ) =>
+                        recordTablePage(
+                          active.id,
+                          active.version,
+                          handle,
+                          pageOffset,
+                          rows,
+                          total,
+                          totalKnown,
+                        )
+                      }
                       expand={expandNode}
                       exportTable={exportTable}
                       onOpenLine={openLine}
@@ -1382,13 +1757,14 @@ export default function App() {
       <SecretsDialog open={secretsOpen} onClose={() => setSecretsOpen(false)} />
       {rustBuildCacheOpen && <RustBuildCacheDialog onClose={() => setRustBuildCacheOpen(false)} />}
       <footer className="statusbar">
-        <span className={`state ${runState}`}>
-          {active.running ? "running" : runState === "failed" ? "failed" : "ready"}
-        </span>
-        <span>
-          Ln {cursor.line}, Col {cursor.column}
-        </span>
-        {active.path && <span>{active.dirty ? "Unsaved changes" : "Saved"}</span>}
+        {(active.path || active.dirty) && (
+          <span className="status-group status-save">
+            {!active.dirty && (
+              <Check size={13} strokeWidth={1.75} aria-hidden="true" />
+            )}
+            <span>{active.dirty ? "Unsaved changes" : "Saved"}</span>
+          </span>
+        )}
         <span className="save-state" title={active.path}>
           {active.path
             ? active.path
@@ -1398,29 +1774,32 @@ export default function App() {
         </span>
         <span className="statusbar-right">
           <span
-            className={`intelligence ${
+            className={`status-group intelligence ${
               intelligence.message
                 ? ""
                 : intelligence.errors
                   ? "error"
                   : intelligence.warnings
                     ? "warning"
-                    : ""
+                    : "ok"
             }`}
             role="status"
             aria-live="polite"
             title={diagnostics}
           >
-            {diagnostics}
+            {!intelligence.message &&
+              (intelligence.errors ? (
+                <CircleAlert size={13} strokeWidth={1.75} aria-hidden="true" />
+              ) : intelligence.warnings ? (
+                <TriangleAlert size={13} strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <CircleCheck size={13} strokeWidth={1.75} aria-hidden="true" />
+              ))}
+            <span>{diagnostics}</span>
           </span>
-          <span>
-            <kbd>Ctrl N</kbd> new
-          </span>
-          <span>
-            <kbd>Ctrl S</kbd> save
-          </span>
-          <span>
-            <kbd>Ctrl ↵</kbd> run
+          <span className="vsep" aria-hidden="true" />
+          <span className="status-cursor">
+            Ln {cursor.line}, Col {cursor.column}
           </span>
         </span>
       </footer>

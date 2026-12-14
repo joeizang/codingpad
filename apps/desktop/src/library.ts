@@ -13,6 +13,9 @@ export type ScriptMatch = {
 export type FindScriptsResult = {
   matches: ScriptMatch[];
   truncated: boolean;
+  stoppedEarly?: boolean;
+  warnings?: string[];
+  aborted?: boolean;
 };
 
 export type ScriptHeader = {

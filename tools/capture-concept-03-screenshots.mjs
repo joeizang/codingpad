@@ -164,11 +164,11 @@ function createTauriMockScript(suite = "shell") {
             ];
           case "find_scripts": {
             const q = String(args.query || "").trim().toLowerCase();
-            if (!q) return { matches: [], truncated: false };
+            if (!q) return { matches: [], truncated: false, stoppedEarly: false, warnings: [] };
             const matches = ALL_MOCK_SCRIPTS.filter((item) =>
               item.name.toLowerCase().includes(q),
             );
-            return { matches, truncated: false };
+            return { matches, truncated: false, stoppedEarly: false, warnings: [] };
           }
           case "list_connections":
             return [
@@ -265,6 +265,13 @@ function createTauriMockScript(suite = "shell") {
                 source: "-- codingpad: connection=codingpad-sample\\n\\nSELECT id, customer, status, total\\nFROM orders\\nORDER BY order_date DESC\\nLIMIT 6;\\n",
               };
             }
+            if (args.path?.endsWith("stats.py")) {
+              return {
+                path: args.path,
+                name: "stats.py",
+                source: "# bar-scale-probe\\nfrom codingpad import dump\\n",
+              };
+            }
             return {
               path: args.path,
               name: args.path.split("/").pop(),
@@ -302,6 +309,46 @@ function createTauriMockScript(suite = "shell") {
               ],
             };
           case "run_script": {
+            if (SIDEBAR_SUITE && String(args.source || "").includes("bar-scale-probe")) {
+              sendChannel(args.onEvent, [
+                {
+                  method: "dump",
+                  params: {
+                    runId: 1,
+                    node: {
+                      id: "tbl-scale",
+                      kind: "table",
+                      type: "list",
+                      handle: "tbl-scale-h1",
+                      columns: [
+                        { name: "customerID" },
+                        { name: "FiscalYearStart" },
+                        { name: "score" },
+                        { name: "precise" },
+                      ],
+                      rows: [
+                        [
+                          { kind: "primitive", v: 101 },
+                          { kind: "primitive", v: 2025 },
+                          { kind: "primitive", v: 99 },
+                          { kind: "primitive", v: 1234567890.123456 },
+                        ],
+                        [
+                          { kind: "primitive", v: 102 },
+                          { kind: "primitive", v: 2026 },
+                          { kind: "primitive", v: 100 },
+                          { kind: "primitive", v: 1.5 },
+                        ],
+                      ],
+                      total: 2,
+                      totalKnown: true,
+                      next: null,
+                    },
+                  },
+                },
+              ]);
+              return { ok: true };
+            }
             if (SIDEBAR_SUITE) {
               sendChannel(args.onEvent, [
                 {
@@ -923,16 +970,57 @@ async function assertSidebarAndTableBounds(cdp, label, width, height, { expectBa
           }
         }
       }
-      // Verify id and year columns have NO bars even when Bars is on
+      // Verify id and year columns have NO bars even when Bars is on, and bar
+      // tracks in any bar-eligible column share a fixed width independent of digit count.
       const headers = Array.from(document.querySelectorAll('.table-head [role="columnheader"]')).map((h) => h.textContent?.trim());
       const rows = Array.from(document.querySelectorAll(".table-row"));
+      const columnBars = new Map();
       for (const row of rows) {
         const cells = Array.from(row.querySelectorAll('[role="cell"]'));
         headers.forEach((name, idx) => {
-          if ((name === "id" || name === "year") && cells[idx]?.querySelector(".table-bar-track")) {
+          const cell = cells[idx];
+          if (!cell) return;
+          const numVal = cell.querySelector(".table-num-val");
+          if (numVal && numVal.scrollWidth > numVal.clientWidth + 1) {
+            issues.push(\`Numeric value clipped in "\${name}": "\${numVal.textContent}" (\${numVal.scrollWidth} > \${numVal.clientWidth})\`);
+          }
+          const track = cell.querySelector(".table-bar-track");
+          if ((name === "id" || name === "year" || name === "customerID" || name === "FiscalYearStart") && track) {
             issues.push(\`Excluded column "\${name}" rendered a bar\`);
           }
+          if (track) {
+            const fill = cell.querySelector(".table-bar-fill");
+            const val = Number(numVal?.textContent);
+            const list = columnBars.get(name) || [];
+            list.push({
+              value: val,
+              trackWidth: track.getBoundingClientRect().width,
+              fillWidth: fill ? fill.getBoundingClientRect().width : 0,
+            });
+            columnBars.set(name, list);
+          }
         });
+      }
+      for (const [colName, samples] of columnBars.entries()) {
+        const refTrack = samples[0].trackWidth;
+        for (const sample of samples) {
+          if (Math.abs(sample.trackWidth - refTrack) > 0.5) {
+            issues.push(\`Column "\${colName}" bar track width varies across rows (\${sample.trackWidth.toFixed(1)} vs \${refTrack.toFixed(1)})\`);
+          }
+        }
+        for (let i = 0; i < samples.length; i += 1) {
+          for (let j = 0; j < samples.length; j += 1) {
+            if (samples[i].value < samples[j].value && samples[i].fillWidth >= samples[j].fillWidth) {
+              issues.push(\`Column "\${colName}" bar length inverted: \${samples[i].value} (\${samples[i].fillWidth.toFixed(1)}px) >= \${samples[j].value} (\${samples[j].fillWidth.toFixed(1)}px)\`);
+            }
+          }
+        }
+      }
+    } else {
+      for (const numVal of document.querySelectorAll(".table-num-val")) {
+        if (numVal.scrollWidth > numVal.clientWidth + 1) {
+          issues.push(\`Numeric value clipped with Bars off: "\${numVal.textContent}" (\${numVal.scrollWidth} > \${numVal.clientWidth})\`);
+        }
       }
     }
 
@@ -1192,6 +1280,64 @@ async function captureSidebarSuite(cdp, url, outDir, phase) {
   const hoverShot = path.join(outDir, `after-1500x920-hover.png`);
   await cdp.screenshot(hoverShot);
   console.log("Captured", path.relative(REPO_ROOT, hoverShot));
+
+  // 5. DOM-bounds probe for 99-vs-100 bar proportionality and unclipped wide decimals
+  await cdp.eval(`(() => {
+    const input = document.querySelector('input[aria-label="Find scripts"]');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+    setter.call(input, "stats");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await cdp.waitFor(
+    `document.querySelector(".find-results")?.textContent?.includes("stats.py")`,
+    "stats.py in Find results",
+  );
+  await cdp.eval(`document.querySelector(".find-results .find-result")?.click()`);
+  await cdp.waitFor(
+    `document.querySelector(".tab.active")?.textContent?.includes("stats.py")`,
+    "stats.py tab active",
+  );
+  await cdp.eval(`document.querySelector(".run-button").click()`);
+  await cdp.waitFor(
+    `document.querySelector(".results")?.textContent?.includes("1234567890.123456")`,
+    "bar-scale-probe table rendered",
+  );
+  await sleep(150);
+  await assertSidebarAndTableBounds(cdp, "bar-scale-probe (Bars off)", 1500, 920, { expectBarsOn: false });
+  await cdp.eval(`document.querySelector(".bars-toggle").click()`);
+  await cdp.waitFor(
+    `document.querySelector(".bars-toggle")?.getAttribute("aria-pressed") === "true"`,
+    "bar-scale-probe Bars on",
+  );
+  await sleep(150);
+  await assertSidebarAndTableBounds(cdp, "bar-scale-probe (Bars on)", 1500, 920, { expectBarsOn: true });
+  const scaleProbe = await cdp.eval(`(() => {
+    const rows = Array.from(document.querySelectorAll(".table-row"));
+    const scoreCells = rows.map((r) => r.querySelectorAll('[role="cell"]')[2]);
+    const track99 = scoreCells[0].querySelector(".table-bar-track").getBoundingClientRect().width;
+    const fill99 = scoreCells[0].querySelector(".table-bar-fill").getBoundingClientRect().width;
+    const track100 = scoreCells[1].querySelector(".table-bar-track").getBoundingClientRect().width;
+    const fill100 = scoreCells[1].querySelector(".table-bar-fill").getBoundingClientRect().width;
+    const wideVal = rows[0].querySelectorAll('[role="cell"]')[3].querySelector(".table-num-val");
+    return {
+      track99,
+      fill99,
+      track100,
+      fill100,
+      ratio: fill99 / fill100,
+      wideClipped: wideVal.scrollWidth > wideVal.clientWidth + 1,
+    };
+  })()`);
+  if (Math.abs(scaleProbe.track99 - scaleProbe.track100) > 0.5) {
+    throw new Error(`Bar track width differed for 99 vs 100: ${JSON.stringify(scaleProbe)}`);
+  }
+  if (!(scaleProbe.fill99 < scaleProbe.fill100) || Math.abs(scaleProbe.ratio - 0.99) > 0.02) {
+    throw new Error(`Bar fill not proportional for 99 vs 100: ${JSON.stringify(scaleProbe)}`);
+  }
+  if (scaleProbe.wideClipped) {
+    throw new Error(`Wide decimal clipped: ${JSON.stringify(scaleProbe)}`);
+  }
+  console.log("Bar scale & wide decimal probe OK", JSON.stringify(scaleProbe));
 }
 
 async function main() {

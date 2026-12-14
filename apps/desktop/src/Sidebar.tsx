@@ -64,7 +64,25 @@ type SidebarProps = {
 
 type Loaded = { entries?: FolderEntry[]; error?: string };
 
+type FindState = {
+  query: string;
+  matches: ScriptMatch[];
+  truncated: boolean;
+  stoppedEarly: boolean;
+  warnings: string[];
+  error?: string;
+};
+
+const EMPTY_FIND_STATE: FindState = {
+  query: "",
+  matches: [],
+  truncated: false,
+  stoppedEarly: false,
+  warnings: [],
+};
+
 const FIND_DEBOUNCE_MS = 60;
+const FIND_LISTBOX_ID = "find-scripts-listbox";
 
 function isMacPlatform(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -290,10 +308,8 @@ export function Sidebar({
   const [tab, setTab] = useState<SidebarTab>("explorer");
   const [samplesOpen, setSamplesOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
-  const [findMatches, setFindMatches] = useState<ScriptMatch[]>([]);
-  const [findTruncated, setFindTruncated] = useState(false);
+  const [findState, setFindState] = useState<FindState>(EMPTY_FIND_STATE);
   const [findSearching, setFindSearching] = useState(false);
-  const [findError, setFindError] = useState<string | undefined>();
   const [activeMatch, setActiveMatch] = useState(0);
 
   const explorerTabRef = useRef<HTMLButtonElement>(null);
@@ -301,12 +317,28 @@ export function Sidebar({
   const newScriptBtnRef = useRef<HTMLButtonElement>(null);
   const findBoxRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const searchSeq = useRef(0);
   const lastFindToken = useRef(findFocusToken);
   const pendingFindFocus = useRef(false);
   const shortcutLabel = isMacPlatform() ? "⌘P" : "Ctrl P";
 
   const trimmedQuery = findQuery.trim();
+  const hasCurrentResults =
+    Boolean(trimmedQuery) && !findSearching && findState.query === trimmedQuery;
+  const visibleMatches = hasCurrentResults ? findState.matches : [];
+  const visibleWarnings = hasCurrentResults ? findState.warnings : [];
+  const visibleError = hasCurrentResults ? findState.error : undefined;
+  const visibleTruncated = hasCurrentResults && findState.truncated;
+  const visibleStoppedEarly = hasCurrentResults && findState.stoppedEarly;
+  const clampedActiveMatch =
+    visibleMatches.length > 0
+      ? Math.min(activeMatch, visibleMatches.length - 1)
+      : 0;
+  const listboxOpen = visibleMatches.length > 0;
+  const activeDescendant = listboxOpen
+    ? `find-match-${clampedActiveMatch}`
+    : undefined;
 
   // Focus Find scripts when triggered via Ctrl+P / Cmd+P from anywhere in the app.
   useEffect(() => {
@@ -329,39 +361,49 @@ export function Sidebar({
   useEffect(() => {
     const requestId = ++searchSeq.current;
     if (!trimmedQuery) {
-      setFindMatches([]);
-      setFindTruncated(false);
-      setFindError(undefined);
+      setFindState(EMPTY_FIND_STATE);
       setFindSearching(false);
       setActiveMatch(0);
       return;
     }
     if (!settings) {
-      setFindMatches([]);
-      setFindTruncated(false);
-      setFindError(error);
+      setFindState({
+        ...EMPTY_FIND_STATE,
+        query: trimmedQuery,
+        error,
+      });
       setFindSearching(!error);
+      setActiveMatch(0);
       return;
     }
-    const roots = [settings.libraryPath, ...settings.pinnedFolders];
+    // Invalidate previous query's results immediately so Enter or clicks cannot
+    // open a stale script while a newer query is still pending.
+    setFindState(EMPTY_FIND_STATE);
+    setActiveMatch(0);
     setFindSearching(true);
-    setFindError(undefined);
     const timer = window.setTimeout(() => {
-      invoke<FindScriptsResult>("find_scripts", { roots, query: trimmedQuery })
+      invoke<FindScriptsResult>("find_scripts", { query: trimmedQuery })
         .then((result) => {
-          if (searchSeq.current !== requestId) return;
+          if (searchSeq.current !== requestId || result?.aborted) return;
           const matches = Array.isArray(result?.matches) ? result.matches : [];
-          setFindMatches(matches);
-          setFindTruncated(Boolean(result?.truncated));
-          setFindError(undefined);
+          const warnings = Array.isArray(result?.warnings) ? result.warnings : [];
+          setFindState({
+            query: trimmedQuery,
+            matches,
+            truncated: Boolean(result?.truncated),
+            stoppedEarly: Boolean(result?.stoppedEarly),
+            warnings,
+          });
           setActiveMatch(0);
           setFindSearching(false);
         })
         .catch((failure) => {
           if (searchSeq.current !== requestId) return;
-          setFindMatches([]);
-          setFindTruncated(false);
-          setFindError(String(failure));
+          setFindState({
+            ...EMPTY_FIND_STATE,
+            query: trimmedQuery,
+            error: String(failure),
+          });
           setActiveMatch(0);
           setFindSearching(false);
         });
@@ -371,12 +413,16 @@ export function Sidebar({
     };
   }, [trimmedQuery, settings, refresh, error]);
 
+  useEffect(() => {
+    optionRefs.current.length = visibleMatches.length;
+    if (!listboxOpen) return;
+    optionRefs.current[clampedActiveMatch]?.scrollIntoView?.({ block: "nearest" });
+  }, [listboxOpen, clampedActiveMatch, visibleMatches]);
+
   function clearFind(returnFocus: boolean) {
     searchSeq.current += 1;
     setFindQuery("");
-    setFindMatches([]);
-    setFindTruncated(false);
-    setFindError(undefined);
+    setFindState(EMPTY_FIND_STATE);
     setFindSearching(false);
     setActiveMatch(0);
     if (returnFocus) {
@@ -403,33 +449,29 @@ export function Sidebar({
     (next === "explorer" ? explorerTabRef : schemaTabRef).current?.focus();
   }
 
-  function onFindKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
+  function onFindKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
     if (event.key === "Escape") {
       event.preventDefault();
       clearFind(true);
       return;
     }
-    if (findMatches.length === 0) return;
+    if (!hasCurrentResults || visibleMatches.length === 0) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      setActiveMatch((current) => (current + 1) % findMatches.length);
+      setActiveMatch((current) => (current + 1) % visibleMatches.length);
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       setActiveMatch(
-        (current) => (current - 1 + findMatches.length) % findMatches.length,
+        (current) => (current - 1 + visibleMatches.length) % visibleMatches.length,
       );
     } else if (event.key === "Enter") {
       event.preventDefault();
-      const match = findMatches[activeMatch] ?? findMatches[0];
+      const match = visibleMatches[clampedActiveMatch] ?? visibleMatches[0];
       if (match) onOpen(match.path);
     }
   }
 
   const samplesExpanded = samplesOpen || Boolean(samplesError);
-  const activeDescendant =
-    trimmedQuery && findMatches.length > 0
-      ? `find-match-${Math.min(activeMatch, findMatches.length - 1)}`
-      : undefined;
 
   return (
     <aside id={id} className="sidebar" aria-label="Library" hidden={hidden}>
@@ -504,7 +546,11 @@ export function Sidebar({
               <input
                 ref={findInputRef}
                 type="search"
+                role="combobox"
                 aria-label="Find scripts"
+                aria-autocomplete="list"
+                aria-expanded={listboxOpen}
+                aria-controls={FIND_LISTBOX_ID}
                 aria-activedescendant={activeDescendant}
                 placeholder="Find scripts"
                 value={findQuery}
@@ -512,7 +558,11 @@ export function Sidebar({
                   const origin = event.relatedTarget;
                   if (
                     origin instanceof HTMLElement &&
-                    !findBoxRef.current?.contains(origin)
+                    origin !== document.body &&
+                    origin !== document.documentElement &&
+                    !findBoxRef.current?.contains(origin) &&
+                    !origin.closest(".find-section") &&
+                    !origin.closest(".new-script")
                   ) {
                     onFindFocusOrigin?.(origin);
                   }
@@ -530,6 +580,12 @@ export function Sidebar({
                     clearFind(false);
                     findInputRef.current?.focus();
                   }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      clearFind(true);
+                    }
+                  }}
                 >
                   <X size={13} strokeWidth={1.85} aria-hidden="true" />
                 </button>
@@ -544,39 +600,59 @@ export function Sidebar({
           {error && <div className="sidebar-error">{error}</div>}
 
           {trimmedQuery ? (
-            <section className="sidebar-section find-section" aria-label="Search results">
-              {findError ? (
-                <div className="tree-error" role="alert">
-                  {findError}
+            <section
+              className="sidebar-section find-section"
+              aria-label="Search results"
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  clearFind(true);
+                }
+              }}
+            >
+              {visibleWarnings.map((warning) => (
+                <div key={warning} className="tree-warning" role="status">
+                  {warning}
                 </div>
-              ) : findSearching && findMatches.length === 0 ? (
+              ))}
+              {visibleError ? (
+                <div className="tree-error" role="alert">
+                  {visibleError}
+                </div>
+              ) : findSearching || !hasCurrentResults ? (
                 <div className="tree-status" role="status">
                   Searching…
                 </div>
-              ) : findMatches.length === 0 ? (
+              ) : visibleMatches.length === 0 ? (
                 <div className="tree-status" role="status">
-                  No scripts match
+                  {visibleStoppedEarly
+                    ? "Search stopped early. No scripts match."
+                    : "No scripts match"}
                 </div>
               ) : (
                 <>
                   <ul
+                    id={FIND_LISTBOX_ID}
                     className="find-results"
                     role="listbox"
                     aria-label="Matching scripts"
                   >
-                    {findMatches.map((match, index) => (
-                      <li
-                        key={match.path}
-                        id={`find-match-${index}`}
-                        role="option"
-                        aria-selected={index === activeMatch}
-                      >
+                    {visibleMatches.map((match, index) => (
+                      <li key={match.path} role="presentation">
                         <button
+                          ref={(element) => {
+                            optionRefs.current[index] = element;
+                          }}
+                          id={`find-match-${index}`}
                           type="button"
-                          className={`find-result ${index === activeMatch ? "active" : ""}`}
+                          role="option"
+                          aria-selected={index === clampedActiveMatch}
+                          tabIndex={-1}
+                          className={`find-result ${index === clampedActiveMatch ? "active" : ""}`}
                           title={match.path}
                           onMouseEnter={() => setActiveMatch(index)}
                           onClick={() => onOpen(match.path)}
+                          onKeyDown={onFindKeyDown}
                         >
                           <LanguageChip path={match.path} name={match.name} />
                           <span className="find-result-text">
@@ -587,11 +663,15 @@ export function Sidebar({
                       </li>
                     ))}
                   </ul>
-                  {findTruncated && (
-                    <div className="tree-status">
-                      Showing first {findMatches.length} matches.
+                  {visibleStoppedEarly ? (
+                    <div className="tree-status" role="status">
+                      Search stopped early. Showing first {visibleMatches.length} matches.
                     </div>
-                  )}
+                  ) : visibleTruncated ? (
+                    <div className="tree-status" role="status">
+                      Showing first {visibleMatches.length} matches.
+                    </div>
+                  ) : null}
                 </>
               )}
             </section>

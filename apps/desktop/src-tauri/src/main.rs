@@ -18,7 +18,10 @@ use std::{
     fs,
     io::Write,
     path::PathBuf,
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{ipc::Channel, Manager, State};
@@ -581,14 +584,23 @@ fn list_folder(path: String) -> Result<Vec<FolderEntry>, String> {
     store::list_folder(PathBuf::from(path).as_path())
 }
 
+#[derive(Default)]
+struct FindScriptsGeneration(Arc<AtomicU64>);
+
 #[tauri::command]
 async fn find_scripts(
-    roots: Vec<String>,
+    app: tauri::AppHandle,
+    generation: State<'_, FindScriptsGeneration>,
     query: String,
 ) -> Result<store::FindScriptsResult, String> {
+    let settings = store::load_settings(&settings_path(&app)?, &default_library(&app));
+    let mut paths = Vec::with_capacity(1 + settings.pinned_folders.len());
+    paths.push(PathBuf::from(settings.library_path));
+    paths.extend(settings.pinned_folders.into_iter().map(PathBuf::from));
+    let counter = Arc::clone(&generation.0);
+    let expected = counter.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn_blocking(move || {
-        let paths: Vec<PathBuf> = roots.into_iter().map(PathBuf::from).collect();
-        store::find_scripts(&paths, &query)
+        store::find_scripts_cancellable(&paths, &query, &counter, expected)
     })
     .await
     .map_err(|error| format!("Could not search scripts: {error}"))?
@@ -652,6 +664,7 @@ fn main() {
             app.manage(supervisor);
             app.manage(Toolchains::new(data_dir.clone()));
             app.manage(Exports::default());
+            app.manage(FindScriptsGeneration::default());
             app.manage(
                 LanguageServers::with_data_dir_and_databases(data_dir, sql)
                     .with_shadow_projects(shadow_projects),

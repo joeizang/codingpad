@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
-import { DumpTree } from "./DumpTree";
+import { DumpTree, isBarExcludedColumnName } from "./DumpTree";
 import type { DumpNode } from "./protocol";
 
 function tableRows(from: number, count: number): DumpNode[][] {
@@ -475,4 +475,110 @@ test("all-zero numeric columns render 0% bars without NaN", () => {
     (el) => el.style.width,
   );
   expect(widths).toEqual(["0%", "0%"]);
+});
+
+test.each([
+  // Must exclude identifier and year columns across camelCase, snake_case, and compounds
+  ["customerID", true],
+  ["CustomerId", true],
+  ["customer_id", true],
+  ["userid", true],
+  ["rowid", true],
+  ["uuid", true],
+  ["pk", true],
+  ["order_key", true],
+  ["year", true],
+  ["FiscalYearStart", true],
+  // Must keep bars on metric columns (including words ending in "id")
+  ["amount", false],
+  ["paid", false],
+  ["revenue", false],
+  ["total", false],
+  ["valid_count", false],
+] as const)("bar column name exclusion: %s -> excluded=%s", (columnName, excluded) => {
+  expect(isBarExcludedColumnName(columnName)).toBe(excluded);
+
+  const node: DumpNode = {
+    kind: "table",
+    type: "list",
+    columns: [{ name: columnName }],
+    rows: [[{ kind: "primitive", v: 42 }], [{ kind: "primitive", v: 100 }]],
+    total: 2,
+    next: null,
+  };
+  const { container } = render(<DumpTree node={node} />);
+  fireEvent.click(screen.getByRole("button", { name: "Bars" }));
+  const tracks = container.querySelectorAll(".table-bar-track");
+  expect(tracks).toHaveLength(excluded ? 0 : 2);
+});
+
+test("paged tables keep bar eligibility and max from page 0, clamp later values above max, and omit bars on later negatives", async () => {
+  const firstPage: DumpNode[][] = Array.from({ length: 100 }, (_, i) => [
+    { kind: "string", v: `row ${i}` },
+    { kind: "primitive", v: i + 1 }, // page 0 max = 100, all positive
+  ]);
+  const secondPage: DumpNode[][] = [
+    [{ kind: "string", v: "row 100" }, { kind: "primitive", v: 50 }],
+    [{ kind: "string", v: "row 101" }, { kind: "primitive", v: 250 }],
+    [{ kind: "string", v: "row 102" }, { kind: "primitive", v: -25 }],
+    [{ kind: "string", v: "row 103" }, { kind: "primitive", v: 0 }],
+  ];
+  const expand = vi.fn(async () => ({
+    kind: "table" as const,
+    type: "list",
+    columns: [{ name: "label" }, { name: "amount" }],
+    rows: secondPage,
+    total: 104,
+    totalKnown: true,
+    next: null,
+    handle: "paged-bars",
+  }));
+
+  const { container } = render(
+    <DumpTree
+      node={{
+        kind: "table",
+        type: "list",
+        columns: [{ name: "label" }, { name: "amount" }],
+        rows: firstPage,
+        total: 104,
+        totalKnown: true,
+        next: "100",
+        handle: "paged-bars",
+      }}
+      expand={expand}
+    />,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Bars" }));
+
+  // Scroll to page 1 (rows 100..103).
+  const viewport = container.querySelector(".table-viewport")!;
+  Object.defineProperty(viewport, "scrollTop", { value: 100 * 27, configurable: true });
+  fireEvent.scroll(viewport);
+
+  expect(await screen.findByText(/"row 102"/)).toBeInTheDocument();
+  expect(expand).toHaveBeenCalledWith("paged-bars", "100");
+
+  const findRow = (label: string) =>
+    Array.from(container.querySelectorAll(".table-row")).find((row) =>
+      row.textContent?.includes(label),
+    )!;
+
+  // 50 stays at 50% of page 0's max (100), not rescaled to 250.
+  const row100Cell = findRow("row 100").querySelectorAll('[role="cell"]')[1];
+  expect(row100Cell.querySelector<HTMLElement>(".table-bar-fill")?.style.width).toBe("50%");
+
+  // 250 exceeds page 0's max (100) and clamps to a full 100% bar.
+  const row101Cell = findRow("row 101").querySelectorAll('[role="cell"]')[1];
+  expect(row101Cell.querySelector<HTMLElement>(".table-bar-fill")?.style.width).toBe("100%");
+
+  // -25 renders no bar track while keeping the value visible.
+  const row102Cell = findRow("row 102").querySelectorAll('[role="cell"]')[1];
+  expect(row102Cell.querySelector(".table-bar-track")).toBeNull();
+  expect(row102Cell.textContent).toContain("-25");
+
+  // 0 still renders a 0% bar track.
+  const row103Cell = findRow("row 103").querySelectorAll('[role="cell"]')[1];
+  expect(row103Cell.querySelector<HTMLElement>(".table-bar-fill")?.style.width).toBe("0%");
 });

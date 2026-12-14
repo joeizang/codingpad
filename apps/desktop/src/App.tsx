@@ -358,12 +358,15 @@ export default function App() {
   const [narrowSidebarOpen, setNarrowSidebarOpen] = useState(false);
   const sidebarCollapsed = isNarrow ? !narrowSidebarOpen : wideSidebarCollapsed;
   const sidebarToggle = useRef<HTMLButtonElement>(null);
+  const findOpenedSidebar = useRef(false);
   const moveFocusFromSidebar = useCallback(() => {
     if (document.getElementById(SIDEBAR_ID)?.contains(document.activeElement)) {
       sidebarToggle.current?.focus();
     }
   }, []);
   const toggleSidebar = useCallback(() => {
+    setNewScriptOpen(false);
+    findOpenedSidebar.current = false;
     if (!sidebarCollapsed) moveFocusFromSidebar();
     if (isNarrow) {
       setNarrowSidebarOpen(sidebarCollapsed);
@@ -374,14 +377,20 @@ export default function App() {
     }
   }, [isNarrow, moveFocusFromSidebar, sidebarCollapsed]);
   const openFindScripts = useCallback(() => {
+    setNewScriptOpen(false);
     const activeEl = document.activeElement;
     if (
       activeEl instanceof HTMLElement &&
-      !activeEl.closest(".sidebar-search")
+      activeEl !== document.body &&
+      activeEl !== document.documentElement &&
+      !activeEl.closest(".sidebar-search") &&
+      !activeEl.closest(".find-section") &&
+      !activeEl.closest(".new-script")
     ) {
       findReturnFocus.current = activeEl;
     }
     if (sidebarCollapsed) {
+      findOpenedSidebar.current = true;
       if (isNarrow) {
         setNarrowSidebarOpen(true);
       } else {
@@ -394,17 +403,42 @@ export default function App() {
   const returnFocusFromFind = useCallback(() => {
     const target = findReturnFocus.current;
     findReturnFocus.current = null;
+    if (findOpenedSidebar.current) {
+      findOpenedSidebar.current = false;
+      if (isNarrow) {
+        setNarrowSidebarOpen(false);
+      } else {
+        setWideSidebarCollapsed(true);
+        writeStored(SIDEBAR_COLLAPSED_KEY, "true");
+      }
+    }
     if (target?.closest(".monaco-editor")) {
       editor.current?.focus();
       return;
     }
-    if (target && target.isConnected && !target.closest("[hidden]")) {
+    if (
+      target &&
+      target !== document.body &&
+      target !== document.documentElement &&
+      target.isConnected &&
+      !target.closest("[hidden]")
+    ) {
       target.focus();
-      return;
+      if (document.activeElement === target) {
+        return;
+      }
     }
     if (editor.current) {
       editor.current.focus();
-      return;
+      const active = document.activeElement;
+      if (
+        active &&
+        active !== document.body &&
+        !active.closest(".sidebar-search") &&
+        !active.closest(".find-section")
+      ) {
+        return;
+      }
     }
     const fallback = document.querySelector<HTMLElement>(".editor textarea");
     if (fallback) {
@@ -412,7 +446,7 @@ export default function App() {
     } else if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
-  }, []);
+  }, [isNarrow]);
   const toggleNewScript = useCallback(
     (source: "topbar" | "sidebar", anchorEl: HTMLElement | null) => {
       if (newScriptOpen && newScriptSource === source) {
@@ -1503,7 +1537,13 @@ export default function App() {
           onAddPinned={() => void addPinnedFolder()}
           onRemovePinned={(path) => void removePinnedFolder(path)}
           onFindFocusOrigin={(origin) => {
-            findReturnFocus.current = origin;
+            if (
+              origin !== document.body &&
+              origin !== document.documentElement &&
+              !origin.closest(".new-script")
+            ) {
+              findReturnFocus.current = origin;
+            }
           }}
           onReturnFocusFromFind={returnFocusFromFind}
           error={libraryError}

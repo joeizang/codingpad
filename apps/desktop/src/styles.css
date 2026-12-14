@@ -1008,11 +1008,15 @@ kbd {
   padding-left: 14px;
 }
 .tree-status,
+.tree-warning,
 .tree-error {
   padding: 4px 6px;
   margin: 0;
   color: var(--faint);
   font-size: 11.5px;
+}
+.tree-warning {
+  color: var(--warn);
 }
 .tree-error,
 .sidebar-error {
@@ -1769,12 +1773,19 @@ summary {
 .table-cell.numeric {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: safe flex-end;
   gap: 10px;
   font-variant-numeric: tabular-nums;
 }
+.table-cell.numeric.bar-col {
+  display: grid;
+  grid-template-columns: 42% minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
 .table-bar-track {
-  flex: 1 1 0;
+  grid-column: 1;
+  width: 100%;
   min-width: 0;
   height: 7px;
   display: flex;
@@ -1787,10 +1798,22 @@ summary {
   background: #7ea882;
 }
 .table-num-val {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   text-align: right;
   font-variant-numeric: tabular-nums;
   color: var(--syn-num);
+}
+.table-cell.numeric.bar-col .table-num-val {
+  grid-column: 2;
+  justify-self: stretch;
+}
+.table-cell.numeric.bar-col > :not(.table-bar-track):not(.table-num-val) {
+  grid-column: 2;
+  justify-self: end;
 }
 .table-num-val.has-bar {
   color: #c9e8c1;

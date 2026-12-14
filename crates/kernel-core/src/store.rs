@@ -2,15 +2,17 @@
 //! single-line `codingpad:` script header.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BinaryHeap, HashSet, VecDeque},
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const HEADER_MARKER: &str = "codingpad:";
 pub const MAX_FIND_RESULTS: usize = 200;
 pub const MAX_FIND_DEPTH: usize = 12;
+pub const MAX_FIND_VISITED_ENTRIES: usize = 20_000;
 
 // Must stay in sync with SCRIPT_LANGUAGES in apps/desktop/src/scriptLanguages.ts.
 const SCRIPT_EXTENSIONS: &[&str] = &["py", "cs", "ts", "rs", "sql"];
@@ -273,6 +275,71 @@ pub struct ScriptMatch {
 pub struct FindScriptsResult {
     pub matches: Vec<ScriptMatch>,
     pub truncated: bool,
+    #[serde(default)]
+    pub stopped_early: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub aborted: bool,
+}
+
+impl FindScriptsResult {
+    fn empty() -> Self {
+        Self {
+            matches: Vec::new(),
+            truncated: false,
+            stopped_early: false,
+            warnings: Vec::new(),
+            aborted: false,
+        }
+    }
+
+    fn aborted() -> Self {
+        Self {
+            aborted: true,
+            ..Self::empty()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RankedMatch {
+    rank: u8,
+    lower_name: String,
+    lower_path: String,
+    item: ScriptMatch,
+}
+
+impl Ord for RankedMatch {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Ascending order puts the best match first (smallest) and the worst match
+        // at the top of a BinaryHeap so we can keep only the top `max_results`.
+        self.rank
+            .cmp(&other.rank)
+            .then_with(|| self.lower_name.cmp(&other.lower_name))
+            .then_with(|| self.lower_path.cmp(&other.lower_path))
+    }
+}
+
+impl PartialOrd for RankedMatch {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn match_rank(lower_name: &str, needle: &str) -> Option<u8> {
+    let lower_stem = Path::new(lower_name)
+        .file_stem()
+        .and_then(|stem| stem.to_str());
+    if lower_name == needle || lower_stem == Some(needle) {
+        Some(0)
+    } else if lower_name.starts_with(needle) {
+        Some(1)
+    } else if lower_name.contains(needle) {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 fn is_script_extension(path: &Path) -> bool {
@@ -319,10 +386,36 @@ fn display_folder(root: &Path, label: &str, file: &Path) -> String {
 }
 
 /// Walk `roots` recursively and match script file names containing `query`
-/// (case-insensitive substring). Skips hidden entries and common heavy
-/// directories, and caps both recursion depth and result count.
+/// (case-insensitive). Skips hidden entries and common heavy directories,
+/// skips non-UTF-8 names, caps recursion depth and visited entries, and ranks
+/// exact/prefix/substring matches before applying the result cap.
 pub fn find_scripts(roots: &[PathBuf], query: &str) -> Result<FindScriptsResult, String> {
-    find_scripts_with_limits(roots, query, MAX_FIND_RESULTS, MAX_FIND_DEPTH)
+    find_scripts_with_limits(
+        roots,
+        query,
+        MAX_FIND_RESULTS,
+        MAX_FIND_DEPTH,
+        MAX_FIND_VISITED_ENTRIES,
+        || false,
+    )
+}
+
+/// Same as `find_scripts`, aborting promptly if `generation` advances past
+/// `expected_generation` (for example when a newer search supersedes this one).
+pub fn find_scripts_cancellable(
+    roots: &[PathBuf],
+    query: &str,
+    generation: &AtomicU64,
+    expected_generation: u64,
+) -> Result<FindScriptsResult, String> {
+    find_scripts_with_limits(
+        roots,
+        query,
+        MAX_FIND_RESULTS,
+        MAX_FIND_DEPTH,
+        MAX_FIND_VISITED_ENTRIES,
+        || generation.load(Ordering::Relaxed) != expected_generation,
+    )
 }
 
 fn find_scripts_with_limits(
@@ -330,13 +423,15 @@ fn find_scripts_with_limits(
     query: &str,
     max_results: usize,
     max_depth: usize,
+    max_visited_entries: usize,
+    should_abort: impl Fn() -> bool,
 ) -> Result<FindScriptsResult, String> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() || roots.is_empty() || max_results == 0 {
-        return Ok(FindScriptsResult {
-            matches: Vec::new(),
-            truncated: false,
-        });
+        return Ok(FindScriptsResult::empty());
+    }
+    if should_abort() {
+        return Ok(FindScriptsResult::aborted());
     }
 
     let mut queue: VecDeque<(PathBuf, PathBuf, String, usize)> = VecDeque::new();
@@ -353,12 +448,18 @@ fn find_scripts_with_limits(
         }
     }
 
-    let mut matches = Vec::new();
+    let mut best: BinaryHeap<RankedMatch> = BinaryHeap::new();
     let mut truncated = false;
+    let mut stopped_early = false;
+    let mut visited_entries = 0usize;
     let mut readable_roots = 0usize;
     let mut first_root_error: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
 
     'walk: while let Some((dir, root, label, depth)) = queue.pop_front() {
+        if should_abort() {
+            return Ok(FindScriptsResult::aborted());
+        }
         let read = match fs::read_dir(&dir) {
             Ok(read) => {
                 if depth == 0 {
@@ -367,23 +468,45 @@ fn find_scripts_with_limits(
                 read
             }
             Err(error) => {
-                if depth == 0 && first_root_error.is_none() {
-                    first_root_error = Some(format!("Could not search {}: {error}", dir.display()));
+                if depth == 0 {
+                    if first_root_error.is_none() {
+                        first_root_error =
+                            Some(format!("Could not search {}: {error}", dir.display()));
+                    }
+                    warnings.push(format!("Couldn't search {label}"));
                 }
                 continue;
             }
         };
 
-        let mut entries: Vec<_> = read.filter_map(Result::ok).collect();
-        entries.sort_by(|left, right| {
-            left.file_name()
-                .to_string_lossy()
-                .to_lowercase()
-                .cmp(&right.file_name().to_string_lossy().to_lowercase())
-        });
+        let mut entries: Vec<(fs::DirEntry, String)> = Vec::new();
+        let mut hit_budget = false;
+        for entry in read {
+            if should_abort() {
+                return Ok(FindScriptsResult::aborted());
+            }
+            if visited_entries >= max_visited_entries {
+                hit_budget = true;
+                break;
+            }
+            visited_entries += 1;
+            let Ok(entry) = entry else {
+                continue;
+            };
+            // Skip entries with non-UTF-8 file names so we never return a
+            // lossy path that `read_script` cannot open.
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            entries.push((entry, name));
+        }
 
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        entries.sort_by_key(|left| left.1.to_lowercase());
+
+        for (entry, name) in entries {
+            if should_abort() {
+                return Ok(FindScriptsResult::aborted());
+            }
             if name.starts_with('.') {
                 continue;
             }
@@ -391,6 +514,7 @@ fn find_scripts_with_limits(
                 continue;
             };
             let path = entry.path();
+            // Match `list_folder`: do not traverse symlinked directories.
             if file_type.is_dir() {
                 if depth < max_depth && !is_skipped_dir(&name) {
                     let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -405,23 +529,45 @@ fn find_scripts_with_limits(
             if !is_file || !is_script_extension(&path) {
                 continue;
             }
-            if !name.to_lowercase().contains(&needle) {
+            let lower_name = name.to_lowercase();
+            let Some(rank) = match_rank(&lower_name, &needle) else {
                 continue;
-            }
+            };
+            let Some(path_str) = path.to_str() else {
+                continue;
+            };
             let file_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             if !seen_files.insert(file_key) {
                 continue;
             }
-            if matches.len() >= max_results {
-                truncated = true;
-                break 'walk;
-            }
             let folder = display_folder(&root, &label, &path);
-            matches.push(ScriptMatch {
-                name,
-                path: path.to_string_lossy().into_owned(),
-                folder,
-            });
+            let candidate = RankedMatch {
+                rank,
+                lower_name,
+                lower_path: path_str.to_lowercase(),
+                item: ScriptMatch {
+                    name,
+                    path: path_str.to_owned(),
+                    folder,
+                },
+            };
+            if best.len() < max_results {
+                best.push(candidate);
+            } else {
+                truncated = true;
+                if let Some(worst) = best.peek() {
+                    if candidate < *worst {
+                        best.pop();
+                        best.push(candidate);
+                    }
+                }
+            }
+        }
+
+        if hit_budget {
+            stopped_early = true;
+            truncated = true;
+            break 'walk;
         }
     }
 
@@ -431,17 +577,19 @@ fn find_scripts_with_limits(
         }
     }
 
-    matches.sort_by(|left, right| {
-        let left_prefix = left.name.to_lowercase().starts_with(&needle);
-        let right_prefix = right.name.to_lowercase().starts_with(&needle);
-        right_prefix
-            .cmp(&left_prefix)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-            .then_with(|| left.folder.to_lowercase().cmp(&right.folder.to_lowercase()))
-            .then_with(|| left.path.to_lowercase().cmp(&right.path.to_lowercase()))
-    });
+    let matches = best
+        .into_sorted_vec()
+        .into_iter()
+        .map(|entry| entry.item)
+        .collect();
 
-    Ok(FindScriptsResult { matches, truncated })
+    Ok(FindScriptsResult {
+        matches,
+        truncated,
+        stopped_early,
+        warnings,
+        aborted: false,
+    })
 }
 
 /// A script read from disk, with its parsed header.
@@ -741,8 +889,15 @@ mod tests {
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("deep_script.py"), "").unwrap();
         fs::write(root.path().join("d1/d2/shallow_script.py"), "").unwrap();
-        let bounded =
-            find_scripts_with_limits(&[root.path().to_path_buf()], "script", 50, 2).unwrap();
+        let bounded = find_scripts_with_limits(
+            &[root.path().to_path_buf()],
+            "script",
+            50,
+            2,
+            MAX_FIND_VISITED_ENTRIES,
+            || false,
+        )
+        .unwrap();
         let names: Vec<_> = bounded.matches.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["shallow_script.py"]);
 
@@ -750,18 +905,149 @@ mod tests {
         for i in 0..5 {
             fs::write(root.path().join(format!("batch_{i}.py")), "").unwrap();
         }
-        let capped = find_scripts_with_limits(&[root.path().to_path_buf()], "batch", 3, 4).unwrap();
+        let capped = find_scripts_with_limits(
+            &[root.path().to_path_buf()],
+            "batch",
+            3,
+            4,
+            MAX_FIND_VISITED_ENTRIES,
+            || false,
+        )
+        .unwrap();
         assert_eq!(capped.matches.len(), 3);
         assert!(capped.truncated);
+        assert!(!capped.stopped_early);
+    }
+
+    #[test]
+    fn find_scripts_ranks_exact_and_prefix_before_applying_result_cap() {
+        let root = tempdir().unwrap();
+        // Create 205 root-level substring matches that the BFS encounters first.
+        for i in 0..205 {
+            fs::write(root.path().join(format!("a{i:03}_needle.py")), "").unwrap();
+        }
+        // Nested exact and prefix matches discovered after the first 200 substrings.
+        let nested_a = root.path().join("z_nested/a");
+        let nested_b = root.path().join("z_nested/b");
+        fs::create_dir_all(&nested_a).unwrap();
+        fs::create_dir_all(&nested_b).unwrap();
+        fs::write(nested_b.join("needle.py"), "").unwrap();
+        fs::write(nested_a.join("needle.py"), "").unwrap();
+        fs::write(nested_a.join("needle_extra.py"), "").unwrap();
+
+        let result = find_scripts(&[root.path().to_path_buf()], "needle").unwrap();
+        assert_eq!(result.matches.len(), MAX_FIND_RESULTS);
+        assert!(result.truncated);
+        assert!(!result.stopped_early);
+
+        // Exact matches come first (ties broken by path), then prefix, then substrings.
+        assert_eq!(result.matches[0].name, "needle.py");
+        assert!(result.matches[0].path.ends_with("z_nested/a/needle.py"));
+        assert_eq!(result.matches[1].name, "needle.py");
+        assert!(result.matches[1].path.ends_with("z_nested/b/needle.py"));
+        assert_eq!(result.matches[2].name, "needle_extra.py");
+        assert_eq!(result.matches[3].name, "a000_needle.py");
+    }
+
+    #[test]
+    fn find_scripts_stops_early_when_visited_entry_budget_is_exceeded() {
+        let root = tempdir().unwrap();
+        for i in 0..12 {
+            fs::write(root.path().join(format!("file_{i:02}.py")), "").unwrap();
+        }
+        let result = find_scripts_with_limits(
+            &[root.path().to_path_buf()],
+            "file",
+            MAX_FIND_RESULTS,
+            MAX_FIND_DEPTH,
+            5,
+            || false,
+        )
+        .unwrap();
+        assert!(result.truncated);
+        assert!(result.stopped_early);
+        assert!(result.matches.len() <= 5);
+    }
+
+    #[test]
+    fn find_scripts_aborts_when_generation_counter_advances() {
+        let root = tempdir().unwrap();
+        for i in 0..10 {
+            fs::write(root.path().join(format!("item_{i}.py")), "").unwrap();
+        }
+
+        // Pre-superseded generation aborts immediately.
+        let generation = AtomicU64::new(2);
+        let superseded =
+            find_scripts_cancellable(&[root.path().to_path_buf()], "item", &generation, 1).unwrap();
+        assert!(superseded.aborted);
+        assert!(superseded.matches.is_empty());
+
+        // Advancing the counter mid-walk aborts before finishing.
+        let counter = AtomicU64::new(1);
+        let checks = AtomicU64::new(0);
+        let mid_walk = find_scripts_with_limits(
+            &[root.path().to_path_buf()],
+            "item",
+            MAX_FIND_RESULTS,
+            MAX_FIND_DEPTH,
+            MAX_FIND_VISITED_ENTRIES,
+            || {
+                if checks.fetch_add(1, Ordering::Relaxed) >= 3 {
+                    counter.store(2, Ordering::Relaxed);
+                }
+                counter.load(Ordering::Relaxed) != 1
+            },
+        )
+        .unwrap();
+        assert!(mid_walk.aborted);
+        assert!(mid_walk.matches.is_empty());
     }
 
     #[test]
     fn find_scripts_reports_unreadable_roots_and_handles_empty_query() {
-        let missing = tempdir().unwrap().path().join("does-not-exist");
+        let missing_dir = tempdir().unwrap();
+        let missing = missing_dir.path().join("does-not-exist");
         assert!(find_scripts(std::slice::from_ref(&missing), "foo").is_err());
+
+        // Mixed roots: one missing + one readable returns results plus a warning.
+        let readable = tempdir().unwrap();
+        fs::write(readable.path().join("foo_ok.py"), "").unwrap();
+        let mixed = find_scripts(&[missing.clone(), readable.path().to_path_buf()], "foo").unwrap();
+        assert_eq!(mixed.matches.len(), 1);
+        assert_eq!(mixed.matches[0].name, "foo_ok.py");
+        assert_eq!(mixed.warnings, vec!["Couldn't search does-not-exist"]);
+
+        // Mixed roots where the readable root is empty still surfaces the warning.
+        let readable_empty = tempdir().unwrap();
+        let mixed_empty = find_scripts(
+            &[missing.clone(), readable_empty.path().to_path_buf()],
+            "foo",
+        )
+        .unwrap();
+        assert!(mixed_empty.matches.is_empty());
+        assert_eq!(mixed_empty.warnings, vec!["Couldn't search does-not-exist"]);
 
         let empty = find_scripts(&[missing], "   ").unwrap();
         assert!(empty.matches.is_empty());
         assert!(!empty.truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_scripts_skips_non_utf8_file_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempdir().unwrap();
+        let invalid = root.path().join(OsStr::from_bytes(b"caf\xe9_latin1.py"));
+        fs::write(&invalid, "print(1)\n").unwrap();
+        let valid = root.path().join("cafe_utf8.py");
+        fs::write(&valid, "print(2)\n").unwrap();
+
+        let result = find_scripts(&[root.path().to_path_buf()], "caf").unwrap();
+        let names: Vec<_> = result.matches.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["cafe_utf8.py"]);
+        assert!(fs::metadata(&result.matches[0].path).is_ok());
     }
 }

@@ -40,15 +40,42 @@ type Props = {
 
 const TABLE_ROW_HEIGHT = 27;
 const TABLE_PAGE = 100;
+const MAX_RESOLVE_HOPS = 16;
+const BAR_TRACK_SHARE = 0.42;
+const BAR_GAP_PX = 10;
+const CELL_PADDING_X = 20;
 
-const NON_BAR_COLUMN_NAME = /(?:^|[\s_-])(?:id|key|year)$/i;
-const CAMEL_NON_BAR_COLUMN_NAME = /[a-z](?:Id|Key|Year)$/;
+const EXCLUDED_COLUMN_TOKENS = new Set([
+  "id",
+  "ids",
+  "key",
+  "keys",
+  "year",
+  "years",
+  "uuid",
+  "guid",
+  "pk",
+  "fk",
+  "oid",
+]);
+
+const COMPOUND_ID_TOKEN =
+  /^(?:row|user|cust(?:omer)?|order|account|product|item|session|tenant|org|client|member|event|record|entity|object|doc|file|group|project|team|parent|owner|author|node|job|run|task|tx|ref|invoice|employee|company|category|store|payment|device|batch)ids?$/;
+
+function tokenizeColumnName(name: string): string[] {
+  return name
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((token) => token.toLowerCase());
+}
 
 export function isBarExcludedColumnName(name: string): boolean {
-  const trimmed = name.trim();
-  return (
-    NON_BAR_COLUMN_NAME.test(trimmed) ||
-    CAMEL_NON_BAR_COLUMN_NAME.test(trimmed)
+  return tokenizeColumnName(name).some(
+    (token) =>
+      EXCLUDED_COLUMN_TOKENS.has(token) || COMPOUND_ID_TOKEN.test(token),
   );
 }
 
@@ -56,6 +83,7 @@ export type ColumnNumericStats = {
   numeric: boolean;
   barEligible: boolean;
   max: number;
+  maxTextLength: number;
 };
 
 function resolveCellNode(
@@ -63,9 +91,7 @@ function resolveCellNode(
   updates?: Record<string, DumpNode>,
 ): DumpNode {
   let current = node;
-  const seen = new Set<DumpNode>();
-  while (!seen.has(current)) {
-    seen.add(current);
+  for (let hop = 0; hop < MAX_RESOLVE_HOPS; hop += 1) {
     const updated = current.id ? updates?.[current.id] : undefined;
     if (updated && updated !== current) {
       current = updated;
@@ -95,41 +121,47 @@ function resolvedNumericValue(
   return null;
 }
 
+/**
+ * Decide numeric alignment, inline-bar eligibility, and maximum bar scale once
+ * from the first page (page 0) and keep them stable for the table's life so
+ * columns never rescale or jump while scrolling through paged results. On later
+ * pages, values above `max` clamp to a full 100% bar, and any negative cell
+ * renders without a bar.
+ */
 export function analyzeTableColumns(
   columns: { name: string }[],
-  pages: Record<number, DumpNode[][]>,
+  firstPageRows: DumpNode[][],
   updates?: Record<string, DumpNode>,
 ): ColumnNumericStats[] {
-  const pageLists = Object.values(pages);
   return columns.map((column, colIndex) => {
     let count = 0;
     let allNumeric = true;
     let hasNegative = false;
     let max = 0;
-    for (const pageRows of pageLists) {
-      for (const row of pageRows) {
-        const raw = row[colIndex] ?? { kind: "null" as const };
-        const shown = resolveCellNode(raw, updates);
-        if (shown.kind === "null") continue;
-        if (
-          shown.kind === "primitive" &&
-          typeof shown.v === "number" &&
-          Number.isFinite(shown.v)
-        ) {
-          count += 1;
-          if (shown.v < 0) hasNegative = true;
-          if (shown.v > max) max = shown.v;
-        } else {
-          allNumeric = false;
-          break;
-        }
+    let maxTextLength = 0;
+    for (const row of firstPageRows) {
+      const raw = row[colIndex] ?? { kind: "null" as const };
+      const shown = resolveCellNode(raw, updates);
+      if (shown.kind === "null") continue;
+      if (
+        shown.kind === "primitive" &&
+        typeof shown.v === "number" &&
+        Number.isFinite(shown.v)
+      ) {
+        count += 1;
+        if (shown.v < 0) hasNegative = true;
+        if (shown.v > max) max = shown.v;
+        const textLength = String(shown.v).length;
+        if (textLength > maxTextLength) maxTextLength = textLength;
+      } else {
+        allNumeric = false;
+        break;
       }
-      if (!allNumeric) break;
     }
     const numeric = allNumeric && count > 0;
     const barEligible =
       numeric && !hasNegative && !isBarExcludedColumnName(column.name);
-    return { numeric, barEligible, max };
+    return { numeric, barEligible, max, maxTextLength };
   });
 }
 
@@ -390,9 +422,6 @@ function TableNode({
   const [localTotalKnown, setLocalTotalKnown] = useState(
     node.totalKnown !== false,
   );
-  const pages: Record<number, DumpNode[][]> = shared
-    ? { 0: node.rows, ...shared.pages }
-    : localPages;
   const total = shared ? shared.total : localTotal;
   const totalKnown = shared ? shared.totalKnown : localTotalKnown;
   const [error, setError] = useState<string>();
@@ -491,15 +520,22 @@ function TableNode({
     }
   }
 
+  // Bar eligibility and scale are frozen from the first page (`node.rows`) so
+  // scroll ticks and later pages never re-scan or rescale the table.
   const columnStats = useMemo(
-    () => analyzeTableColumns(node.columns, pages, updates),
-    [node.columns, pages, updates],
+    () => analyzeTableColumns(node.columns, node.rows, updates),
+    [node.columns, node.rows, updates],
   );
 
   const rowCount = Math.max(1, Math.min(total, viewportRows));
   const rowAt = (index: number) => {
     const page = Math.floor(index / TABLE_PAGE) * TABLE_PAGE;
-    return pages[page]?.[index - page];
+    if (shared) {
+      return page === 0
+        ? (shared.pages[0] ?? node.rows)[index]
+        : shared.pages[page]?.[index - page];
+    }
+    return localPages[page]?.[index - page];
   };
   const rows = [];
   for (let index = first; index < last; index++) {
@@ -508,11 +544,18 @@ function TableNode({
 
   const colTracks = node.columns.map((_, index) => {
     const stat = columnStats[index];
+    // Reserve enough width for the longest formatted first-page value so wide
+    // decimals scroll horizontally instead of clipping digits.
+    const numPx = stat?.numeric ? Math.ceil(stat.maxTextLength * 8.5) + 12 : 0;
     if (barsOn && stat?.barEligible) {
-      return { min: 136, track: "minmax(136px, 1.35fr)" };
+      const minForBar =
+        Math.ceil((numPx + BAR_GAP_PX) / (1 - BAR_TRACK_SHARE)) + CELL_PADDING_X;
+      const min = Math.max(136, minForBar);
+      return { min, track: `minmax(${min}px, 1.35fr)` };
     }
     if (stat?.numeric) {
-      return { min: 84, track: "minmax(84px, 0.85fr)" };
+      const min = Math.max(84, numPx + CELL_PADDING_X);
+      return { min, track: `minmax(${min}px, 0.85fr)` };
     }
     return { min: 110, track: "minmax(110px, 1fr)" };
   });
@@ -608,15 +651,19 @@ function TableNode({
                   cellNode && stat?.numeric
                     ? resolvedNumericValue(cellNode, updates)
                     : null;
+                const isBarCol = Boolean(barsOn && stat?.barEligible);
                 const showBar =
-                  barsOn && stat?.barEligible && numericValue !== null;
-                const barPct =
-                  showBar && stat.max > 0
+                  isBarCol && numericValue !== null && numericValue >= 0;
+                const barPct = !showBar
+                  ? 0
+                  : stat.max > 0
                     ? Math.max(0, Math.min(100, (numericValue / stat.max) * 100))
-                    : 0;
+                    : numericValue > 0
+                      ? 100
+                      : 0;
                 return (
                   <span
-                    className={`table-cell ${stat?.numeric ? "numeric" : ""}`}
+                    className={`table-cell ${stat?.numeric ? "numeric" : ""} ${isBarCol ? "bar-col" : ""}`}
                     role="cell"
                     key={column.name}
                   >
@@ -634,6 +681,7 @@ function TableNode({
                         )}
                         <span
                           className={`table-num-val ${showBar ? "has-bar" : ""}`}
+                          title={String(numericValue)}
                         >
                           {String(numericValue)}
                         </span>

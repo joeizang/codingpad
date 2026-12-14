@@ -1010,14 +1010,20 @@ async function assertSidebarAndTableBounds(cdp, label, width, height, { expectBa
         issues.push("Bars button truncated");
       }
     }
+    // Results sits under the editor and scrolls, so the table footer can start
+    // below the fold. Scroll it into view, check it, then restore the scroll.
+    const resultsScroller = document.querySelector(".results");
+    const savedScrollTop = resultsScroller ? resultsScroller.scrollTop : 0;
     for (const exportLabel of ["Export CSV", "Export Excel"]) {
       const btn = Array.from(document.querySelectorAll(".table-footer button")).find(
         (b) => b.textContent?.trim() === exportLabel,
       );
       if (btn) {
+        btn.scrollIntoView({ block: "nearest" });
         checkBox(exportLabel, btn, { minWidth: 60, minHeight: 18 });
       }
     }
+    if (resultsScroller) resultsScroller.scrollTop = savedScrollTop;
 
     if (${JSON.stringify(expectBarsOn)}) {
       const tracks = Array.from(document.querySelectorAll(".table-bar-track"));

@@ -1423,47 +1423,33 @@ test("Ctrl+N opens the new-script panel", () => {
   expect(within(nav).getByRole("button", { name: "New script" })).toHaveAttribute("aria-expanded", "true");
 });
 
-test("splitter is vertical side-by-side, persists ratio, and falls back to stacked <= 900px", () => {
+test("splitter sits between editor above and results below, and persists its ratio", () => {
   invoke.mockResolvedValue(undefined);
   localStorage.setItem("codingpad.editorSplit", "0.62");
-  const stackedQuery = Object.assign(new EventTarget(), { matches: false });
-  const sidebarQuery = Object.assign(new EventTarget(), { matches: false });
-  vi.stubGlobal("matchMedia", (query: string) =>
-    query.includes("900px") ? stackedQuery : sidebarQuery,
-  );
   render(<App />);
 
   const splitter = screen.getByRole("separator", { name: "Resize editor and results" });
-  expect(splitter).toHaveAttribute("aria-orientation", "vertical");
+  expect(splitter).toHaveAttribute("aria-orientation", "horizontal");
   expect(splitter).toHaveAttribute("aria-valuenow", "62");
+  // Editor, then splitter, then Results, stacked in one column.
+  const workspace = splitter.parentElement!;
+  expect(workspace).toHaveClass("workspace");
+  expect(splitter.previousElementSibling).toHaveAttribute("aria-label", "Python editor");
+  expect(splitter.nextElementSibling).toHaveAttribute("aria-label", "Results");
 
-  fireEvent.keyDown(splitter, { key: "ArrowRight" });
+  fireEvent.keyDown(splitter, { key: "ArrowDown" });
   expect(splitter).toHaveAttribute("aria-valuenow", "67");
   expect(localStorage.getItem("codingpad.editorSplit")).toBe("0.670");
 
-  fireEvent.keyDown(splitter, { key: "ArrowLeft" });
+  fireEvent.keyDown(splitter, { key: "ArrowUp" });
   expect(splitter).toHaveAttribute("aria-valuenow", "62");
 
-  // Up/Down are ignored while vertical.
-  fireEvent.keyDown(splitter, { key: "ArrowUp" });
+  // Left/Right do nothing on a horizontal splitter.
+  fireEvent.keyDown(splitter, { key: "ArrowRight" });
   expect(splitter).toHaveAttribute("aria-valuenow", "62");
 
   fireEvent.doubleClick(splitter);
-  expect(splitter).toHaveAttribute("aria-valuenow", "55");
-
-  // Switch to narrow stacked layout (<= 900px)
-  act(() => {
-    stackedQuery.matches = true;
-    stackedQuery.dispatchEvent(Object.assign(new Event("change"), { matches: true }));
-  });
-  expect(splitter).toHaveAttribute("aria-orientation", "horizontal");
-  fireEvent.keyDown(splitter, { key: "ArrowDown" });
-  expect(splitter).toHaveAttribute("aria-valuenow", "60");
-  fireEvent.keyDown(splitter, { key: "ArrowUp" });
-  expect(splitter).toHaveAttribute("aria-valuenow", "55");
-  // Left/Right are ignored while stacked.
-  fireEvent.keyDown(splitter, { key: "ArrowRight" });
-  expect(splitter).toHaveAttribute("aria-valuenow", "55");
+  expect(splitter).toHaveAttribute("aria-valuenow", "58");
 });
 
 test("Results Copy and Clear stay disabled when empty and act on the active script", async () => {
@@ -1520,16 +1506,11 @@ test("tabs show concept-03 language badges across all five languages", () => {
   expect(chips).toEqual(["Py", "SQL", "C#", "TS", "Rs"]);
 });
 
-test("splitter clamps restored, keyboard, and ARIA bounds to the rendered workspace size", () => {
+test("splitter clamps restored, keyboard, and ARIA bounds to the rendered workspace height", () => {
   invoke.mockResolvedValue(undefined);
   localStorage.setItem("codingpad.editorSplit", "0.85");
-  const stackedQuery = Object.assign(new EventTarget(), { matches: false });
-  const sidebarQuery = Object.assign(new EventTarget(), { matches: false });
-  vi.stubGlobal("matchMedia", (query: string) =>
-    query.includes("900px") ? stackedQuery : sidebarQuery,
-  );
-  // 901x480 with 252px sidebar open -> workspace is 649px wide, 396px tall.
-  let workspaceRect = { width: 649, height: 396 };
+  // A short window: workspace is 396px tall.
+  const workspaceRect = { width: 649, height: 396 };
   const rectSpy = vi
     .spyOn(HTMLElement.prototype, "getBoundingClientRect")
     .mockImplementation(function (this: HTMLElement) {
@@ -1564,37 +1545,18 @@ test("splitter clamps restored, keyboard, and ARIA bounds to the rendered worksp
       name: "Resize editor and results",
     });
     const editorPane = screen.getByRole("region", { name: "Python editor" });
-    // At 649px wide, 220px minimums clamp split to [34%, 66%] so Results stays >= 220px.
-    expect(splitter).toHaveAttribute("aria-valuemin", "34");
-    expect(splitter).toHaveAttribute("aria-valuemax", "66");
-    expect(splitter).toHaveAttribute("aria-valuenow", "66");
-    const sideBasis = parseFloat(editorPane.style.flexBasis);
-    expect((sideBasis / 100) * 649 + 220 + 1).toBeLessThanOrEqual(649.1);
-
-    // ArrowRight stays clamped at the rendered maximum; ArrowLeft steps down immediately.
-    fireEvent.keyDown(splitter, { key: "ArrowRight" });
-    expect(splitter).toHaveAttribute("aria-valuenow", "66");
-    fireEvent.keyDown(splitter, { key: "ArrowLeft" });
-    expect(splitter).toHaveAttribute("aria-valuenow", "61");
-
-    // Cross to stacked 900x480 (height 396px, 120px pane minimums -> [30%, 69%]).
-    localStorage.setItem("codingpad.editorSplit", "0.85");
-    workspaceRect = { width: 690, height: 396 };
-    act(() => {
-      stackedQuery.matches = true;
-      stackedQuery.dispatchEvent(
-        Object.assign(new Event("change"), { matches: true }),
-      );
-    });
-    fireEvent.keyDown(splitter, { key: "ArrowDown" });
-    fireEvent.keyDown(splitter, { key: "ArrowDown" });
-    fireEvent.keyDown(splitter, { key: "ArrowDown" });
-    expect(splitter).toHaveAttribute("aria-orientation", "horizontal");
+    // 120px pane minimums at 396px tall clamp the split to [30%, 69%].
     expect(splitter).toHaveAttribute("aria-valuemin", "30");
     expect(splitter).toHaveAttribute("aria-valuemax", "69");
     expect(splitter).toHaveAttribute("aria-valuenow", "69");
-    const stackedBasis = parseFloat(editorPane.style.flexBasis);
-    expect((stackedBasis / 100) * 396 + 120 + 1).toBeLessThanOrEqual(396.1);
+    const basis = parseFloat(editorPane.style.flexBasis);
+    expect((basis / 100) * 396 + 120 + 1).toBeLessThanOrEqual(396.1);
+
+    // ArrowDown stays clamped at the rendered maximum; ArrowUp steps up immediately.
+    fireEvent.keyDown(splitter, { key: "ArrowDown" });
+    expect(splitter).toHaveAttribute("aria-valuenow", "69");
+    fireEvent.keyDown(splitter, { key: "ArrowUp" });
+    expect(splitter).toHaveAttribute("aria-valuenow", "64");
   } finally {
     rectSpy.mockRestore();
   }
@@ -2195,13 +2157,7 @@ test("opening Find at <=640px, resizing to wide, and pressing Escape keeps wide 
     matches: true,
     media: "(max-width: 640px)",
   });
-  const stackedQuery = Object.assign(new EventTarget(), {
-    matches: true,
-    media: "(max-width: 900px)",
-  });
-  vi.stubGlobal("matchMedia", (query: string) =>
-    query.includes("640px") ? narrowQuery : stackedQuery,
-  );
+  vi.stubGlobal("matchMedia", () => narrowQuery);
   const setItem = vi.spyOn(Storage.prototype, "setItem");
   invoke.mockImplementation(async (command: string) => {
     if (command === "load_library_settings")
@@ -2224,8 +2180,6 @@ test("opening Find at <=640px, resizing to wide, and pressing Escape keeps wide 
   act(() => {
     narrowQuery.matches = false;
     narrowQuery.dispatchEvent(Object.assign(new Event("change"), { matches: false }));
-    stackedQuery.matches = false;
-    stackedQuery.dispatchEvent(Object.assign(new Event("change"), { matches: false }));
   });
   expect(sidebar).not.toHaveAttribute("hidden");
 

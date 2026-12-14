@@ -554,6 +554,80 @@ async function captureViewport(cdp, url, phase, width, height) {
   console.log("Captured", path.relative(REPO_ROOT, completionsShot));
 }
 
+async function captureEdgeCase(cdp, url, filename, width, height, splitValue) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width,
+    height,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  await cdp.send("Page.navigate", { url });
+  await cdp.waitFor(
+    `Boolean(document.querySelector(".monaco-editor .view-line") && document.querySelector(".run-button"))`,
+    `Monaco editor at ${width}x${height}`,
+  );
+  await cdp.eval(`(() => {
+    localStorage.clear();
+    ${splitValue !== undefined ? `localStorage.setItem("codingpad.editorSplit", ${JSON.stringify(String(splitValue))});` : ""}
+  })()`);
+  await cdp.send("Page.reload", { ignoreCache: true });
+  await cdp.waitFor(
+    `Boolean(document.querySelector(".monaco-editor .view-line") && document.querySelector(".run-button"))`,
+    `reloaded Monaco editor at ${width}x${height}`,
+  );
+  await cdp.eval(`document.fonts.ready`);
+  await cdp.waitFor(
+    `document.body.innerText.includes("No type problems")`,
+    `mock LSP ready at ${width}x${height}`,
+  );
+  await sleep(250);
+  await cdp.eval(`document.querySelector(".run-button").click()`);
+  await cdp.waitFor(
+    `document.querySelector(".results")?.textContent?.includes("Hello from CodingPad!")`,
+    `Python script output at ${width}x${height}`,
+  );
+  await sleep(250);
+
+  const metrics = await cdp.eval(`(() => {
+    const workspace = document.querySelector(".workspace")?.getBoundingClientRect();
+    const editor = document.querySelector(".editor-pane")?.getBoundingClientRect();
+    const results = document.querySelector(".results-pane")?.getBoundingClientRect();
+    const copy = document.querySelector('button[aria-label="Copy"]')?.getBoundingClientRect();
+    const clear = document.querySelector('button[aria-label="Clear"]')?.getBoundingClientRect();
+    const lang = document.querySelector(".context-lang b");
+    const statusbar = document.querySelector(".statusbar")?.getBoundingClientRect();
+    return {
+      workspace: workspace && { right: Math.round(workspace.right), bottom: Math.round(workspace.bottom) },
+      editor: editor && { width: Math.round(editor.width), height: Math.round(editor.height), right: Math.round(editor.right), bottom: Math.round(editor.bottom) },
+      results: results && { width: Math.round(results.width), height: Math.round(results.height), right: Math.round(results.right), bottom: Math.round(results.bottom) },
+      copy: copy && { width: Math.round(copy.width), right: Math.round(copy.right) },
+      clear: clear && { width: Math.round(clear.width), right: Math.round(clear.right) },
+      langTruncated: lang ? lang.scrollWidth > lang.clientWidth + 1 : null,
+      statusbarBottom: statusbar ? Math.round(statusbar.bottom) : null,
+    };
+  })()`);
+
+  if (metrics.results.right > width + 1) {
+    throw new Error(`${filename}: results pane overflows right (${metrics.results.right} > ${width})`);
+  }
+  if (metrics.results.bottom > height + 1) {
+    throw new Error(`${filename}: results pane overflows bottom (${metrics.results.bottom} > ${height})`);
+  }
+  if (!metrics.copy || metrics.copy.width < 16 || metrics.copy.right > width + 1) {
+    throw new Error(`${filename}: Copy button clipped (${JSON.stringify(metrics.copy)})`);
+  }
+  if (!metrics.clear || metrics.clear.width < 16 || metrics.clear.right > width + 1) {
+    throw new Error(`${filename}: Clear button clipped (${JSON.stringify(metrics.clear)})`);
+  }
+  if (metrics.langTruncated) {
+    throw new Error(`${filename}: Language label is truncated`);
+  }
+
+  const outPath = path.join(OUT_DIR, filename);
+  await cdp.screenshot(outPath);
+  console.log("Captured", path.relative(REPO_ROOT, outPath), JSON.stringify(metrics));
+}
+
 async function main() {
   const { phase, chromePath } = parseArgs(process.argv.slice(2));
   if (!fs.existsSync(path.join(DIST_DIR, "index.html"))) {
@@ -575,6 +649,12 @@ async function main() {
       [800, 900],
     ]) {
       await captureViewport(cdp, url, phase, width, height);
+    }
+    if (phase === "after") {
+      await captureEdgeCase(cdp, url, "after-1200x800-split85.png", 1200, 800, 0.85);
+      await captureEdgeCase(cdp, url, "after-901x480-results.png", 901, 480);
+      await captureEdgeCase(cdp, url, "after-901x480-split85.png", 901, 480, 0.85);
+      await captureEdgeCase(cdp, url, "after-900x480-stacked-split85.png", 900, 480, 0.85);
     }
   } finally {
     cdp.close();

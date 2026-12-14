@@ -9,8 +9,8 @@ export const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions 
   renderLineHighlight: "line",
   minimap: { enabled: false },
   automaticLayout: true,
-  // Position hover tooltips, completion lists, and parameter hints in viewport
-  // coordinates so the side-by-side editor/results boundary never clips them.
+  // Position hover tooltips and suggestions in viewport coordinates so the
+  // side-by-side editor/results boundary never clips them.
   fixedOverflowWidgets: true,
   scrollBeyondLastLine: false,
   padding: { top: 16 },

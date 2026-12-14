@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -73,7 +74,11 @@ import type { Sample } from "./samples";
 import {
   SCRIPT_LANGUAGES, languageLabel, scriptLanguage, scriptLanguageDetails, type ScriptLanguage,
 } from "./scriptLanguages";
-import { formatResultsText } from "./resultsText";
+import {
+  formatResultsText,
+  hasCopyableResults,
+  type LoadedTableState,
+} from "./resultsText";
 
 const SAMPLE = `from codingpad import dump
 
@@ -134,6 +139,7 @@ type Script = {
   status: string;
   version: number;
   updates: Record<string, DumpNode>;
+  tablePages: Record<string, LoadedTableState>;
   controlling?: boolean;
   error?: string;
   missingToolchain?: Toolchain;
@@ -241,16 +247,48 @@ const newScript = (
   status: "Ready",
   version: 0,
   updates: {},
+  tablePages: {},
 });
 
 const EMPTY_DIAGNOSTICS: CompileDiagnostic[] = [];
 
 const SPLIT_KEY = "codingpad.editorSplit";
 const DEFAULT_SPLIT = 0.55;
+const MIN_SPLIT = 0.2;
+const MAX_SPLIT = 0.85;
+const MIN_SIDE_PANE_PX = 220;
+const MIN_STACKED_PANE_PX = 120;
+const SPLITTER_LAYOUT_PX = 1;
 const LAST_CONNECTION_KEY = "codingpad.lastConnection";
 const SIDEBAR_COLLAPSED_KEY = "codingpad.sidebarCollapsed";
 const SIDEBAR_ID = "library-sidebar";
-const clampSplit = (value: number) => Math.min(0.85, Math.max(0.2, value));
+
+export function splitBoundsForAxis(
+  axisLength: number,
+  stacked: boolean,
+): { min: number; max: number } {
+  if (!Number.isFinite(axisLength) || axisLength <= 0) {
+    return { min: MIN_SPLIT, max: MAX_SPLIT };
+  }
+  const paneMin = stacked ? MIN_STACKED_PANE_PX : MIN_SIDE_PANE_PX;
+  const minForEditor = paneMin / axisLength;
+  const maxForResults = (axisLength - paneMin - SPLITTER_LAYOUT_PX) / axisLength;
+  if (minForEditor > maxForResults) {
+    return { min: 0.5, max: 0.5 };
+  }
+  const min = Math.max(MIN_SPLIT, minForEditor);
+  const max = Math.min(MAX_SPLIT, maxForResults);
+  if (min > max) {
+    const mid = Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, (min + max) / 2));
+    return { min: mid, max: mid };
+  }
+  return { min, max };
+}
+
+const clampSplit = (
+  value: number,
+  bounds: { min: number; max: number } = { min: MIN_SPLIT, max: MAX_SPLIT },
+) => Math.min(bounds.max, Math.max(bounds.min, value));
 
 // Browser storage can be unavailable; these are conveniences, never required.
 function readStored(key: string): string | null {
@@ -332,9 +370,15 @@ export default function App() {
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
   const [split, setSplit] = useState(() => {
     const stored = Number(readStored(SPLIT_KEY));
-    return stored ? clampSplit(stored) : DEFAULT_SPLIT;
+    return Number.isFinite(stored) && stored > 0
+      ? clampSplit(stored)
+      : DEFAULT_SPLIT;
   });
-  const [copiedScriptId, setCopiedScriptId] = useState<string | null>(null);
+  const [workspaceSize, setWorkspaceSize] = useState({ width: 0, height: 0 });
+  const [copyFeedback, setCopyFeedback] = useState<{
+    scriptId: string;
+    status: "copied" | "failed";
+  } | null>(null);
   const copiedTimer = useRef<number | null>(null);
   const workspace = useRef<HTMLDivElement>(null);
   const [installProgress, setInstallProgress] = useState<string | null>(null);
@@ -366,6 +410,27 @@ export default function App() {
     stackedLayoutQuery.addEventListener("change", onChange);
     return () => stackedLayoutQuery.removeEventListener("change", onChange);
   }, [stackedLayoutQuery]);
+  useLayoutEffect(() => {
+    const area = workspace.current;
+    if (!area) return;
+    const measure = () => {
+      const rect = area.getBoundingClientRect();
+      setWorkspaceSize((prev) =>
+        Math.abs(prev.width - rect.width) < 0.5 &&
+        Math.abs(prev.height - rect.height) < 0.5
+          ? prev
+          : { width: rect.width, height: rect.height },
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(measure);
+      observer.observe(area);
+      return () => observer.disconnect();
+    }
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [sidebarCollapsed, isStacked]);
   useEffect(() => {
     invoke<LibrarySettings | null>("load_library_settings")
       .then((loaded) => {
@@ -468,6 +533,7 @@ export default function App() {
       missingToolchain: undefined,
       version,
       updates: {},
+      tablePages: {},
       compilation: undefined,
       error: undefined,
       elapsed: undefined,
@@ -560,6 +626,7 @@ export default function App() {
       missingToolchain: undefined,
       version,
       updates: {},
+      tablePages: {},
       compilation: undefined,
       error: undefined,
       elapsed: undefined,
@@ -659,6 +726,7 @@ export default function App() {
           ...item,
           output: [],
           updates: {},
+          tablePages: {},
           version: item.version + 1,
           status: "Reset · cache cleared",
         }));
@@ -751,35 +819,102 @@ export default function App() {
     }
   }
 
-  function resizeTo(next: number) {
-    const value = clampSplit(next);
+  const splitAxisLength = isStacked ? workspaceSize.height : workspaceSize.width;
+  const splitBounds = splitBoundsForAxis(splitAxisLength, isStacked);
+  const effectiveSplit = clampSplit(split, splitBounds);
+  const ariaSplitMin = Math.round(splitBounds.min * 100);
+  const ariaSplitMax = Math.max(ariaSplitMin, Math.round(splitBounds.max * 100));
+  const ariaSplitNow = Math.min(
+    ariaSplitMax,
+    Math.max(ariaSplitMin, Math.round(effectiveSplit * 100)),
+  );
+
+  function resizeTo(next: number, bounds = splitBounds) {
+    const value = clampSplit(next, bounds);
     setSplit(value);
     writeStored(SPLIT_KEY, value.toFixed(3));
   }
 
-  async function copyResults(script: Script) {
-    const text = formatResultsText(script.output, script.updates, script.error);
-    if (!text) return;
-    try {
-      await navigator.clipboard?.writeText(text);
-      setCopiedScriptId(script.id);
-      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
-      copiedTimer.current = window.setTimeout(() => {
+  function recordTablePage(
+    scriptId: string,
+    version: number,
+    handle: string,
+    pageOffset: number,
+    rows: DumpNode[][],
+    total: number,
+    totalKnown: boolean,
+  ) {
+    update(scriptId, (item) => {
+      if (item.version !== version) return item;
+      const existing = item.tablePages[handle];
+      const nextTotalKnown = existing?.totalKnown ? true : totalKnown;
+      const nextTotal = existing?.totalKnown
+        ? existing.total
+        : totalKnown
+          ? total
+          : Math.max(existing?.total ?? 0, total);
+      return {
+        ...item,
+        tablePages: {
+          ...item.tablePages,
+          [handle]: {
+            pages: { ...(existing?.pages ?? {}), [pageOffset]: rows },
+            total: nextTotal,
+            totalKnown: nextTotalKnown,
+          },
+        },
+      };
+    });
+  }
+
+  function showCopyFeedback(scriptId: string, status: "copied" | "failed") {
+    setCopyFeedback({ scriptId, status });
+    if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
+    copiedTimer.current = window.setTimeout(
+      () => {
         copiedTimer.current = null;
-        setCopiedScriptId(null);
-      }, 1500);
+        setCopyFeedback(null);
+      },
+      status === "failed" ? 2500 : 1500,
+    );
+  }
+
+  async function copyResults(script: Script) {
+    const text = formatResultsText(
+      script.output,
+      script.updates,
+      script.error,
+      script.tablePages,
+    );
+    if (text.length === 0) return;
+    const clipboard = navigator.clipboard;
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      showCopyFeedback(script.id, "failed");
+      return;
+    }
+    try {
+      await clipboard.writeText(text);
+      showCopyFeedback(script.id, "copied");
     } catch {
-      // Clipboard access can be denied in restricted environments.
+      // Clipboard access can be denied in restricted environments; never log the content.
+      showCopyFeedback(script.id, "failed");
     }
   }
 
   function clearResults(script: Script) {
     if (script.output.length === 0 && !script.error) return;
-    if (copiedScriptId === script.id) setCopiedScriptId(null);
+    if (copyFeedback?.scriptId === script.id) {
+      if (copiedTimer.current !== null) {
+        window.clearTimeout(copiedTimer.current);
+        copiedTimer.current = null;
+      }
+      setCopyFeedback(null);
+    }
     update(script.id, (item) => ({
       ...item,
       output: [],
       updates: {},
+      tablePages: {},
       error: undefined,
       missingToolchain: undefined,
       ...(item.running ? {} : { elapsed: undefined, status: "Ready" }),
@@ -795,9 +930,17 @@ export default function App() {
     const move = (moved: PointerEvent) => {
       const rect = area.getBoundingClientRect();
       if (isStacked) {
-        if (rect.height > 0) resizeTo((moved.clientY - rect.top) / rect.height);
+        if (rect.height > 0) {
+          resizeTo(
+            (moved.clientY - rect.top) / rect.height,
+            splitBoundsForAxis(rect.height, true),
+          );
+        }
       } else if (rect.width > 0) {
-        resizeTo((moved.clientX - rect.left) / rect.width);
+        resizeTo(
+          (moved.clientX - rect.left) / rect.width,
+          splitBoundsForAxis(rect.width, false),
+        );
       }
     };
     const stop = () => {
@@ -868,6 +1011,7 @@ export default function App() {
         status: "Ready",
         version: 0,
         updates: {},
+        tablePages: {},
       };
       scriptsRef.current = [...scriptsRef.current, script];
       setScripts((all) =>
@@ -910,6 +1054,7 @@ export default function App() {
       status: "Ready",
       version: 0,
       updates: {},
+      tablePages: {},
     };
     scriptsRef.current = [...scriptsRef.current, script];
     setScripts((all) => [...all, script]);
@@ -1113,7 +1258,21 @@ export default function App() {
   const runSuccess =
     !active.running && active.status === "Finished" && !active.error;
   const hasResults = active.output.length > 0 || Boolean(active.error);
-  const copied = copiedScriptId === active.id;
+  const canCopyResults = hasCopyableResults(active.output, active.error);
+  const copyStatus =
+    copyFeedback?.scriptId === active.id ? copyFeedback.status : "idle";
+  const copyLabel =
+    copyStatus === "copied"
+      ? "Copied"
+      : copyStatus === "failed"
+        ? "Copy failed"
+        : "Copy";
+  const copyTitle =
+    copyStatus === "copied"
+      ? "Copied results"
+      : copyStatus === "failed"
+        ? "Could not copy results to the clipboard"
+        : "Copy results";
   const diagnostics = intelligenceLabel(intelligence);
   const runDisabled =
     !runnable || active.running || active.controlling || installProgress !== null;
@@ -1291,7 +1450,7 @@ export default function App() {
           <section
             className="editor-pane"
             aria-label={`${languageLabel(language)} editor`}
-            style={{ flexBasis: `${split * 100}%` }}
+            style={{ flexBasis: `${effectiveSplit * 100}%` }}
           >
             <div className="pane-bar editor-bar">
               <span
@@ -1302,7 +1461,7 @@ export default function App() {
               </span>
               <span className="vsep" aria-hidden="true" />
               <span
-                className={`context-item context-pill ${connectionName ? "attached" : ""}`}
+                className={`context-item context-pill context-connection ${connectionName ? "attached" : ""}`}
                 title={
                   connectionName
                     ? `Attached connection: ${connectionName}`
@@ -1330,7 +1489,7 @@ export default function App() {
                 <>
                   <span className="vsep" aria-hidden="true" />
                   <span
-                    className="context-item context-pill"
+                    className="context-item context-pill context-secondary"
                     title={packages.join(", ")}
                   >
                     <Package size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -1343,7 +1502,7 @@ export default function App() {
                 <>
                   <span className="vsep" aria-hidden="true" />
                   <span
-                    className="context-item context-pill"
+                    className="context-item context-pill context-secondary"
                     title={activeHeader?.line}
                   >
                     <FileText size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -1415,9 +1574,9 @@ export default function App() {
             role="separator"
             aria-orientation={isStacked ? "horizontal" : "vertical"}
             aria-label="Resize editor and results"
-            aria-valuemin={20}
-            aria-valuemax={85}
-            aria-valuenow={Math.round(split * 100)}
+            aria-valuemin={ariaSplitMin}
+            aria-valuemax={ariaSplitMax}
+            aria-valuenow={ariaSplitNow}
             tabIndex={0}
             onPointerDown={startResize}
             onDoubleClick={() => resizeTo(DEFAULT_SPLIT)}
@@ -1427,59 +1586,85 @@ export default function App() {
                 (event.key === "ArrowUp" || event.key === "ArrowDown")
               ) {
                 event.preventDefault();
-                resizeTo(split + (event.key === "ArrowUp" ? -0.05 : 0.05));
+                resizeTo(
+                  effectiveSplit + (event.key === "ArrowUp" ? -0.05 : 0.05),
+                );
               } else if (
                 !isStacked &&
                 (event.key === "ArrowLeft" || event.key === "ArrowRight")
               ) {
                 event.preventDefault();
-                resizeTo(split + (event.key === "ArrowLeft" ? -0.05 : 0.05));
+                resizeTo(
+                  effectiveSplit + (event.key === "ArrowLeft" ? -0.05 : 0.05),
+                );
               }
             }}
           />
           <section className="results-pane" aria-label="Results">
             <div className="pane-bar results-heading">
               <h2>Results</h2>
-              <span className={`run-status ${runState}`} role="status">
-                {active.status}
-              </span>
-              {!active.running && active.elapsed !== undefined && (
+              <div className="results-summary">
                 <span
-                  className={`results-elapsed ${runSuccess ? "success" : ""}`}
+                  className={`run-status ${runState}`}
+                  role="status"
+                  title={active.status}
                 >
-                  {runSuccess && (
-                    <CircleCheck size={14} strokeWidth={1.85} aria-hidden="true" />
-                  )}
-                  <span>{formatElapsed(active.elapsed)}</span>
+                  {active.status}
                 </span>
-              )}
-              {!active.running && dumpCount > 0 && (
-                <span className="results-meta">{plural(dumpCount, "value")}</span>
-              )}
+                {!active.running && active.elapsed !== undefined && (
+                  <span
+                    className={`results-elapsed ${runSuccess ? "success" : ""}`}
+                    title={formatElapsed(active.elapsed)}
+                  >
+                    {runSuccess && (
+                      <CircleCheck size={14} strokeWidth={1.85} aria-hidden="true" />
+                    )}
+                    <span>{formatElapsed(active.elapsed)}</span>
+                  </span>
+                )}
+                {!active.running && dumpCount > 0 && (
+                  <span
+                    className="results-meta"
+                    title={plural(dumpCount, "value")}
+                  >
+                    {plural(dumpCount, "value")}
+                  </span>
+                )}
+              </div>
               <div className="results-actions">
                 <button
                   type="button"
-                  className="results-action"
-                  disabled={!hasResults}
-                  title="Copy results"
+                  className={`results-action ${
+                    copyStatus === "copied"
+                      ? "is-copied"
+                      : copyStatus === "failed"
+                        ? "is-error"
+                        : ""
+                  }`}
+                  disabled={!canCopyResults}
+                  aria-label={copyLabel}
+                  title={copyTitle}
                   onClick={() => void copyResults(active)}
                 >
-                  {copied ? (
+                  {copyStatus === "copied" ? (
                     <Check size={14} strokeWidth={2} aria-hidden="true" />
+                  ) : copyStatus === "failed" ? (
+                    <CircleAlert size={14} strokeWidth={1.85} aria-hidden="true" />
                   ) : (
                     <Copy size={14} strokeWidth={1.75} aria-hidden="true" />
                   )}
-                  <span>{copied ? "Copied" : "Copy"}</span>
+                  <span className="results-action-label">{copyLabel}</span>
                 </button>
                 <button
                   type="button"
                   className="results-action"
                   disabled={!hasResults}
+                  aria-label="Clear"
                   title="Clear results"
                   onClick={() => clearResults(active)}
                 >
                   <Eraser size={14} strokeWidth={1.75} aria-hidden="true" />
-                  <span>Clear</span>
+                  <span className="results-action-label">Clear</span>
                 </button>
               </div>
             </div>
@@ -1532,6 +1717,24 @@ export default function App() {
                     <DumpTree
                       node={output.node}
                       updates={active.updates}
+                      tablePages={active.tablePages}
+                      onTablePageLoaded={(
+                        handle,
+                        pageOffset,
+                        rows,
+                        total,
+                        totalKnown,
+                      ) =>
+                        recordTablePage(
+                          active.id,
+                          active.version,
+                          handle,
+                          pageOffset,
+                          rows,
+                          total,
+                          totalKnown,
+                        )
+                      }
                       expand={expandNode}
                       exportTable={exportTable}
                       onOpenLine={openLine}

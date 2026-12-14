@@ -1510,3 +1510,246 @@ test("tabs show concept-03 language badges across all five languages", () => {
   const chips = Array.from(nav.querySelectorAll(".language-chip")).map((el) => el.textContent);
   expect(chips).toEqual(["Py", "SQL", "C#", "TS", "Rs"]);
 });
+
+test("splitter clamps restored, keyboard, and ARIA bounds to the rendered workspace size", () => {
+  invoke.mockResolvedValue(undefined);
+  localStorage.setItem("codingpad.editorSplit", "0.85");
+  const stackedQuery = Object.assign(new EventTarget(), { matches: false });
+  const sidebarQuery = Object.assign(new EventTarget(), { matches: false });
+  vi.stubGlobal("matchMedia", (query: string) =>
+    query.includes("900px") ? stackedQuery : sidebarQuery,
+  );
+  // 901x480 with 252px sidebar open -> workspace is 649px wide, 396px tall.
+  let workspaceRect = { width: 649, height: 396 };
+  const rectSpy = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("workspace")) {
+        return {
+          x: 252,
+          y: 52,
+          top: 52,
+          left: 252,
+          right: 252 + workspaceRect.width,
+          bottom: 52 + workspaceRect.height,
+          width: workspaceRect.width,
+          height: workspaceRect.height,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return {
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        width: 0,
+        height: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+  try {
+    render(<App />);
+    const splitter = screen.getByRole("separator", {
+      name: "Resize editor and results",
+    });
+    const editorPane = screen.getByRole("region", { name: "Python editor" });
+    // At 649px wide, 220px minimums clamp split to [34%, 66%] so Results stays >= 220px.
+    expect(splitter).toHaveAttribute("aria-valuemin", "34");
+    expect(splitter).toHaveAttribute("aria-valuemax", "66");
+    expect(splitter).toHaveAttribute("aria-valuenow", "66");
+    const sideBasis = parseFloat(editorPane.style.flexBasis);
+    expect((sideBasis / 100) * 649 + 220 + 1).toBeLessThanOrEqual(649.1);
+
+    // ArrowRight stays clamped at the rendered maximum; ArrowLeft steps down immediately.
+    fireEvent.keyDown(splitter, { key: "ArrowRight" });
+    expect(splitter).toHaveAttribute("aria-valuenow", "66");
+    fireEvent.keyDown(splitter, { key: "ArrowLeft" });
+    expect(splitter).toHaveAttribute("aria-valuenow", "61");
+
+    // Cross to stacked 900x480 (height 396px, 120px pane minimums -> [30%, 69%]).
+    localStorage.setItem("codingpad.editorSplit", "0.85");
+    workspaceRect = { width: 690, height: 396 };
+    act(() => {
+      stackedQuery.matches = true;
+      stackedQuery.dispatchEvent(
+        Object.assign(new Event("change"), { matches: true }),
+      );
+    });
+    fireEvent.keyDown(splitter, { key: "ArrowDown" });
+    fireEvent.keyDown(splitter, { key: "ArrowDown" });
+    fireEvent.keyDown(splitter, { key: "ArrowDown" });
+    expect(splitter).toHaveAttribute("aria-orientation", "horizontal");
+    expect(splitter).toHaveAttribute("aria-valuemin", "30");
+    expect(splitter).toHaveAttribute("aria-valuemax", "69");
+    expect(splitter).toHaveAttribute("aria-valuenow", "69");
+    const stackedBasis = parseFloat(editorPane.style.flexBasis);
+    expect((stackedBasis / 100) * 396 + 120 + 1).toBeLessThanOrEqual(396.1);
+  } finally {
+    rectSpy.mockRestore();
+  }
+});
+
+test("Copy shows Copy failed when navigator.clipboard is missing or rejects", async () => {
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    invoke.mockImplementation(async (command, args) => {
+      if (command !== "run_script") return undefined;
+      args.onEvent.onmessage({
+        method: "stream",
+        params: { runId: 1, stream: "stdout", text: "secret-token-123\n" },
+      });
+      return { ok: true };
+    });
+
+    // Missing Clipboard API
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    await screen.findByText("Finished");
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect(
+      await screen.findByRole("button", { name: "Copy failed" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Copied" }),
+    ).not.toBeInTheDocument();
+
+    // Rejecting writeText
+    const writeText = vi.fn().mockRejectedValue(new Error("Permission denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Copy failed" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(
+      screen.getByRole("button", { name: "Copy failed" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Copied" }),
+    ).not.toBeInTheDocument();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(logSpy).not.toHaveBeenCalled();
+
+    // Successful writeText transitions to Copied
+    writeText.mockResolvedValueOnce(undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Copy failed" }));
+    expect(
+      await screen.findByRole("button", { name: "Copied" }),
+    ).toBeInTheDocument();
+  } finally {
+    errorSpy.mockRestore();
+    logSpy.mockRestore();
+  }
+});
+
+test("Copy copies newline-only stream output instead of silently returning", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  invoke.mockImplementation(async (command, args) => {
+    if (command !== "run_script") return undefined;
+    args.onEvent.onmessage({
+      method: "stream",
+      params: { runId: 1, stream: "stdout", text: "\n" },
+    });
+    return { ok: true };
+  });
+  render(<App />);
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
+  await screen.findByText("Finished");
+
+  const copy = screen.getByRole("button", { name: "Copy" });
+  expect(copy).toBeEnabled();
+  fireEvent.click(copy);
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith("\n"));
+  expect(
+    await screen.findByRole("button", { name: "Copied" }),
+  ).toBeInTheDocument();
+});
+
+test("Copy includes scrolled pages of a paged table and notes unloaded rows before scrolling", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  const makeRows = (from: number, count: number) =>
+    Array.from({ length: count }, (_, offset) => [
+      { kind: "string" as const, v: `row-${from + offset}` },
+    ]);
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "run_script") {
+      args.onEvent.onmessage({
+        method: "dump",
+        params: {
+          runId: 1,
+          node: {
+            id: "tbl-node",
+            kind: "table",
+            type: "list",
+            handle: "tbl-h1",
+            columns: [{ name: "label" }],
+            rows: makeRows(0, 100),
+            total: 130,
+            next: "100",
+          },
+        },
+      });
+      return { ok: true };
+    }
+    if (command === "expand_node" && args.handle === "tbl-h1" && args.cursor === "100") {
+      return {
+        node: {
+          kind: "table",
+          type: "list",
+          handle: "tbl-h1",
+          columns: [{ name: "label" }],
+          rows: makeRows(100, 30),
+          total: 130,
+          next: null,
+        },
+      };
+    }
+    return undefined;
+  });
+
+  const { container } = render(<App />);
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
+  await screen.findByText("Finished");
+
+  // Before scrolling: 100 rows copied + unloaded count note
+  fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+  const beforeScroll = writeText.mock.calls[0][0] as string;
+  expect(beforeScroll).toContain("row-99");
+  expect(beforeScroll).not.toContain("row-100");
+  expect(beforeScroll.endsWith("… 30 more rows not loaded")).toBe(true);
+
+  // Scroll to load page 100 (rows 100..129)
+  const viewport = container.querySelector(".table-viewport")!;
+  Object.defineProperty(viewport, "scrollTop", {
+    value: 104 * 27,
+    configurable: true,
+  });
+  fireEvent.scroll(viewport);
+  expect(await screen.findByText(/row-104/)).toBeInTheDocument();
+
+  // After scrolling: all 130 rows are copied with no truncation note
+  fireEvent.click(screen.getByRole("button", { name: /Copy|Copied/ }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+  const afterScroll = writeText.mock.calls[1][0] as string;
+  expect(afterScroll).toContain("row-0");
+  expect(afterScroll).toContain("row-104");
+  expect(afterScroll).toContain("row-129");
+  expect(afterScroll).not.toContain("not loaded");
+});

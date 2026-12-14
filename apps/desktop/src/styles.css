@@ -86,7 +86,8 @@ kbd {
   display: flex;
   flex-direction: column;
   height: 100vh;
-  min-height: 360px;
+  min-height: 0;
+  overflow: hidden;
 }
 
 /* Top bar: brand, script tabs and run controls on one line. */
@@ -349,9 +350,13 @@ kbd {
 
 /* Editor bar: inside the editor pane above Monaco */
 .editor-bar {
+  min-height: 44px;
+  height: auto;
+  padding: 7px 14px 7px 16px;
+  flex-wrap: wrap;
+  row-gap: 4px;
   background: var(--ink);
-  overflow-x: auto;
-  scrollbar-width: none;
+  overflow: hidden;
 }
 .context-item {
   display: inline-flex;
@@ -367,9 +372,26 @@ kbd {
   text-overflow: ellipsis;
   max-width: 240px;
 }
+.context-lang {
+  flex-shrink: 0;
+}
 .context-lang b {
   font-size: 13.5px;
   font-weight: 650;
+  overflow: visible;
+  max-width: none;
+}
+.context-connection {
+  flex-shrink: 0;
+  max-width: 100%;
+}
+.context-connection b {
+  max-width: 200px;
+}
+.context-secondary {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 .context-pill {
   height: 28px;
@@ -437,7 +459,9 @@ kbd {
 .main-area {
   display: flex;
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 .sidebar {
   width: var(--sidebar-width);
@@ -631,10 +655,11 @@ kbd {
   flex: 1;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 .editor-pane {
-  flex: 0 0 55%;
-  min-width: 220px;
+  flex: 0 1 55%;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -688,7 +713,7 @@ kbd {
 }
 .workspace.stacked .editor-pane {
   min-width: 0;
-  min-height: 120px;
+  min-height: 0;
 }
 .workspace.stacked .splitter {
   margin: -3px 0;
@@ -708,30 +733,44 @@ kbd {
 }
 .workspace.stacked .results-pane {
   min-width: 0;
-  min-height: 120px;
+  min-height: 0;
 }
 .results-pane {
-  flex: 1;
-  min-width: 220px;
+  flex: 1 1 0;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--results-bg);
+  container-type: inline-size;
+  container-name: results-pane;
 }
 .results-heading {
   background: var(--results-bg);
   padding: 0 14px 0 18px;
   white-space: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
+  overflow: hidden;
 }
 .results-heading h2 {
   margin: 0;
   font-size: 14.5px;
   font-weight: 700;
   color: var(--text);
+  flex-shrink: 0;
+}
+.results-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
 }
 .run-status {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 12.5px;
   color: var(--muted);
 }
@@ -742,12 +781,23 @@ kbd {
   color: var(--err);
 }
 .results-elapsed {
+  flex: 0 2 auto;
+  min-width: 0;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   font: 550 12.5px var(--mono);
   font-variant-numeric: tabular-nums;
   color: var(--muted);
+}
+.results-elapsed svg {
+  flex-shrink: 0;
+}
+.results-elapsed > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .results-elapsed.success {
   color: var(--sage);
@@ -756,6 +806,10 @@ kbd {
   color: var(--sage);
 }
 .results-meta {
+  flex: 0 3 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 12.5px;
   color: var(--faint);
 }
@@ -781,12 +835,46 @@ kbd {
   color: var(--muted);
   flex-shrink: 0;
 }
+.results-action.is-copied,
+.results-action.is-copied svg {
+  color: var(--sage);
+}
+.results-action.is-error,
+.results-action.is-error svg {
+  color: var(--err);
+}
 .results-action:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
 }
 .results-action:hover:not(:disabled) svg {
   color: var(--text);
+}
+@container results-pane (max-width: 320px) {
+  .results-heading {
+    padding: 0 10px 0 12px;
+    gap: 8px;
+  }
+  .results-summary {
+    gap: 6px;
+  }
+  .results-meta {
+    display: none;
+  }
+  .results-action {
+    padding: 0 6px;
+  }
+  .results-action .results-action-label {
+    display: none;
+  }
+  .results-action.is-error .results-action-label {
+    display: inline;
+  }
+}
+@container results-pane (max-width: 255px) {
+  .results-elapsed {
+    display: none;
+  }
 }
 .results {
   flex: 1;

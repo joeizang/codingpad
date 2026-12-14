@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { DumpNode } from "./protocol";
+import type { LoadedTableState } from "./resultsText";
 
 export type Expand = (handle: string, cursor: string | null) => Promise<DumpNode>;
 
@@ -22,6 +23,14 @@ type ExportState =
 type Props = {
   node: DumpNode;
   updates?: Record<string, DumpNode>;
+  tablePages?: Record<string, LoadedTableState>;
+  onTablePageLoaded?: (
+    handle: string,
+    pageOffset: number,
+    rows: DumpNode[][],
+    total: number,
+    totalKnown: boolean,
+  ) => void;
   expand?: Expand;
   exportTable?: ExportTable;
   onOpenLine?: (line: number) => void;
@@ -32,13 +41,24 @@ const TABLE_ROW_HEIGHT = 27;
 const TABLE_PAGE = 100;
 
 export function DumpTree(props: Props) {
-  const { node, updates, expand, exportTable, onOpenLine, onExpandValue } = props;
+  const {
+    node,
+    updates,
+    tablePages,
+    onTablePageLoaded,
+    expand,
+    exportTable,
+    onOpenLine,
+    onExpandValue,
+  } = props;
   const shown = node.id ? updates?.[node.id] : undefined;
   if (shown && shown !== node) {
     return (
       <DumpTree
         node={shown}
         updates={updates}
+        tablePages={tablePages}
+        onTablePageLoaded={onTablePageLoaded}
         expand={expand}
         exportTable={exportTable}
         onOpenLine={onOpenLine}
@@ -98,6 +118,8 @@ export function DumpTree(props: Props) {
             key={node.node.id}
             node={node.node}
             updates={updates}
+            tablePages={tablePages}
+            onTablePageLoaded={onTablePageLoaded}
             expand={expand}
             exportTable={exportTable}
             onOpenLine={onOpenLine}
@@ -118,6 +140,8 @@ export function DumpTree(props: Props) {
 function CollectionNode({
   node,
   updates,
+  tablePages,
+  onTablePageLoaded,
   expand,
   exportTable,
   onOpenLine,
@@ -180,6 +204,8 @@ function CollectionNode({
             <DumpTree
               node={value}
               updates={updates}
+              tablePages={tablePages}
+              onTablePageLoaded={onTablePageLoaded}
               expand={expand}
               exportTable={exportTable}
               onOpenLine={onOpenLine}
@@ -203,6 +229,8 @@ function CollectionNode({
 function LazyNode({
   node,
   updates,
+  tablePages,
+  onTablePageLoaded,
   expand,
   exportTable,
   onOpenLine,
@@ -231,6 +259,8 @@ function LazyNode({
       <DumpTree
         node={child}
         updates={updates}
+        tablePages={tablePages}
+        onTablePageLoaded={onTablePageLoaded}
         expand={expand}
         exportTable={exportTable}
         onOpenLine={onOpenLine}
@@ -251,25 +281,44 @@ function LazyNode({
 function TableNode({
   node,
   updates,
+  tablePages,
+  onTablePageLoaded,
   expand,
   exportTable,
   onOpenLine,
   onExpandValue,
 }: Props & { node: Extract<DumpNode, { kind: "table" }> }) {
-  const [pages, setPages] = useState<Record<number, DumpNode[][]>>({
+  const shared = node.handle ? tablePages?.[node.handle] : undefined;
+  const [localPages, setLocalPages] = useState<Record<number, DumpNode[][]>>({
     0: node.rows,
   });
   const [start, setStart] = useState(0);
-  const [total, setTotal] = useState(node.total);
-  const [totalKnown, setTotalKnown] = useState(node.totalKnown !== false);
+  const [localTotal, setLocalTotal] = useState(node.total);
+  const [localTotalKnown, setLocalTotalKnown] = useState(
+    node.totalKnown !== false,
+  );
+  const pages: Record<number, DumpNode[][]> = shared
+    ? { 0: node.rows, ...shared.pages }
+    : localPages;
+  const total = shared ? shared.total : localTotal;
+  const totalKnown = shared ? shared.totalKnown : localTotalKnown;
   const [error, setError] = useState<string>();
   const [expanded, setExpanded] = useState<
     { handle: string; node: DumpNode }[]
   >([]);
   const [exporting, setExporting] = useState<ExportState>({ status: "idle" });
-  const requested = useRef(new Set<number>([0]));
+  const requested = useRef(
+    new Set<number>([
+      0,
+      ...Object.keys(shared?.pages ?? {})
+        .map(Number)
+        .filter(Number.isFinite),
+    ]),
+  );
   const expandRef = useRef(expand);
   expandRef.current = expand;
+  const onPageLoadedRef = useRef(onTablePageLoaded);
+  onPageLoadedRef.current = onTablePageLoaded;
 
   const viewportRows = 10;
   const first = Math.max(0, Math.floor(start) - 2);
@@ -277,6 +326,7 @@ function TableNode({
 
   useEffect(() => {
     if (!node.handle) return;
+    const handle = node.handle;
     for (
       let page = Math.floor(first / TABLE_PAGE) * TABLE_PAGE;
       page < last && page < total;
@@ -284,15 +334,29 @@ function TableNode({
     ) {
       if (requested.current.has(page)) continue;
       requested.current.add(page);
-      expandRef.current?.(node.handle, String(page))
+      expandRef.current?.(handle, String(page))
         .then((result) => {
           if (result.kind !== "table") {
             throw new Error("Unexpected table page from the kernel");
           }
-          setPages((current) => ({ ...current, [page]: result.rows }));
-          if (node.totalKnown === false) {
-            setTotal(result.total);
-            setTotalKnown(result.totalKnown !== false);
+          const nextTotal =
+            node.totalKnown === false ? result.total : node.total;
+          const nextTotalKnown =
+            node.totalKnown === false ? result.totalKnown !== false : true;
+          if (onPageLoadedRef.current) {
+            onPageLoadedRef.current(
+              handle,
+              page,
+              result.rows,
+              nextTotal,
+              nextTotalKnown,
+            );
+          } else {
+            setLocalPages((current) => ({ ...current, [page]: result.rows }));
+            if (node.totalKnown === false) {
+              setLocalTotal(result.total);
+              setLocalTotalKnown(result.totalKnown !== false);
+            }
           }
         })
         .catch((problem) => {
@@ -300,7 +364,7 @@ function TableNode({
           setError(String(problem));
         });
     }
-  }, [first, last, node.handle, node.totalKnown, total]);
+  }, [first, last, node.handle, node.total, node.totalKnown, total]);
 
   // Cancel a running export when the table goes away (rerun, closed tab).
   const exportAbort = useRef<AbortController | null>(null);
@@ -382,6 +446,8 @@ function TableNode({
                     <DumpTree
                       node={cells[columnIndex] ?? { kind: "null" }}
                       updates={updates}
+                      tablePages={tablePages}
+                      onTablePageLoaded={onTablePageLoaded}
                       expand={expand}
                       exportTable={exportTable}
                       onOpenLine={onOpenLine}
@@ -452,6 +518,8 @@ function TableNode({
               <DumpTree
                 node={value}
                 updates={updates}
+                tablePages={tablePages}
+                onTablePageLoaded={onTablePageLoaded}
                 expand={expand}
                 exportTable={exportTable}
                 onOpenLine={onOpenLine}

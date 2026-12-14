@@ -83,6 +83,7 @@ const EMPTY_FIND_STATE: FindState = {
 
 const FIND_DEBOUNCE_MS = 60;
 const FIND_LISTBOX_ID = "find-scripts-listbox";
+let nextFindRequestSeq = 0;
 
 function isMacPlatform(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -359,7 +360,8 @@ export function Sidebar({
   }, [findFocusToken, hidden, tab]);
 
   useEffect(() => {
-    const requestId = ++searchSeq.current;
+    const requestId = ++nextFindRequestSeq;
+    searchSeq.current = requestId;
     if (!trimmedQuery) {
       setFindState(EMPTY_FIND_STATE);
       setFindSearching(false);
@@ -382,9 +384,22 @@ export function Sidebar({
     setActiveMatch(0);
     setFindSearching(true);
     const timer = window.setTimeout(() => {
-      invoke<FindScriptsResult>("find_scripts", { query: trimmedQuery })
+      invoke<FindScriptsResult>("find_scripts", {
+        query: trimmedQuery,
+        requestSeq: requestId,
+      })
         .then((result) => {
-          if (searchSeq.current !== requestId || result?.aborted) return;
+          if (searchSeq.current !== requestId) return;
+          if (result?.aborted) {
+            setFindState({
+              ...EMPTY_FIND_STATE,
+              query: trimmedQuery,
+              error: "Search was interrupted. Try again.",
+            });
+            setActiveMatch(0);
+            setFindSearching(false);
+            return;
+          }
           const matches = Array.isArray(result?.matches) ? result.matches : [];
           const warnings = Array.isArray(result?.warnings) ? result.warnings : [];
           setFindState({
@@ -420,7 +435,7 @@ export function Sidebar({
   }, [listboxOpen, clampedActiveMatch, visibleMatches]);
 
   function clearFind(returnFocus: boolean) {
-    searchSeq.current += 1;
+    searchSeq.current = ++nextFindRequestSeq;
     setFindQuery("");
     setFindState(EMPTY_FIND_STATE);
     setFindSearching(false);

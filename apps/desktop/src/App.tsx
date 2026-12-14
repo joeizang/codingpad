@@ -358,7 +358,7 @@ export default function App() {
   const [narrowSidebarOpen, setNarrowSidebarOpen] = useState(false);
   const sidebarCollapsed = isNarrow ? !narrowSidebarOpen : wideSidebarCollapsed;
   const sidebarToggle = useRef<HTMLButtonElement>(null);
-  const findOpenedSidebar = useRef(false);
+  const findOpenedSidebar = useRef<"narrow" | "wide" | null>(null);
   const moveFocusFromSidebar = useCallback(() => {
     if (document.getElementById(SIDEBAR_ID)?.contains(document.activeElement)) {
       sidebarToggle.current?.focus();
@@ -366,7 +366,7 @@ export default function App() {
   }, []);
   const toggleSidebar = useCallback(() => {
     setNewScriptOpen(false);
-    findOpenedSidebar.current = false;
+    findOpenedSidebar.current = null;
     if (!sidebarCollapsed) moveFocusFromSidebar();
     if (isNarrow) {
       setNarrowSidebarOpen(sidebarCollapsed);
@@ -390,12 +390,11 @@ export default function App() {
       findReturnFocus.current = activeEl;
     }
     if (sidebarCollapsed) {
-      findOpenedSidebar.current = true;
+      findOpenedSidebar.current = isNarrow ? "narrow" : "wide";
       if (isNarrow) {
         setNarrowSidebarOpen(true);
       } else {
         setWideSidebarCollapsed(false);
-        writeStored(SIDEBAR_COLLAPSED_KEY, "false");
       }
     }
     setFindFocusToken((token) => token + 1);
@@ -403,14 +402,12 @@ export default function App() {
   const returnFocusFromFind = useCallback(() => {
     const target = findReturnFocus.current;
     findReturnFocus.current = null;
-    if (findOpenedSidebar.current) {
-      findOpenedSidebar.current = false;
-      if (isNarrow) {
-        setNarrowSidebarOpen(false);
-      } else {
-        setWideSidebarCollapsed(true);
-        writeStored(SIDEBAR_COLLAPSED_KEY, "true");
-      }
+    const openedIn = findOpenedSidebar.current;
+    findOpenedSidebar.current = null;
+    if (openedIn === "narrow") {
+      setNarrowSidebarOpen(false);
+    } else if (openedIn === "wide") {
+      setWideSidebarCollapsed(true);
     }
     if (target?.closest(".monaco-editor")) {
       editor.current?.focus();
@@ -446,7 +443,7 @@ export default function App() {
     } else if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
-  }, [isNarrow]);
+  }, []);
   const toggleNewScript = useCallback(
     (source: "topbar" | "sidebar", anchorEl: HTMLElement | null) => {
       if (newScriptOpen && newScriptSource === source) {

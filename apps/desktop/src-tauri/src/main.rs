@@ -592,15 +592,28 @@ async fn find_scripts(
     app: tauri::AppHandle,
     generation: State<'_, FindScriptsGeneration>,
     query: String,
+    request_seq: Option<u64>,
 ) -> Result<store::FindScriptsResult, String> {
+    let counter = Arc::clone(&generation.0);
+    let seq = match request_seq {
+        Some(seq) => {
+            counter.fetch_max(seq, Ordering::SeqCst);
+            seq
+        }
+        None => counter.fetch_add(1, Ordering::SeqCst) + 1,
+    };
+    if counter.load(Ordering::Acquire) > seq {
+        return Ok(store::FindScriptsResult::aborted());
+    }
     let settings = store::load_settings(&settings_path(&app)?, &default_library(&app));
+    if counter.load(Ordering::Acquire) > seq {
+        return Ok(store::FindScriptsResult::aborted());
+    }
     let mut paths = Vec::with_capacity(1 + settings.pinned_folders.len());
     paths.push(PathBuf::from(settings.library_path));
     paths.extend(settings.pinned_folders.into_iter().map(PathBuf::from));
-    let counter = Arc::clone(&generation.0);
-    let expected = counter.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn_blocking(move || {
-        store::find_scripts_cancellable(&paths, &query, &counter, expected)
+        store::find_scripts_cancellable(&paths, &query, &counter, seq)
     })
     .await
     .map_err(|error| format!("Could not search scripts: {error}"))?
@@ -636,7 +649,12 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .on_page_load(|_, payload| {
+        .on_page_load(|window, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                if let Some(generation) = window.try_state::<FindScriptsGeneration>() {
+                    generation.0.store(0, Ordering::SeqCst);
+                }
+            }
             bench_phase(
                 match payload.event() {
                     tauri::webview::PageLoadEvent::Started => "webview_load_started",

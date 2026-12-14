@@ -308,8 +308,85 @@ function createTauriMockScript(suite = "shell") {
                 },
               ],
             };
+          case "expand_node": {
+            if (args.handle === "tbl-scale-h1" && args.cursor === "100") {
+              return {
+                node: {
+                  kind: "table",
+                  type: "list",
+                  handle: "tbl-scale-h1",
+                  columns: [
+                    { name: "customerID" },
+                    { name: "FiscalYearStart" },
+                    { name: "score" },
+                    { name: "precise" },
+                    { name: "lateWide" },
+                  ],
+                  rows: [
+                    [
+                      { kind: "primitive", v: 201 },
+                      { kind: "primitive", v: 2026 },
+                      { kind: "primitive", v: 50 },
+                      { kind: "primitive", v: 2.5 },
+                      { kind: "primitive", v: 1234567890.123456 },
+                    ],
+                    [
+                      { kind: "primitive", v: 202 },
+                      { kind: "primitive", v: 2026 },
+                      { kind: "primitive", v: 250 },
+                      { kind: "primitive", v: 3.5 },
+                      { kind: "primitive", v: 7 },
+                    ],
+                    [
+                      { kind: "primitive", v: 203 },
+                      { kind: "primitive", v: 2026 },
+                      { kind: "primitive", v: -25 },
+                      { kind: "primitive", v: 4.5 },
+                      { kind: "primitive", v: 8 },
+                    ],
+                    [
+                      { kind: "primitive", v: 204 },
+                      { kind: "primitive", v: 2026 },
+                      { kind: "primitive", v: 0 },
+                      { kind: "primitive", v: 5.5 },
+                      { kind: "primitive", v: 9 },
+                    ],
+                  ],
+                  total: 104,
+                  totalKnown: true,
+                  next: null,
+                },
+              };
+            }
+            return null;
+          }
           case "run_script": {
             if (SIDEBAR_SUITE && String(args.source || "").includes("bar-scale-probe")) {
+              const probeRows = [
+                [
+                  { kind: "primitive", v: 101 },
+                  { kind: "primitive", v: 2025 },
+                  { kind: "primitive", v: 99 },
+                  { kind: "primitive", v: 1234567890.123456 },
+                  { kind: "primitive", v: 5 },
+                ],
+                [
+                  { kind: "primitive", v: 102 },
+                  { kind: "primitive", v: 2026 },
+                  { kind: "primitive", v: 100 },
+                  { kind: "primitive", v: 1.5 },
+                  { kind: "primitive", v: 9 },
+                ],
+              ];
+              for (let i = 2; i < 100; i += 1) {
+                probeRows.push([
+                  { kind: "primitive", v: 101 + i },
+                  { kind: "primitive", v: 2026 },
+                  { kind: "primitive", v: 50 },
+                  { kind: "primitive", v: 1.5 },
+                  { kind: "primitive", v: (i % 8) + 1 },
+                ]);
+              }
               sendChannel(args.onEvent, [
                 {
                   method: "dump",
@@ -325,24 +402,12 @@ function createTauriMockScript(suite = "shell") {
                         { name: "FiscalYearStart" },
                         { name: "score" },
                         { name: "precise" },
+                        { name: "lateWide" },
                       ],
-                      rows: [
-                        [
-                          { kind: "primitive", v: 101 },
-                          { kind: "primitive", v: 2025 },
-                          { kind: "primitive", v: 99 },
-                          { kind: "primitive", v: 1234567890.123456 },
-                        ],
-                        [
-                          { kind: "primitive", v: 102 },
-                          { kind: "primitive", v: 2026 },
-                          { kind: "primitive", v: 100 },
-                          { kind: "primitive", v: 1.5 },
-                        ],
-                      ],
-                      total: 2,
+                      rows: probeRows,
+                      total: 104,
                       totalKnown: true,
-                      next: null,
+                      next: "100",
                     },
                   },
                 },
@@ -1337,7 +1402,75 @@ async function captureSidebarSuite(cdp, url, outDir, phase) {
   if (scaleProbe.wideClipped) {
     throw new Error(`Wide decimal clipped: ${JSON.stringify(scaleProbe)}`);
   }
-  console.log("Bar scale & wide decimal probe OK", JSON.stringify(scaleProbe));
+
+  // Scroll to page 2 where `lateWide` jumps from 1-digit values (1..9) to 1234567890.123456.
+  await cdp.eval(`(() => {
+    const vp = document.querySelector(".table-viewport");
+    vp.scrollTop = 100 * 27;
+    vp.dispatchEvent(new Event("scroll"));
+  })()`);
+  await cdp.waitFor(
+    `Array.from(document.querySelectorAll(".table-row")).some((r) => r.querySelectorAll('[role="cell"]')[4]?.textContent?.includes("1234567890.123456"))`,
+    "page-2 wide decimal rendered",
+  );
+  await sleep(150);
+  const page2BarsOn = await cdp.eval(`(() => {
+    const rows = Array.from(document.querySelectorAll(".table-row"));
+    const findRowById = (id) => rows.find((r) => r.querySelectorAll('[role="cell"]')[0]?.textContent?.trim() === String(id));
+    const r201 = findRowById(201);
+    const r202 = findRowById(202);
+    const r203 = findRowById(203);
+    const lateWideCell = r201.querySelectorAll('[role="cell"]')[4];
+    const lateWideVal = lateWideCell.querySelector(".table-num-val");
+    const lateWideTrack = lateWideCell.querySelector(".table-bar-track");
+    const lateWideFill = lateWideCell.querySelector(".table-bar-fill");
+    const lateSevenFill = r202.querySelectorAll('[role="cell"]')[4].querySelector(".table-bar-fill");
+    const score50Fill = r201.querySelectorAll('[role="cell"]')[2].querySelector(".table-bar-fill");
+    const score250Fill = r202.querySelectorAll('[role="cell"]')[2].querySelector(".table-bar-fill");
+    const scoreNegTrack = r203.querySelectorAll('[role="cell"]')[2].querySelector(".table-bar-track");
+    const tr = lateWideTrack.getBoundingClientRect();
+    const vr = lateWideVal.getBoundingClientRect();
+    return {
+      wideScrollWidth: lateWideVal.scrollWidth,
+      wideClientWidth: lateWideVal.clientWidth,
+      wideClipped: lateWideVal.scrollWidth > lateWideVal.clientWidth + 1,
+      barOverlaps: tr.right > vr.left + 0.5,
+      lateSevenRatio: lateSevenFill.getBoundingClientRect().width / lateWideFill.getBoundingClientRect().width,
+      score50Ratio: score50Fill.getBoundingClientRect().width / score250Fill.getBoundingClientRect().width,
+      negHasBar: Boolean(scoreNegTrack),
+    };
+  })()`);
+  if (page2BarsOn.wideClipped || page2BarsOn.barOverlaps) {
+    throw new Error(`Page-2 wide decimal failed with Bars on: ${JSON.stringify(page2BarsOn)}`);
+  }
+  if (Math.abs(page2BarsOn.lateSevenRatio - 7 / 9) > 0.03) {
+    throw new Error(`Page-2 wide decimal rescaled page-0 bars: ${JSON.stringify(page2BarsOn)}`);
+  }
+  if (Math.abs(page2BarsOn.score50Ratio - 0.5) > 0.03 || page2BarsOn.negHasBar) {
+    throw new Error(`Page-2 score bar scaling failed: ${JSON.stringify(page2BarsOn)}`);
+  }
+
+  // Also verify page-2 wide decimal is unclipped with Bars OFF.
+  await cdp.eval(`document.querySelector(".bars-toggle").click()`);
+  await cdp.waitFor(
+    `document.querySelector(".bars-toggle")?.getAttribute("aria-pressed") === "false"`,
+    "bar-scale-probe Bars off on page 2",
+  );
+  await sleep(150);
+  const page2BarsOff = await cdp.eval(`(() => {
+    const rows = Array.from(document.querySelectorAll(".table-row"));
+    const r201 = rows.find((r) => r.querySelectorAll('[role="cell"]')[0]?.textContent?.trim() === "201");
+    const lateWideVal = r201.querySelectorAll('[role="cell"]')[4].querySelector(".table-num-val");
+    return {
+      wideScrollWidth: lateWideVal.scrollWidth,
+      wideClientWidth: lateWideVal.clientWidth,
+      wideClipped: lateWideVal.scrollWidth > lateWideVal.clientWidth + 1,
+    };
+  })()`);
+  if (page2BarsOff.wideClipped) {
+    throw new Error(`Page-2 wide decimal clipped with Bars off: ${JSON.stringify(page2BarsOff)}`);
+  }
+  console.log("Bar scale & wide decimal probe OK", JSON.stringify({ scaleProbe, page2BarsOn, page2BarsOff }));
 }
 
 async function main() {

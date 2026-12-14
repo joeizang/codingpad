@@ -1854,6 +1854,7 @@ test("Ctrl+P focuses Find scripts from the editor, navigates results, and Escape
   expect(screen.getByText("Showing first 2 matches.")).toBeInTheDocument();
   expect(invoke).toHaveBeenCalledWith("find_scripts", {
     query: "re",
+    requestSeq: expect.any(Number),
   });
 
   // ArrowDown moves selection to second match and Enter opens it.
@@ -2110,4 +2111,135 @@ test("Ctrl+P and Ctrl+B close the New script popover before moving focus or hidi
   fireEvent.keyDown(window, { key: "b", ctrlKey: true });
   expect(screen.queryByRole("dialog", { name: "New script" })).not.toBeInTheDocument();
   expect(document.getElementById("library-sidebar")).toHaveAttribute("hidden");
+});
+
+test("Find scripts sends monotonic requestSeq, ignores stale aborts, and leaves Searching… if the active request aborts", async () => {
+  const seenSeqs: number[] = [];
+  let resolveFirst: ((value: unknown) => void) | undefined;
+  let resolveSecond: ((value: unknown) => void) | undefined;
+  invoke.mockImplementation(
+    async (command: string, args?: { query?: string; requestSeq?: number }) => {
+      if (command === "load_library_settings")
+        return { libraryPath: "/library", pinnedFolders: [] };
+      if (command === "list_folder") return [];
+      if (command === "find_scripts") {
+        if (typeof args?.requestSeq === "number") seenSeqs.push(args.requestSeq);
+        if (args?.query === "first") {
+          return new Promise((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        if (args?.query === "second") {
+          return new Promise((resolve) => {
+            resolveSecond = resolve;
+          });
+        }
+        if (args?.query === "aborted") {
+          return {
+            matches: [],
+            truncated: false,
+            stoppedEarly: false,
+            warnings: [],
+            aborted: true,
+          };
+        }
+      }
+      return undefined;
+    },
+  );
+
+  render(<App />);
+  await screen.findByText("Library");
+  const search = screen.getByRole("combobox", { name: "Find scripts" });
+
+  // Start request 1, wait for it to invoke, then type request 2.
+  fireEvent.change(search, { target: { value: "first" } });
+  await waitFor(() => expect(resolveFirst).toBeDefined());
+  fireEvent.change(search, { target: { value: "second" } });
+  await waitFor(() => expect(resolveSecond).toBeDefined());
+  expect(seenSeqs.length).toBeGreaterThanOrEqual(2);
+  expect(seenSeqs[1]).toBeGreaterThan(seenSeqs[0]);
+
+  // A stale aborted reply from request 1 must NOT clear Searching… for request 2.
+  resolveFirst?.({
+    matches: [],
+    truncated: false,
+    stoppedEarly: false,
+    warnings: [],
+    aborted: true,
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(screen.getByText("Searching…")).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  // Resolving request 2 settles normally.
+  resolveSecond?.({
+    matches: [{ name: "second.py", path: "/library/second.py", folder: "library" }],
+    truncated: false,
+    stoppedEarly: false,
+    warnings: [],
+    aborted: false,
+  });
+  expect(await screen.findByText("second.py")).toBeInTheDocument();
+
+  // If the active request itself settles with aborted: true, Find must leave Searching….
+  fireEvent.change(search, { target: { value: "aborted" } });
+  expect(await screen.findByRole("alert")).toHaveTextContent(/interrupted/i);
+  expect(screen.queryByText("Searching…")).not.toBeInTheDocument();
+});
+
+test("opening Find at <=640px, resizing to wide, and pressing Escape keeps wide sidebar open without persisting collapsed", async () => {
+  const narrowQuery = Object.assign(new EventTarget(), {
+    matches: true,
+    media: "(max-width: 640px)",
+  });
+  const stackedQuery = Object.assign(new EventTarget(), {
+    matches: true,
+    media: "(max-width: 900px)",
+  });
+  vi.stubGlobal("matchMedia", (query: string) =>
+    query.includes("640px") ? narrowQuery : stackedQuery,
+  );
+  const setItem = vi.spyOn(Storage.prototype, "setItem");
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "load_library_settings")
+      return { libraryPath: "/library", pinnedFolders: [] };
+    if (command === "list_folder") return [];
+    return undefined;
+  });
+
+  render(<App />);
+  const sidebar = document.getElementById("library-sidebar")!;
+  expect(sidebar).toHaveAttribute("hidden");
+
+  // Open Find at 640px -> temporarily reveals narrow sidebar.
+  fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+  expect(sidebar).not.toHaveAttribute("hidden");
+  const search = screen.getByRole("combobox", { name: "Find scripts" });
+  expect(search).toHaveFocus();
+
+  // Resize to 1500px while Find is still focused.
+  act(() => {
+    narrowQuery.matches = false;
+    narrowQuery.dispatchEvent(Object.assign(new Event("change"), { matches: false }));
+    stackedQuery.matches = false;
+    stackedQuery.dispatchEvent(Object.assign(new Event("change"), { matches: false }));
+  });
+  expect(sidebar).not.toHaveAttribute("hidden");
+
+  // Pressing Escape must keep the wide sidebar visible and never persist collapsed.
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(sidebar).not.toHaveAttribute("hidden");
+  expect(localStorage.getItem("codingpad.sidebarCollapsed")).toBeNull();
+  expect(setItem).not.toHaveBeenCalledWith("codingpad.sidebarCollapsed", expect.anything());
+  expect(screen.getByLabelText("Code")).toHaveFocus();
+
+  // Resizing back to 640px confirms the temporary narrow reveal was undone.
+  act(() => {
+    narrowQuery.matches = true;
+    narrowQuery.dispatchEvent(Object.assign(new Event("change"), { matches: true }));
+  });
+  expect(sidebar).toHaveAttribute("hidden");
 });

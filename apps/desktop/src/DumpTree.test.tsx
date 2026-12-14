@@ -582,3 +582,80 @@ test("paged tables keep bar eligibility and max from page 0, clamp later values 
   const row103Cell = findRow("row 103").querySelectorAll('[role="cell"]')[1];
   expect(row103Cell.querySelector<HTMLElement>(".table-bar-fill")?.style.width).toBe("0%");
 });
+
+test("wide decimals arriving on later pages widen the column without rescaling first-page bars", async () => {
+  const firstPage: DumpNode[][] = Array.from({ length: 100 }, (_, i) => [
+    { kind: "string", v: `row ${i}` },
+    { kind: "primitive", v: (i % 9) + 1 }, // 1-digit values only on page 0 (max = 9)
+  ]);
+  const secondPage: DumpNode[][] = [
+    [{ kind: "string", v: "row 100" }, { kind: "primitive", v: 1234567890.123456 }],
+    [{ kind: "string", v: "row 101" }, { kind: "primitive", v: 4.5 }],
+  ];
+  const expand = vi.fn(async () => ({
+    kind: "table" as const,
+    type: "list",
+    columns: [{ name: "label" }, { name: "precise" }],
+    rows: secondPage,
+    total: 102,
+    totalKnown: true,
+    next: null,
+    handle: "paged-wide",
+  }));
+
+  const parseNumericMinPx = (head: HTMLElement) => {
+    const matches = Array.from(
+      head.style.gridTemplateColumns.matchAll(/minmax\((\d+)px,/g),
+    ).map((m) => Number(m[1]));
+    return matches[1];
+  };
+
+  const { container } = render(
+    <DumpTree
+      node={{
+        kind: "table",
+        type: "list",
+        columns: [{ name: "label" }, { name: "precise" }],
+        rows: firstPage,
+        total: 102,
+        totalKnown: true,
+        next: "100",
+        handle: "paged-wide",
+      }}
+      expand={expand}
+    />,
+  );
+
+  const head = container.querySelector<HTMLElement>(".table-head")!;
+  const initialOffMin = parseNumericMinPx(head);
+  expect(initialOffMin).toBe(84);
+
+  // Scroll to page 2 so the 17-character decimal arrives.
+  const viewport = container.querySelector(".table-viewport")!;
+  Object.defineProperty(viewport, "scrollTop", { value: 100 * 27, configurable: true });
+  fireEvent.scroll(viewport);
+
+  expect(await screen.findByText("1234567890.123456")).toBeInTheDocument();
+  expect(screen.getByText("1234567890.123456")).toHaveAttribute("title", "1234567890.123456");
+
+  // With Bars off, the numeric column widens to accommodate the 17-character value.
+  const grownOffMin = parseNumericMinPx(head);
+  expect(grownOffMin).toBeGreaterThan(initialOffMin);
+  expect(grownOffMin).toBeGreaterThanOrEqual(177);
+
+  // Turning Bars on widens further for both bar track and full number, while keeping page-0 scale (max = 9).
+  fireEvent.click(screen.getByRole("button", { name: "Bars" }));
+  const grownOnMin = parseNumericMinPx(head);
+  expect(grownOnMin).toBeGreaterThanOrEqual(308);
+
+  const findRow = (label: string) =>
+    Array.from(container.querySelectorAll(".table-row")).find((row) =>
+      row.textContent?.includes(label),
+    )!;
+  expect(
+    findRow("row 100").querySelectorAll('[role="cell"]')[1].querySelector<HTMLElement>(".table-bar-fill")?.style.width,
+  ).toBe("100%");
+  expect(
+    findRow("row 101").querySelectorAll('[role="cell"]')[1].querySelector<HTMLElement>(".table-bar-fill")?.style.width,
+  ).toBe("50%");
+});

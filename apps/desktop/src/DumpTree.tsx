@@ -521,11 +521,38 @@ function TableNode({
   }
 
   // Bar eligibility and scale are frozen from the first page (`node.rows`) so
-  // scroll ticks and later pages never re-scan or rescale the table.
+  // scroll ticks and later pages never re-scan or rescale bars.
   const columnStats = useMemo(
     () => analyzeTableColumns(node.columns, node.rows, updates),
     [node.columns, node.rows, updates],
   );
+
+  // Column text widths grow monotonically as later pages load so wide numeric
+  // values arriving on page 2+ never clip while keeping bar scale frozen.
+  const loadedPages = shared?.pages ?? localPages;
+  const columnMaxTextLengths = useMemo(() => {
+    const lengths = columnStats.map((stat) => stat.maxTextLength);
+    const seenPages = new Set<DumpNode[][]>([node.rows]);
+    for (const pageRows of Object.values(loadedPages)) {
+      if (!pageRows || seenPages.has(pageRows)) continue;
+      seenPages.add(pageRows);
+      for (const row of pageRows) {
+        for (let colIndex = 0; colIndex < node.columns.length; colIndex += 1) {
+          if (!columnStats[colIndex]?.numeric) continue;
+          const cell = row[colIndex];
+          if (!cell) continue;
+          const numeric = resolvedNumericValue(cell, updates);
+          if (numeric !== null) {
+            const textLength = String(numeric).length;
+            if (textLength > lengths[colIndex]) {
+              lengths[colIndex] = textLength;
+            }
+          }
+        }
+      }
+    }
+    return lengths;
+  }, [columnStats, loadedPages, node.columns.length, node.rows, updates]);
 
   const rowCount = Math.max(1, Math.min(total, viewportRows));
   const rowAt = (index: number) => {
@@ -544,9 +571,10 @@ function TableNode({
 
   const colTracks = node.columns.map((_, index) => {
     const stat = columnStats[index];
-    // Reserve enough width for the longest formatted first-page value so wide
-    // decimals scroll horizontally instead of clipping digits.
-    const numPx = stat?.numeric ? Math.ceil(stat.maxTextLength * 8.5) + 12 : 0;
+    const maxTextLength = columnMaxTextLengths[index] ?? 0;
+    // Reserve enough width for the longest formatted value across loaded pages
+    // so wide decimals scroll horizontally instead of clipping digits.
+    const numPx = stat?.numeric ? Math.ceil(maxTextLength * 8.5) + 12 : 0;
     if (barsOn && stat?.barEligible) {
       const minForBar =
         Math.ceil((numPx + BAR_GAP_PX) / (1 - BAR_TRACK_SHARE)) + CELL_PADDING_X;

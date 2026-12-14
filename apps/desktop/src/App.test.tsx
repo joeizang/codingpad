@@ -271,7 +271,7 @@ test("a failed update check stays silent and leaves the app working", async () =
     return undefined;
   });
   render(<App />);
-  expect(screen.getByRole("button", { name: "▶ Run" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Run" })).toBeInTheDocument();
   await waitFor(() =>
     expect(
       invoke.mock.calls.filter(([command]) => command === "check_for_update"),
@@ -286,8 +286,8 @@ test("type diagnostics are shown without disabling Run", async () => {
   render(<App />);
   fireEvent.click(screen.getByRole("button", { name: "Diagnostics" }));
   expect(screen.getByText("1 error · 2 warnings")).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "▶ Run" })).toBeEnabled();
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  expect(screen.getByRole("button", { name: "Run" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   expect(
     invoke.mock.calls.filter(([command]) => command === "run_script"),
   ).toHaveLength(1);
@@ -315,7 +315,7 @@ test("Run renders streamed text, structured dumps and completion", async () => {
     return { ok: true };
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByText("Finished");
   expect(screen.getByText("Hello!")).toBeInTheDocument();
   expect(screen.getByText("answer")).toBeInTheDocument();
@@ -336,12 +336,12 @@ test("startup failure is visible and Run becomes available again", async () => {
     return undefined;
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "uv was not found",
   );
   await waitFor(() =>
-    expect(screen.getByRole("button", { name: "▶ Run" })).toBeEnabled(),
+    expect(screen.getByRole("button", { name: "Run" })).toBeEnabled(),
   );
 });
 
@@ -377,10 +377,12 @@ test("running script cannot be submitted twice", async () => {
     }),
   );
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
-  expect(screen.getByRole("button", { name: "Running…" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
+  expect(screen.queryByRole("button", { name: "Run" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
   finish({ ok: true });
   await screen.findByText("Finished");
+  expect(screen.getByRole("button", { name: "Run" })).toBeEnabled();
   expect(
     invoke.mock.calls.filter(([command]) => command === "run_script"),
   ).toHaveLength(1);
@@ -416,7 +418,7 @@ test("many stream fragments flush once per animation frame and at completion", a
     });
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   act(() => {
     for (let index = 0; index < 1000; index++) {
       channel.onmessage({
@@ -465,7 +467,7 @@ test("collapsed dump stays attached to its output when old blocks are dropped", 
     return { ok: true };
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByText("Finished");
   const details = screen.getByText(/keep collapsed/).closest("details")!;
   fireEvent.click(details.querySelector("summary")!);
@@ -489,9 +491,9 @@ test("late events from an earlier run cannot contaminate a rerun", async () => {
     return { ok: true };
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByText("Finished");
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await waitFor(() =>
     expect(
       invoke.mock.calls.filter(([command]) => command === "run_script"),
@@ -536,7 +538,7 @@ test("live dump updates replace their inner block and keep the badge", async () 
     return { ok: true };
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByText("Finished");
   expect(screen.getByText("2")).toBeInTheDocument();
   expect(screen.queryByText("1")).not.toBeInTheDocument();
@@ -568,7 +570,7 @@ test("live updates share the animation-frame batch instead of re-rendering each"
     });
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   act(() => {
     channel.onmessage({
       method: "dump",
@@ -618,8 +620,8 @@ test("Stop keeps results and reports a forced restart clearing the cache", async
     return Promise.resolve();
   });
   render(<App />);
-  expect(screen.getByRole("button", { name: "Stop" })).toBeDisabled();
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   expect(screen.getByRole("button", { name: "Reset" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Stop" }));
   await screen.findByText("Stopped · cache cleared");
@@ -630,7 +632,7 @@ test("Stop keeps results and reports a forced restart clearing the cache", async
       scriptId: expect.stringMatching(/^scratch-/),
     }),
   );
-  expect(screen.getByRole("button", { name: "▶ Run" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Run" })).toBeEnabled();
 });
 
 test("Reset clears old output and targets only the active script", async () => {
@@ -644,7 +646,7 @@ test("Reset clears old output and targets only the active script", async () => {
     }
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByText("Finished");
   fireEvent.click(screen.getByRole("button", { name: "Reset" }));
   await screen.findByText("Reset · cache cleared");
@@ -669,7 +671,7 @@ test("a run finishing successfully during Stop still shows Finished", async () =
     return Promise.resolve();
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   fireEvent.click(screen.getByRole("button", { name: "Stop" }));
   await screen.findByText("Finished");
   expect(screen.queryByText("Stopped")).not.toBeInTheDocument();
@@ -685,10 +687,10 @@ test("package preparation diagnostics remain visible when installation fails", a
     throw "Python package preparation failed. See uv output in Results.";
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("package preparation failed");
   expect(screen.getByText(/No solution found/)).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "▶ Run" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Run" })).toBeEnabled();
 });
 
 test("opens a library script and preserves its header when saving", async () => {
@@ -737,7 +739,7 @@ test("opens a library script and preserves its header when saving", async () => 
     }),
   );
   expect(screen.getByText("/library/hello.py")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith(
     "run_script", expect.objectContaining({ path: "/library/hello.py", source: edited }),
   ));
@@ -894,7 +896,7 @@ test.each([
   await waitFor(() =>
     expect(screen.getByLabelText("Code")).toHaveValue("fn main() {}"),
   );
-  const run = screen.getByRole("button", { name: "▶ Run" });
+  const run = screen.getByRole("button", { name: "Run" });
   if (!runnable) {
     expect(run).toBeDisabled();
     return;
@@ -1045,7 +1047,7 @@ test("samples open as unsaved copies and keep their original source", async () =
   expect(screen.getByLabelText("Code")).toHaveValue(
     "console.log('from the TypeScript sample')",
   );
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await waitFor(() =>
     expect(invoke).toHaveBeenCalledWith(
       "run_script",
@@ -1124,10 +1126,10 @@ test("missing uv offers one-click installation and reruns the latest source", as
     }
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   fireEvent.click(await screen.findByRole("button", { name: "Install uv and run" }));
   expect(screen.getByRole("button", { name: "Installing uv…" })).toBeDisabled();
-  expect(screen.getByRole("button", { name: "▶ Run" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();
   fireEvent.change(screen.getByLabelText("Code"), { target: { value: "42" } });
   await act(async () => finish());
   await screen.findByText("Finished");
@@ -1152,10 +1154,10 @@ test("missing .NET offers one-click SDK installation and reruns the latest sourc
   });
   render(<App />);
   createScript("C#");
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   fireEvent.click(await screen.findByRole("button", { name: "Install .NET and run" }));
   expect(screen.getByRole("button", { name: "Installing .NET…" })).toBeDisabled();
-  expect(screen.getByRole("button", { name: "▶ Run" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();
   fireEvent.change(screen.getByLabelText("Code"), { target: { value: "42.Dump();" } });
   await act(async () => finish());
   await screen.findByText("Finished");
@@ -1180,10 +1182,10 @@ test("missing Bun offers one-click installation and reruns the latest source", a
   });
   render(<App />);
   createScript("TypeScript");
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   fireEvent.click(await screen.findByRole("button", { name: "Install Bun and run" }));
   expect(screen.getByRole("button", { name: "Installing Bun…" })).toBeDisabled();
-  expect(screen.getByRole("button", { name: "▶ Run" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();
   fireEvent.change(screen.getByLabelText("Code"), { target: { value: 'console.log("hi");' } });
   await act(async () => finish());
   await screen.findByText("Finished");
@@ -1208,10 +1210,10 @@ test("missing Rust offers one-click installation and reruns the latest source", 
   });
   render(<App />);
   createScript("Rust");
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   fireEvent.click(await screen.findByRole("button", { name: "Install Rust and run" }));
   expect(screen.getByRole("button", { name: "Installing Rust…" })).toBeDisabled();
-  expect(screen.getByRole("button", { name: "▶ Run" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();
   fireEvent.change(screen.getByLabelText("Code"), { target: { value: 'println!("hi");' } });
   await act(async () => finish());
   await screen.findByText("Finished");
@@ -1227,7 +1229,7 @@ test("failed Bun installation can be retried without rerunning prematurely", asy
   });
   render(<App />);
   createScript("TypeScript");
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   fireEvent.click(await screen.findByRole("button", { name: "Install Bun and run" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("SHA-256 verification");
   expect(screen.getByLabelText("Code")).toHaveAttribute("data-toolchain-version", "0");
@@ -1241,7 +1243,7 @@ test("failed uv installation can be retried without rerunning prematurely", asyn
     if (command === "install_uv") throw "Tool download failed SHA-256 verification.";
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   fireEvent.click(await screen.findByRole("button", { name: "Install uv and run" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("SHA-256 verification");
   expect(screen.getByLabelText("Code")).toHaveAttribute("data-toolchain-version", "0");
@@ -1254,7 +1256,7 @@ test("ordinary script errors never offer a uv installation", async () => {
     if (command === "run_script") throw "Could not start Python: permission denied";
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByRole("alert");
   expect(screen.queryByRole("button", { name: "Install uv and run" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Install .NET and run" })).not.toBeInTheDocument();
@@ -1271,7 +1273,7 @@ test("C# scratch runs with compiler diagnostics and clears stale diagnostics on 
   render(<App />);
   createScript("C#");
   expect(screen.getByRole("region", { name: "C# editor" })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByText("Script error");
   expect(invoke).toHaveBeenCalledWith("run_script", expect.objectContaining({ language: "csharp", source: expect.stringContaining("Console.WriteLine") }));
   expect(screen.getByTestId("compiler-diagnostics")).toHaveTextContent("CS0103");
@@ -1292,19 +1294,19 @@ test("a TypeScript scratch runs through the kernel and shows a missing Bun error
   createScript("TypeScript");
   expect(screen.getByRole("region", { name: "TypeScript editor" })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: /^Scratch \d+\.ts$/ })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByText("Hello from TypeScript!");
   expect(screen.getByText("42")).toBeInTheDocument();
   expect(invoke).toHaveBeenCalledWith("run_script", expect.objectContaining({
     language: "typescript", source: expect.stringContaining('from "codingpad"'),
   }));
   hasBun = false;
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByText(/Bun was not found/);
   expect(
     screen.getByRole("button", { name: "Install Bun and run" }),
   ).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "▶ Run" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Run" })).toBeEnabled();
 });
 
 test("SQL tabs run through the direct connection and render table results", async () => {
@@ -1332,9 +1334,9 @@ test("SQL tabs run through the direct connection and render table results", asyn
   });
   render(<App />);
   createScript("SQL");
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   await waitFor(() =>
-    expect(screen.getByRole("button", { name: "▶ Run" })).toBeEnabled(),
+    expect(screen.getByRole("button", { name: "Run" })).toBeEnabled(),
   );
   expect(
     invoke.mock.calls.filter(([command]) => command === "run_sql"),
@@ -1375,7 +1377,7 @@ test("exporting a SQL result asks for a file and exports through the host", asyn
   dialog.save.mockResolvedValueOnce("/tmp/answers");
   render(<App />);
   createScript("SQL");
-  fireEvent.click(screen.getByRole("button", { name: "▶ Run" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
   fireEvent.click(await screen.findByRole("button", { name: "Export CSV" }));
   expect(await screen.findByText("Exported 1 row")).toBeInTheDocument();
   expect(dialog.save).toHaveBeenCalledWith(
@@ -1410,4 +1412,101 @@ test("Ctrl+N opens the new-script panel", () => {
   fireEvent.keyDown(window, { key: "n", ctrlKey: true });
   expect(screen.getByRole("dialog", { name: "New script" })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "New script" })).toHaveAttribute("aria-expanded", "true");
+});
+
+test("splitter is vertical side-by-side, persists ratio, and falls back to stacked <= 900px", () => {
+  invoke.mockResolvedValue(undefined);
+  localStorage.setItem("codingpad.editorSplit", "0.62");
+  const stackedQuery = Object.assign(new EventTarget(), { matches: false });
+  const sidebarQuery = Object.assign(new EventTarget(), { matches: false });
+  vi.stubGlobal("matchMedia", (query: string) =>
+    query.includes("900px") ? stackedQuery : sidebarQuery,
+  );
+  render(<App />);
+
+  const splitter = screen.getByRole("separator", { name: "Resize editor and results" });
+  expect(splitter).toHaveAttribute("aria-orientation", "vertical");
+  expect(splitter).toHaveAttribute("aria-valuenow", "62");
+
+  fireEvent.keyDown(splitter, { key: "ArrowRight" });
+  expect(splitter).toHaveAttribute("aria-valuenow", "67");
+  expect(localStorage.getItem("codingpad.editorSplit")).toBe("0.670");
+
+  fireEvent.keyDown(splitter, { key: "ArrowLeft" });
+  expect(splitter).toHaveAttribute("aria-valuenow", "62");
+
+  // Up/Down are ignored while vertical.
+  fireEvent.keyDown(splitter, { key: "ArrowUp" });
+  expect(splitter).toHaveAttribute("aria-valuenow", "62");
+
+  fireEvent.doubleClick(splitter);
+  expect(splitter).toHaveAttribute("aria-valuenow", "55");
+
+  // Switch to narrow stacked layout (<= 900px)
+  act(() => {
+    stackedQuery.matches = true;
+    stackedQuery.dispatchEvent(Object.assign(new Event("change"), { matches: true }));
+  });
+  expect(splitter).toHaveAttribute("aria-orientation", "horizontal");
+  fireEvent.keyDown(splitter, { key: "ArrowDown" });
+  expect(splitter).toHaveAttribute("aria-valuenow", "60");
+  fireEvent.keyDown(splitter, { key: "ArrowUp" });
+  expect(splitter).toHaveAttribute("aria-valuenow", "55");
+  // Left/Right are ignored while stacked.
+  fireEvent.keyDown(splitter, { key: "ArrowRight" });
+  expect(splitter).toHaveAttribute("aria-valuenow", "55");
+});
+
+test("Results Copy and Clear stay disabled when empty and act on the active script", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  invoke.mockImplementation(async (command, args) => {
+    if (command !== "run_script") return undefined;
+    args.onEvent.onmessage({
+      method: "stream",
+      params: { runId: 1, stream: "stdout", text: "Hello results\n" },
+    });
+    args.onEvent.onmessage({
+      method: "dump",
+      params: { runId: 1, node: { kind: "primitive", v: 42 } },
+    });
+    return { ok: true };
+  });
+  render(<App />);
+
+  const copy = screen.getByRole("button", { name: "Copy" });
+  const clear = screen.getByRole("button", { name: "Clear" });
+  expect(copy).toBeDisabled();
+  expect(clear).toBeDisabled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
+  await screen.findByText("Finished");
+  expect(screen.getByText("1 value")).toBeInTheDocument();
+  expect(copy).toBeEnabled();
+  expect(clear).toBeEnabled();
+
+  fireEvent.click(copy);
+  await waitFor(() =>
+    expect(writeText).toHaveBeenCalledWith("Hello results\n\n42"),
+  );
+
+  fireEvent.click(clear);
+  expect(screen.queryByText("Hello results")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Copy" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Clear" })).toBeDisabled();
+});
+
+test("tabs show concept-03 language badges across all five languages", () => {
+  invoke.mockResolvedValue(undefined);
+  render(<App />);
+  createScript("SQL");
+  createScript("C#");
+  createScript("TypeScript");
+  createScript("Rust");
+  const nav = screen.getByRole("navigation", { name: "Open scripts" });
+  const chips = Array.from(nav.querySelectorAll(".language-chip")).map((el) => el.textContent);
+  expect(chips).toEqual(["Py", "SQL", "C#", "TS", "Rs"]);
 });

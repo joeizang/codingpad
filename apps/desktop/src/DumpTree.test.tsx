@@ -382,3 +382,97 @@ test("tables without an export callback show no export buttons", () => {
   render(<DumpTree node={exportable} />);
   expect(screen.queryByRole("button", { name: "Export CSV" })).not.toBeInTheDocument();
 });
+
+test("table card header shows row count and Bars toggle, rendering proportional bars only on eligible numeric columns", () => {
+  const node: DumpNode = {
+    kind: "table",
+    type: "list",
+    columns: [
+      { name: "id" },
+      { name: "user_id" },
+      { name: "orderKey" },
+      { name: "year" },
+      { name: "month" },
+      { name: "delta" },
+      { name: "revenue" },
+      { name: "paid" },
+    ],
+    rows: [
+      [
+        { kind: "primitive", v: 1 },
+        { kind: "primitive", v: 10 },
+        { kind: "primitive", v: 100 },
+        { kind: "primitive", v: 2026 },
+        { kind: "string", v: "Jan" },
+        { kind: "primitive", v: -50 },
+        { kind: "primitive", v: 2500 },
+        { kind: "primitive", v: 100 },
+      ],
+      [
+        { kind: "primitive", v: 2 },
+        { kind: "primitive", v: 20 },
+        { kind: "primitive", v: 200 },
+        { kind: "primitive", v: 2026 },
+        { kind: "string", v: "Feb" },
+        { kind: "primitive", v: 120 },
+        { kind: "primitive", v: 5000 },
+        { kind: "primitive", v: 200 },
+      ],
+    ],
+    total: 2,
+    next: null,
+  };
+  const { container } = render(<DumpTree node={node} />);
+
+  // Header shows row count and Bars toggle starts OFF.
+  expect(screen.getByText("2 rows")).toBeInTheDocument();
+  const toggle = screen.getByRole("button", { name: "Bars" });
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  expect(container.querySelectorAll(".table-bar-track")).toHaveLength(0);
+
+  // Turning Bars on renders bars for revenue and paid only (never id, user_id, orderKey, year, month, or negative delta).
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+
+  const rows = Array.from(container.querySelectorAll(".table-row"));
+  expect(rows).toHaveLength(2);
+  for (const row of rows) {
+    const cells = Array.from(row.querySelectorAll('[role="cell"]'));
+    expect(cells[0].querySelector(".table-bar-track")).toBeNull(); // id
+    expect(cells[1].querySelector(".table-bar-track")).toBeNull(); // user_id
+    expect(cells[2].querySelector(".table-bar-track")).toBeNull(); // orderKey
+    expect(cells[3].querySelector(".table-bar-track")).toBeNull(); // year
+    expect(cells[4].querySelector(".table-bar-track")).toBeNull(); // month (string)
+    expect(cells[5].querySelector(".table-bar-track")).toBeNull(); // delta (has negative)
+    expect(cells[6].querySelector(".table-bar-track")).not.toBeNull(); // revenue
+    expect(cells[7].querySelector(".table-bar-track")).not.toBeNull(); // paid
+  }
+
+  // First row revenue is 2500/5000 = 50%, second row is 100%.
+  const revenueFills = rows.map(
+    (row) => row.querySelectorAll('[role="cell"]')[6].querySelector<HTMLElement>(".table-bar-fill")?.style.width,
+  );
+  expect(revenueFills).toEqual(["50%", "100%"]);
+
+  // Turning Bars off removes all bar tracks.
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  expect(container.querySelectorAll(".table-bar-track")).toHaveLength(0);
+});
+
+test("all-zero numeric columns render 0% bars without NaN", () => {
+  const node: DumpNode = {
+    kind: "table",
+    type: "list",
+    columns: [{ name: "amount" }],
+    rows: [[{ kind: "primitive", v: 0 }], [{ kind: "primitive", v: 0 }]],
+    total: 2,
+    next: null,
+  };
+  const { container } = render(<DumpTree node={node} />);
+  fireEvent.click(screen.getByRole("button", { name: "Bars" }));
+  const widths = Array.from(container.querySelectorAll<HTMLElement>(".table-bar-fill")).map(
+    (el) => el.style.width,
+  );
+  expect(widths).toEqual(["0%", "0%"]);
+});

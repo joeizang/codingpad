@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { BarChartHorizontal, Download, FileSpreadsheet } from "lucide-react";
 import type { DumpNode } from "./protocol";
 import type { LoadedTableState } from "./resultsText";
 
@@ -39,6 +40,98 @@ type Props = {
 
 const TABLE_ROW_HEIGHT = 27;
 const TABLE_PAGE = 100;
+
+const NON_BAR_COLUMN_NAME = /(?:^|[\s_-])(?:id|key|year)$/i;
+const CAMEL_NON_BAR_COLUMN_NAME = /[a-z](?:Id|Key|Year)$/;
+
+export function isBarExcludedColumnName(name: string): boolean {
+  const trimmed = name.trim();
+  return (
+    NON_BAR_COLUMN_NAME.test(trimmed) ||
+    CAMEL_NON_BAR_COLUMN_NAME.test(trimmed)
+  );
+}
+
+export type ColumnNumericStats = {
+  numeric: boolean;
+  barEligible: boolean;
+  max: number;
+};
+
+function resolveCellNode(
+  node: DumpNode,
+  updates?: Record<string, DumpNode>,
+): DumpNode {
+  let current = node;
+  const seen = new Set<DumpNode>();
+  while (!seen.has(current)) {
+    seen.add(current);
+    const updated = current.id ? updates?.[current.id] : undefined;
+    if (updated && updated !== current) {
+      current = updated;
+      continue;
+    }
+    if (current.kind === "live") {
+      current = current.node;
+      continue;
+    }
+    break;
+  }
+  return current;
+}
+
+function resolvedNumericValue(
+  node: DumpNode,
+  updates?: Record<string, DumpNode>,
+): number | null {
+  const shown = resolveCellNode(node, updates);
+  if (
+    shown.kind === "primitive" &&
+    typeof shown.v === "number" &&
+    Number.isFinite(shown.v)
+  ) {
+    return shown.v;
+  }
+  return null;
+}
+
+export function analyzeTableColumns(
+  columns: { name: string }[],
+  pages: Record<number, DumpNode[][]>,
+  updates?: Record<string, DumpNode>,
+): ColumnNumericStats[] {
+  const pageLists = Object.values(pages);
+  return columns.map((column, colIndex) => {
+    let count = 0;
+    let allNumeric = true;
+    let hasNegative = false;
+    let max = 0;
+    for (const pageRows of pageLists) {
+      for (const row of pageRows) {
+        const raw = row[colIndex] ?? { kind: "null" as const };
+        const shown = resolveCellNode(raw, updates);
+        if (shown.kind === "null") continue;
+        if (
+          shown.kind === "primitive" &&
+          typeof shown.v === "number" &&
+          Number.isFinite(shown.v)
+        ) {
+          count += 1;
+          if (shown.v < 0) hasNegative = true;
+          if (shown.v > max) max = shown.v;
+        } else {
+          allNumeric = false;
+          break;
+        }
+      }
+      if (!allNumeric) break;
+    }
+    const numeric = allNumeric && count > 0;
+    const barEligible =
+      numeric && !hasNegative && !isBarExcludedColumnName(column.name);
+    return { numeric, barEligible, max };
+  });
+}
 
 export function DumpTree(props: Props) {
   const {
@@ -307,6 +400,8 @@ function TableNode({
     { handle: string; node: DumpNode }[]
   >([]);
   const [exporting, setExporting] = useState<ExportState>({ status: "idle" });
+  const [barsOn, setBarsOn] = useState(false);
+  const headClipRef = useRef<HTMLDivElement>(null);
   const requested = useRef(
     new Set<number>([
       0,
@@ -396,6 +491,11 @@ function TableNode({
     }
   }
 
+  const columnStats = useMemo(
+    () => analyzeTableColumns(node.columns, pages, updates),
+    [node.columns, pages, updates],
+  );
+
   const rowCount = Math.max(1, Math.min(total, viewportRows));
   const rowAt = (index: number) => {
     const page = Math.floor(index / TABLE_PAGE) * TABLE_PAGE;
@@ -405,30 +505,89 @@ function TableNode({
   for (let index = first; index < last; index++) {
     rows.push({ index, cells: rowAt(index) });
   }
-  const width = Math.max(node.columns.length, 1) * 140;
+
+  const colTracks = node.columns.map((_, index) => {
+    const stat = columnStats[index];
+    if (barsOn && stat?.barEligible) {
+      return { min: 136, track: "minmax(136px, 1.35fr)" };
+    }
+    if (stat?.numeric) {
+      return { min: 84, track: "minmax(84px, 0.85fr)" };
+    }
+    return { min: 110, track: "minmax(110px, 1fr)" };
+  });
+  const gridTemplateColumns =
+    colTracks.length > 0
+      ? colTracks.map((col) => col.track).join(" ")
+      : "minmax(110px, 1fr)";
+  const width = Math.max(
+    110,
+    colTracks.reduce((sum, col) => sum + col.min, 0),
+  );
+
+  const shownTotal = totalKnown ? total : Math.max(0, total - 1);
+  const rowCountText = `${shownTotal}${totalKnown ? "" : "+"} ${
+    totalKnown && shownTotal === 1 ? "row" : "rows"
+  }`;
+  const scrollsVertically = total > viewportRows;
+
   return (
-    <div className="table" role="table" aria-label="Table">
-      <div
-        className="table-head"
-        role="row"
-        style={{ gridTemplateColumns: `repeat(${node.columns.length}, minmax(140px, 1fr))`, minWidth: width }}
-      >
-        {node.columns.map((column) => (
-          <span role="columnheader" key={column.name}>
-            {column.name}
-          </span>
-        ))}
+    <div
+      className={`table ${barsOn ? "bars-on" : "bars-off"}`}
+      role="table"
+      aria-label="Table"
+    >
+      <div className="table-card-head">
+        <span className="table-card-count">
+          {rowCountText}
+          {node.truncated && " (results truncated)"}
+        </span>
+        {node.type && <span className="table-type-chip">{node.type}</span>}
+        <button
+          type="button"
+          className={`bars-toggle ${barsOn ? "on" : ""}`}
+          aria-pressed={barsOn}
+          title="Toggle inline bars on numeric columns"
+          onClick={() => setBarsOn((on) => !on)}
+        >
+          <BarChartHorizontal size={12.5} strokeWidth={1.75} aria-hidden="true" />
+          <span>Bars</span>
+        </button>
+      </div>
+      <div className="table-head-clip" ref={headClipRef}>
+        <div
+          className="table-head"
+          role="row"
+          style={{ gridTemplateColumns, minWidth: width }}
+        >
+          {node.columns.map((column, index) => (
+            <span
+              role="columnheader"
+              key={column.name}
+              className={columnStats[index]?.numeric ? "numeric" : undefined}
+              title={column.name}
+            >
+              {column.name}
+            </span>
+          ))}
+        </div>
       </div>
       <div
-        className="table-viewport"
-        style={{ height: rowCount * TABLE_ROW_HEIGHT }}
-        onScroll={(event) =>
-          setStart(event.currentTarget.scrollTop / TABLE_ROW_HEIGHT)
-        }
+        className={`table-viewport ${scrollsVertically ? "scrolls-y" : ""}`}
+        style={scrollsVertically ? { height: rowCount * TABLE_ROW_HEIGHT } : undefined}
+        onScroll={(event) => {
+          setStart(event.currentTarget.scrollTop / TABLE_ROW_HEIGHT);
+          if (headClipRef.current) {
+            headClipRef.current.scrollLeft = event.currentTarget.scrollLeft;
+          }
+        }}
       >
         <div
           className="table-inner"
-          style={{ height: total * TABLE_ROW_HEIGHT, minWidth: width }}
+          style={{
+            height: Math.max(1, total) * TABLE_ROW_HEIGHT,
+            minWidth: width,
+          }}
         >
           {rows.map(({ index, cells }) => (
             <div
@@ -437,79 +596,146 @@ function TableNode({
               key={index}
               style={{
                 top: index * TABLE_ROW_HEIGHT,
-                gridTemplateColumns: `repeat(${node.columns.length}, minmax(140px, 1fr))`,
+                gridTemplateColumns,
               }}
             >
-              {node.columns.map((column, columnIndex) => (
-                <span className="table-cell" role="cell" key={column.name}>
-                  {cells ? (
-                    <DumpTree
-                      node={cells[columnIndex] ?? { kind: "null" }}
-                      updates={updates}
-                      tablePages={tablePages}
-                      onTablePageLoaded={onTablePageLoaded}
-                      expand={expand}
-                      exportTable={exportTable}
-                      onOpenLine={onOpenLine}
-                      onExpandValue={(value, handle) =>
-                        setExpanded((current) =>
-                          current.some((item) => item.handle === handle)
-                            ? current
-                            : [...current, { handle, node: value }],
-                        )
-                      }
-                    />
-                  ) : (
-                    <span className="muted">…</span>
-                  )}
-                </span>
-              ))}
+              {node.columns.map((column, columnIndex) => {
+                const stat = columnStats[columnIndex];
+                const cellNode = cells
+                  ? (cells[columnIndex] ?? { kind: "null" as const })
+                  : undefined;
+                const numericValue =
+                  cellNode && stat?.numeric
+                    ? resolvedNumericValue(cellNode, updates)
+                    : null;
+                const showBar =
+                  barsOn && stat?.barEligible && numericValue !== null;
+                const barPct =
+                  showBar && stat.max > 0
+                    ? Math.max(0, Math.min(100, (numericValue / stat.max) * 100))
+                    : 0;
+                return (
+                  <span
+                    className={`table-cell ${stat?.numeric ? "numeric" : ""}`}
+                    role="cell"
+                    key={column.name}
+                  >
+                    {!cells ? (
+                      <span className="muted">…</span>
+                    ) : numericValue !== null ? (
+                      <>
+                        {showBar && (
+                          <span className="table-bar-track" aria-hidden="true">
+                            <span
+                              className="table-bar-fill"
+                              style={{ width: `${barPct}%` }}
+                            />
+                          </span>
+                        )}
+                        <span
+                          className={`table-num-val ${showBar ? "has-bar" : ""}`}
+                        >
+                          {String(numericValue)}
+                        </span>
+                      </>
+                    ) : (
+                      <DumpTree
+                        node={cellNode!}
+                        updates={updates}
+                        tablePages={tablePages}
+                        onTablePageLoaded={onTablePageLoaded}
+                        expand={expand}
+                        exportTable={exportTable}
+                        onOpenLine={onOpenLine}
+                        onExpandValue={(value, handle) =>
+                          setExpanded((current) =>
+                            current.some((item) => item.handle === handle)
+                              ? current
+                              : [...current, { handle, node: value }],
+                          )
+                        }
+                      />
+                    )}
+                  </span>
+                );
+              })}
             </div>
           ))}
         </div>
       </div>
-      <div className="table-footer">
-        <span className="muted">
-          {totalKnown ? total : Math.max(0, total - 1)}{totalKnown ? "" : "+"} rows
-          {node.truncated && " (results truncated)"}
-        </span>
-        {error && <span className="value-error">{error}</span>}
-        {node.handle && exportTable && (
-          <span className="table-export" aria-live="polite">
-            {exporting.status === "running" ? (
-              <>
-                <span className="muted">
-                  Exporting {exporting.rows.toLocaleString()}
-                  {exporting.total !== null ? ` of ${exporting.total.toLocaleString()}` : ""} rows…
-                </span>
-                <button onClick={() => exporting.abort.abort()}>Cancel</button>
-              </>
-            ) : (
-              <>
-                {exporting.status === "done" && (
-                  <span className="muted">
-                    Exported {exporting.summary.rows.toLocaleString()}{" "}
-                    {exporting.summary.rows === 1 ? "row" : "rows"}
-                    {exporting.summary.shortenedCells > 0 &&
-                      `; ${exporting.summary.shortenedCells.toLocaleString()} long cells cut to Excel's 32,767-character limit`}
-                  </span>
-                )}
-                {exporting.status === "failed" && (
-                  <span className={exporting.message === "Export cancelled." ? "muted" : "value-error"}>
-                    {exporting.message}
-                  </span>
-                )}
-                <button onClick={() => void startExport("csv")} title="Export every row to a CSV file">
-                  Export CSV
-                </button>
-                <button onClick={() => void startExport("xlsx")} title="Export every row to an Excel workbook">
-                  Export Excel
-                </button>
-              </>
+      {(error || (node.handle && exportTable)) && (
+        <div className="table-footer">
+          <span className="table-footer-status" aria-live="polite">
+            {error && <span className="value-error">{error}</span>}
+            {exporting.status === "running" && (
+              <span className="muted">
+                Exporting {exporting.rows.toLocaleString()}
+                {exporting.total !== null
+                  ? ` of ${exporting.total.toLocaleString()}`
+                  : ""}{" "}
+                rows…
+              </span>
+            )}
+            {exporting.status === "done" && (
+              <span className="table-export-done">
+                Exported {exporting.summary.rows.toLocaleString()}{" "}
+                {exporting.summary.rows === 1 ? "row" : "rows"}
+                {exporting.summary.shortenedCells > 0 &&
+                  `; ${exporting.summary.shortenedCells.toLocaleString()} long cells cut to Excel's 32,767-character limit`}
+              </span>
+            )}
+            {exporting.status === "failed" && (
+              <span
+                className={
+                  exporting.message === "Export cancelled."
+                    ? "muted"
+                    : "value-error"
+                }
+              >
+                {exporting.message}
+              </span>
             )}
           </span>
-        )}
-      </div>
+          {node.handle && exportTable && (
+            <span className="table-export">
+              {exporting.status === "running" ? (
+                <button
+                  type="button"
+                  className="table-foot-btn"
+                  onClick={() => exporting.abort.abort()}
+                >
+                  Cancel
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="table-foot-btn"
+                    onClick={() => void startExport("csv")}
+                    title="Export every row to a CSV file"
+                  >
+                    <Download size={12.5} strokeWidth={1.75} aria-hidden="true" />
+                    <span>Export CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="table-foot-btn"
+                    onClick={() => void startExport("xlsx")}
+                    title="Export every row to an Excel workbook"
+                  >
+                    <FileSpreadsheet
+                      size={12.5}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span>Export Excel</span>
+                  </button>
+                </>
+              )}
+            </span>
+          )}
+        </div>
+      )}
       {expanded.length > 0 && (
         <div className="table-expanded">
           {expanded.map(({ handle, node: value }) => (

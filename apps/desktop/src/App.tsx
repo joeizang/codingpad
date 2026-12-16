@@ -988,11 +988,17 @@ export default function App() {
     return resumeDebug(script, command);
   }
 
-  function selectDebugFrame(scriptId: string, frame: DebugStackFrame) {
-    const debug = scriptsRef.current.find((item) => item.id === scriptId)?.debug;
-    if (debug?.state !== "paused" || !debug.frames.includes(frame)) return;
-    update(scriptId, (item) =>
-      item.debug?.state === "paused" && item.debug.frames.includes(frame)
+  function selectDebugFrame(script: Script, frame: DebugStackFrame) {
+    const pauseGeneration = script.debug?.pauseGeneration;
+    const isCurrentPause = (debug: Script["debug"]): debug is NonNullable<Script["debug"]> =>
+      debug?.state === "paused" &&
+      debug.pauseGeneration === pauseGeneration &&
+      debug.frames.some((candidate) => candidate.id === frame.id);
+
+    const debug = scriptsRef.current.find((item) => item.id === script.id)?.debug;
+    if (!frame.script || !isCurrentPause(debug)) return;
+    update(script.id, (item) =>
+      isCurrentPause(item.debug)
         ? { ...item, debug: { ...item.debug, selectedFrameId: frame.id } }
         : item,
     );
@@ -2158,7 +2164,7 @@ export default function App() {
                       ? { scriptId: active.id, generation: active.debug.pauseGeneration }
                       : undefined
                   }
-                  onSelectFrame={(frame) => selectDebugFrame(active.id, frame)}
+                  onSelectFrame={(frame) => selectDebugFrame(active, frame)}
                 />
               )}
             </div>

@@ -2465,6 +2465,8 @@ test("debug stepping buttons, F10/F11/Shift+F11 shortcuts, side panel lifecycle,
   // Clicking a caller script frame highlights its line WITHOUT changing the paused line.
   expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("9");
   expect(screen.getByTestId("editor-inspected-line")).toHaveTextContent("");
+  fireEvent.click(within(debugPanel).getByRole("button", { name: /External/ }));
+  expect(within(debugPanel).getByText("Program.Execute()")).toBeInTheDocument();
   fireEvent.click(within(debugPanel).getByRole("button", { name: /<top-level>/ }));
   expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("9");
   expect(screen.getByTestId("editor-inspected-line")).toHaveTextContent("2");

@@ -24,3 +24,13 @@ export const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions 
   wordBasedSuggestions: "off",
   suggestOnTriggerCharacters: true,
 };
+
+/** Per-language editor options (enables the breakpoint glyph margin for C#). */
+export function editorOptionsForLanguage(
+  language: string,
+): monaco.editor.IStandaloneEditorConstructionOptions {
+  return {
+    ...EDITOR_OPTIONS,
+    glyphMargin: language === "csharp",
+  };
+}

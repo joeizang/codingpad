@@ -3,6 +3,7 @@ import {
   appendOutput,
   appendOutputBatch,
   collectDumpUpdates,
+  toggleBreakpointLine,
   type KernelEvent,
 } from "./protocol";
 
@@ -90,4 +91,17 @@ test("only the latest update per node is kept for a frame", () => {
     a: { kind: "primitive", v: 3 },
     b: { kind: "primitive", v: 2 },
   });
+});
+
+test("toggleBreakpointLine toggles, sorts, and ignores invalid lines", () => {
+  let lines: number[] = [];
+  lines = toggleBreakpointLine(lines, 5);
+  lines = toggleBreakpointLine(lines, 2);
+  expect(lines).toEqual([2, 5]);
+  lines = toggleBreakpointLine(lines, 0);
+  lines = toggleBreakpointLine(lines, -3);
+  lines = toggleBreakpointLine(lines, 2.5);
+  expect(lines).toEqual([2, 5]);
+  lines = toggleBreakpointLine(lines, 2);
+  expect(lines).toEqual([5]);
 });

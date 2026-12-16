@@ -6,7 +6,7 @@ using CodingPad;
 
 // One registry per run. Retains script objects (and their collectible assembly)
 // only while the result can still be expanded.
-internal sealed class DumpSession(long runId, bool eager) : IDisposable
+internal sealed class DumpSession(long runId, bool eager, string scriptPath = "script.cs") : IDisposable
 {
     private const int DefaultDepth = 6;
     private const int EagerDepth = 20;
@@ -409,7 +409,7 @@ internal sealed class DumpSession(long runId, bool eager) : IDisposable
         while (exception is TargetInvocationException { InnerException: { } inner }) exception = inner;
         var message = Bounded(exception.Message, budget);
         var frames = new StackTrace(exception, true).GetFrames()
-            .Where(frame => frame.GetFileName() == "script.cs").Take(Math.Max(0, Math.Min(100, budget.Remaining)))
+            .Where(frame => IsScriptFile(frame.GetFileName())).Take(Math.Max(0, Math.Min(100, budget.Remaining)))
             .Select(frame => new
             {
                 file = Bounded(frame.GetFileName()!, budget),
@@ -417,7 +417,7 @@ internal sealed class DumpSession(long runId, bool eager) : IDisposable
                 column = frame.GetFileColumnNumber(),
                 function = Bounded(frame.GetMethod()?.Name ?? "", budget),
                 text = "",
-                script = frame.GetFileName() == "script.cs"
+                script = true
             }).ToArray();
         budget.Remaining -= frames.Length;
         var causes = new List<object>();
@@ -425,6 +425,10 @@ internal sealed class DumpSession(long runId, bool eager) : IDisposable
             causes.Add(new { type = cause.GetType().Name, message = Bounded(cause.Message, budget) });
         return new { id = nodeId ?? Id(), kind = "error", type = exception.GetType().Name, message, traceback = frames, causes };
     }
+
+    private bool IsScriptFile(string? fileName) =>
+        fileName is not null && string.Equals(fileName, scriptPath,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     private static string Bounded(string text, Budget budget)
     {

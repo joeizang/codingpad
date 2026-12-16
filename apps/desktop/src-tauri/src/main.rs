@@ -11,7 +11,7 @@ use codingpad_kernel_core::{
     store::{self, FolderEntry, LibrarySettings, ScriptFile},
     toolchains::Toolchains,
     updates::{self, UpdateNotice},
-    ExpandResult, KernelEvent, Language, RunResult, Supervisor,
+    DebugEvent, ExpandResult, KernelEvent, Language, RunResult, Supervisor,
 };
 use std::{
     collections::HashMap,
@@ -325,6 +325,91 @@ async fn run_script(
                 let _ = on_event.send(event);
             },
         )
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn debug_script(
+    supervisor: State<'_, Supervisor>,
+    sql: State<'_, Arc<SqlManager>>,
+    script_id: String,
+    source: String,
+    language: Option<Language>,
+    path: Option<String>,
+    breakpoints: Vec<u32>,
+    on_event: Channel<DebugEvent>,
+) -> Result<RunResult, String> {
+    let language = language.unwrap_or_default();
+    let reservation = supervisor
+        .reserve_debug_session(&script_id, language, &breakpoints)
+        .await?;
+    let Some((data, data_error)) = reservation
+        .prepare(attached_data_context(
+            sql.inner().as_ref(),
+            &source,
+            language,
+        ))
+        .await
+    else {
+        return Ok(RunResult {
+            ok: false,
+            stopped: true,
+            cache_cleared: false,
+        });
+    };
+    if let Some(error) = data_error {
+        let _ = on_event.send(DebugEvent::Kernel {
+            event: KernelEvent {
+                method: "stream".into(),
+                params: serde_json::json!({
+                    "runId": 0,
+                    "stream": "stderr",
+                    "text": format!("{error}\n"),
+                }),
+            },
+        });
+    }
+    supervisor
+        .debug_reserved_language_at_with_data(
+            reservation,
+            &source,
+            path.as_deref(),
+            data,
+            |event| {
+                let _ = on_event.send(event);
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+async fn debug_continue(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    thread_id: Option<i64>,
+) -> Result<(), String> {
+    supervisor.debug_continue(&script_id, thread_id).await
+}
+
+#[tauri::command]
+async fn debug_set_breakpoints(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    lines: Vec<u32>,
+) -> Result<(), String> {
+    supervisor.debug_set_breakpoints(&script_id, &lines).await
+}
+
+#[tauri::command]
+async fn debug_dap_request(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    command: String,
+    arguments: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    supervisor
+        .debug_dap_request(&script_id, &command, arguments)
         .await
 }
 
@@ -714,6 +799,10 @@ fn main() {
             install_bun,
             install_rust,
             run_script,
+            debug_script,
+            debug_continue,
+            debug_set_breakpoints,
+            debug_dap_request,
             stop_script,
             reset_script,
             rust_build_cache_size,

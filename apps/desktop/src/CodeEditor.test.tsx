@@ -7,7 +7,10 @@ import { fuzzyScore } from "monaco-editor/base/common/filters.js";
 
 const { invoke, mounted, completionProvider, hoverProvider } = vi.hoisted(() => ({
   invoke: vi.fn(),
-  mounted: { callback: undefined as undefined | ((editor: unknown) => void) },
+  mounted: {
+    callback: undefined as undefined | ((editor: unknown) => void),
+    options: undefined as undefined | monaco.editor.IStandaloneEditorConstructionOptions,
+  },
   completionProvider: { dispose: vi.fn(), current: undefined as undefined | { resolveCompletionItem: (item: unknown) => Promise<{ tags?: number[] }>; provideCompletionItems: (model: unknown, position: unknown) => { suggestions: {label: string; insertText: string; filterText?: string}[] }; } },
   hoverProvider: { current: undefined as monaco.languages.HoverProvider | undefined },
 }));
@@ -15,8 +18,18 @@ const disposable = () => ({ dispose: vi.fn() });
 const initialPosition = { lineNumber: 1, column: 5 };
 function mountEditor(model?: unknown) {
   let onEdit = () => {};
+  let onMouseDown = (_event: unknown) => {};
   let version = 1;
   let position = initialPosition;
+  let decorations: unknown[] = [];
+  const decorationCollection = {
+    set: vi.fn((next: unknown[]) => {
+      decorations = next;
+    }),
+    clear: vi.fn(() => {
+      decorations = [];
+    }),
+  };
   const textModel = model ?? {
     getVersionId: () => version,
     getWordUntilPosition: ({ column }: monaco.Position) => ({ startColumn: column, endColumn: column }),
@@ -25,36 +38,61 @@ function mountEditor(model?: unknown) {
     addCommand: vi.fn(),
     addAction: vi.fn((_action: monaco.editor.IActionDescriptor) => disposable()),
     trigger: vi.fn(),
+    revealLineInCenter: vi.fn(),
     getModel: () => textModel,
     getPosition: () => position,
     getDomNode: () => document.body, getOption: () => false,
     getValue: vi.fn(() => ""),
+    createDecorationsCollection: vi.fn((initial: unknown[]) => {
+      decorations = initial;
+      return decorationCollection;
+    }),
+    onMouseDown: (listener: (event: unknown) => void) => {
+      onMouseDown = listener;
+      return disposable();
+    },
     onDidChangeModelContent: (listener: () => void) => {
       onEdit = listener;
       return disposable();
     },
   };
   act(() => mounted.callback?.(editor));
-  return { editor, edit: (source: string, cursor = position) => {
-    version += 1;
-    position = cursor;
-    editor.getValue.mockReturnValue(source);
-    onEdit();
-  } };
+  return {
+    editor,
+    getDecorations: () => decorations,
+    mouseDown: (event: unknown) => act(() => onMouseDown(event)),
+    edit: (source: string, cursor = position) => {
+      version += 1;
+      position = cursor;
+      editor.getValue.mockReturnValue(source);
+      onEdit();
+    },
+  };
 }
 vi.mock("@tauri-apps/api/core", () => ({
   invoke,
   Channel: class { onmessage = () => {}; },
 }));
 vi.mock("./MonacoEditor", () => ({
-  default: ({ onMount }: { onMount: (editor: unknown) => void }) => {
+  default: ({
+    onMount,
+    options,
+  }: {
+    onMount: (editor: unknown) => void;
+    options: monaco.editor.IStandaloneEditorConstructionOptions;
+  }) => {
     mounted.callback = onMount;
+    mounted.options = options;
     return <div />;
   },
 }));
 vi.mock("monaco-editor/editor/editor.api.js", () => ({
-  editor: { setModelMarkers: vi.fn(), EditorOption: { readOnly: 1 } },
-  KeyMod: { CtrlCmd: 2048 }, KeyCode: { Enter: 3, Period: 89 },
+  editor: {
+    setModelMarkers: vi.fn(),
+    EditorOption: { readOnly: 1 },
+    MouseTargetType: { GUTTER_GLYPH_MARGIN: 2, CONTENT_TEXT: 6 },
+  },
+  KeyMod: { CtrlCmd: 2048 }, KeyCode: { Enter: 3, Period: 89, F5: 63 },
   Range: class {
     constructor(
       readonly startLineNumber: number, readonly startColumn: number,
@@ -641,5 +679,104 @@ test.each(['"', '[', '`'])("SQL quoted suggestions survive Monaco's real filter 
   const table = completionProvider.current!.provideCompletionItems(model, {}).suggestions.find((s) => s.label === "users")!;
   expect(table).toBeDefined();
   expect(score(opener + "us", table.filterText ?? table.label)).toBeDefined();
+  view.unmount();
+});
+
+test("C# editor enables the glyph margin, toggles breakpoints on margin click, and highlights the paused line", () => {
+  const onToggleBreakpoint = vi.fn();
+  const onDebug = vi.fn();
+  const view = render(
+    <CodeEditor
+      id="cs-debug"
+      language="csharp"
+      source={"var a = 1;\nvar b = 2;\nvar c = 3;\n"}
+      breakpoints={[2, 4]}
+      pausedLine={null}
+      onChange={vi.fn()}
+      onRun={vi.fn()}
+      onDebug={onDebug}
+      onToggleBreakpoint={onToggleBreakpoint}
+    />,
+  );
+  expect(mounted.options?.glyphMargin).toBe(true);
+  const { editor, getDecorations, mouseDown } = mountEditor();
+
+  // Clicking the glyph margin toggles the breakpoint on that line.
+  mouseDown({ target: { type: 2, position: { lineNumber: 3 } } });
+  expect(onToggleBreakpoint).toHaveBeenCalledWith(3);
+
+  // Clicking the editor text body does not toggle breakpoints.
+  onToggleBreakpoint.mockClear();
+  mouseDown({ target: { type: 6, position: { lineNumber: 3 } } });
+  expect(onToggleBreakpoint).not.toHaveBeenCalled();
+
+  // Breakpoints render glyph decorations.
+  expect(getDecorations()).toEqual([
+    expect.objectContaining({
+      range: expect.objectContaining({ startLineNumber: 2 }),
+      options: expect.objectContaining({ glyphMarginClassName: "debug-breakpoint-glyph" }),
+    }),
+    expect.objectContaining({
+      range: expect.objectContaining({ startLineNumber: 4 }),
+      options: expect.objectContaining({ glyphMarginClassName: "debug-breakpoint-glyph" }),
+    }),
+  ]);
+
+  // Pausing on line 2 highlights the whole line and scrolls it into view.
+  view.rerender(
+    <CodeEditor
+      id="cs-debug"
+      language="csharp"
+      source={"var a = 1;\nvar b = 2;\nvar c = 3;\n"}
+      breakpoints={[2, 4]}
+      pausedLine={2}
+      onChange={vi.fn()}
+      onRun={vi.fn()}
+      onDebug={onDebug}
+      onToggleBreakpoint={onToggleBreakpoint}
+    />,
+  );
+  expect(editor.revealLineInCenter).toHaveBeenCalledWith(2);
+  expect(getDecorations()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        range: expect.objectContaining({ startLineNumber: 2 }),
+        options: expect.objectContaining({
+          isWholeLine: true,
+          className: "debug-paused-line",
+          glyphMarginClassName: "debug-breakpoint-glyph debug-paused-glyph",
+        }),
+      }),
+    ]),
+  );
+
+  // F5 inside Monaco triggers onDebug.
+  const f5Call = editor.addCommand.mock.calls.find(([key]) => key === 63);
+  expect(f5Call).toBeDefined();
+  f5Call![1]();
+  expect(onDebug).toHaveBeenCalledOnce();
+
+  view.unmount();
+});
+
+test("non-C# editors disable the glyph margin and ignore margin clicks", () => {
+  const onToggleBreakpoint = vi.fn();
+  const view = render(
+    <CodeEditor
+      id="py-nodebug"
+      language="python"
+      source="print(1)\n"
+      breakpoints={[1]}
+      pausedLine={1}
+      onChange={vi.fn()}
+      onRun={vi.fn()}
+      onToggleBreakpoint={onToggleBreakpoint}
+    />,
+  );
+  expect(mounted.options?.glyphMargin).toBe(false);
+  const { getDecorations, mouseDown } = mountEditor();
+  mouseDown({ target: { type: 2, position: { lineNumber: 1 } } });
+  expect(onToggleBreakpoint).not.toHaveBeenCalled();
+  expect(getDecorations()).toEqual([]);
   view.unmount();
 });

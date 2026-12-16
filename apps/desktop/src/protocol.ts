@@ -90,6 +90,29 @@ export type KernelEvent =
     }
   | { method: "run_finished"; params: { runId: number; ok: boolean } };
 
+export type DebugEvent =
+  | { kind: "kernel"; event: KernelEvent }
+  | {
+      kind: "paused";
+      threadId: number;
+      line: number | null;
+      source: string | null;
+      reason: string;
+    }
+  | { kind: "continued"; threadId: number | null }
+  | { kind: "dap"; event: string; body: unknown };
+
+export function toggleBreakpointLine(
+  breakpoints: number[],
+  line: number,
+): number[] {
+  if (!Number.isInteger(line) || line < 1) return breakpoints;
+  if (breakpoints.includes(line)) {
+    return breakpoints.filter((item) => item !== line);
+  }
+  return [...breakpoints, line].sort((a, b) => a - b);
+}
+
 export type Output = { id: number } & (
   | { kind: "stream"; stream: "stdout" | "stderr"; text: string }
   | { kind: "dump"; node: DumpNode }

@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text;
@@ -11,8 +13,8 @@ using Microsoft.CodeAnalysis.Emit;
 
 internal static class Program
 {
-    private static readonly TextWriter Protocol = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
-    private static readonly TextReader Input = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
+    private static TextWriter Protocol = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+    private static TextReader Input = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
     private static readonly object Gate = new();
     private static readonly object InspectionGate = new();
     private static readonly AsyncLocal<RunContext?> Current = new();
@@ -90,6 +92,7 @@ internal static class Program
     }
 
     private static async Task Run(long id, string source, string? scriptPath,
+        string? explicitSourcePath,
         string? dataSource, string? connectionJson,
         IReadOnlyDictionary<string, string> secrets,
         IReadOnlyDictionary<string, string> secretErrors,
@@ -98,8 +101,13 @@ internal static class Program
         RunCancellation cancellation)
     {
         var cancel = cancellation.Token;
+        var sourcePath = !string.IsNullOrWhiteSpace(explicitSourcePath)
+            ? explicitSourcePath
+            : string.IsNullOrWhiteSpace(scriptPath)
+                ? "script.cs"
+                : scriptPath;
         Session?.Dispose();
-        var session = Session = new DumpSession(id, eager);
+        var session = Session = new DumpSession(id, eager, sourcePath);
         var context = new RunContext(id);
         session.Update = (nodeId, value) =>
         {
@@ -140,10 +148,13 @@ internal static class Program
             {
                 ScriptHelpers.DatabaseConnection = null;
             }
-            var directory = scriptPath is null ? Environment.CurrentDirectory : Path.GetDirectoryName(Path.GetFullPath(scriptPath))!;
+            var directory = string.IsNullOrWhiteSpace(scriptPath)
+                ? Environment.CurrentDirectory
+                : Path.GetDirectoryName(Path.IsPathFullyQualified(scriptPath) ? scriptPath : Path.GetFullPath(scriptPath))
+                  ?? Environment.CurrentDirectory;
             var dependencies = await ScriptDependencies.Restore(directives, directory,
                 text => Notify(context, "stream", new { runId = id, stream = "stderr", text }), cancel);
-            var tree = CSharpSyntaxTree.ParseText(source, directives.ParseOptions, path: "script.cs", encoding: Encoding.UTF8, cancellationToken: cancel);
+            var tree = CSharpSyntaxTree.ParseText(source, directives.ParseOptions, path: sourcePath, encoding: Encoding.UTF8, cancellationToken: cancel);
             var compilation = Compile(tree, generated, directives, dependencies);
             var last = tree.GetRoot(cancel).ChildNodes().OfType<GlobalStatementSyntax>().LastOrDefault();
             var diagnostics = compilation.GetDiagnostics(cancel).ToArray();
@@ -192,7 +203,7 @@ internal static class Program
                 foreach (var error in errors)
                 {
                     var start = error.Location.GetLineSpan().StartLinePosition;
-                    Error(context, "Compile error", $"{error.Id}: {error.GetMessage()}", [new { file = "script.cs", line = start.Line + 1, column = start.Character + 1, function = "<compile>", text = "", script = true }]);
+                    Error(context, "Compile error", $"{error.Id}: {error.GetMessage()}", [new { file = sourcePath, line = start.Line + 1, column = start.Character + 1, function = "<compile>", text = "", script = true }]);
                 }
                 return;
             }
@@ -223,15 +234,14 @@ internal static class Program
                 }
             }
             using var pe = new MemoryStream();
-            using var pdb = new MemoryStream();
-            var result = compilation.Emit(pe, pdb, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.PortablePdb), cancellationToken: cancel);
+            var result = compilation.Emit(pe, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.Embedded), cancellationToken: cancel);
             if (!result.Success)
             {
                 Error(context, "Kernel error", "Could not emit the C# script after auto-dump instrumentation. " +
                     string.Join("\n", result.Diagnostics), []);
                 return;
             }
-            pe.Position = pdb.Position = 0;
+            pe.Position = 0;
             cancel.ThrowIfCancellationRequested();
             // Do not scan cached graphs for source that fails compilation.
             ScriptHelpers.SetSecrets(secrets, secretErrors);
@@ -239,14 +249,14 @@ internal static class Program
             helpers = ScriptHelpers.BeginRun(cancel, text =>
                 Notify(context, "stream", new { runId = id, stream = "stdout", text }));
             cancel.ThrowIfCancellationRequested();
-            await Execute(pe, pdb, dependencies);
+            await Execute(pe, dependencies);
             ok = true;
         }
         catch (ScriptDirectives.Invalid exception)
         {
             Notify(context, "diagnostics", new { runId = id, diagnostics = new[] { new {
                 message = exception.Message, line = exception.Line, column = 1, endLine = exception.Line, endColumn = 2 } } });
-            Error(context, "Directive error", exception.Message, [new { file = "script.cs", line = exception.Line, column = 1, function = "<directive>", text = "", script = true }]);
+            Error(context, "Directive error", exception.Message, [new { file = sourcePath, line = exception.Line, column = 1, function = "<directive>", text = "", script = true }]);
         }
         catch (Exception exception)
         {
@@ -273,12 +283,12 @@ internal static class Program
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task Execute(Stream pe, Stream pdb, ScriptDependencies dependencies)
+    private static async Task Execute(Stream pe, ScriptDependencies dependencies)
     {
         var load = dependencies.CreateScriptContext();
         try
         {
-            var assembly = load.LoadFromStream(pe, pdb);
+            var assembly = load.LoadFromStream(pe);
             var entry = assembly.EntryPoint!;
             var result = entry.Invoke(null, entry.GetParameters().Length == 0 ? null : [Array.Empty<string>()]);
             if (result is Task task) await task;
@@ -290,8 +300,32 @@ internal static class Program
     private sealed record Request(JsonDocument? Document, string? ParseError, RunCancellation? Cancel);
     private static readonly BlockingCollection<Request> Requests = new();
 
+    private static TcpClient? OpenChannelFromEnvironment()
+    {
+        var portText = Environment.GetEnvironmentVariable("CODINGPAD_KERNEL_PORT");
+        var tokenHex = Environment.GetEnvironmentVariable("CODINGPAD_KERNEL_TOKEN");
+        if (string.IsNullOrEmpty(portText) && string.IsNullOrEmpty(tokenHex))
+            return null;
+        Environment.SetEnvironmentVariable("CODINGPAD_KERNEL_PORT", null);
+        Environment.SetEnvironmentVariable("CODINGPAD_KERNEL_TOKEN", null);
+        if (!ushort.TryParse(portText, out var port) || string.IsNullOrEmpty(tokenHex))
+            throw new InvalidOperationException("Invalid CodingPad kernel channel environment.");
+        var token = Convert.FromHexString(tokenHex);
+        if (token.Length != 32)
+            throw new InvalidOperationException("Invalid CodingPad kernel channel token.");
+        var client = new TcpClient { NoDelay = true };
+        client.Connect(IPAddress.Loopback, port);
+        var stream = client.GetStream();
+        stream.Write(token, 0, token.Length);
+        stream.Flush();
+        Protocol = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+        Input = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+        return client;
+    }
+
     private static void Main()
     {
+        using var channel = OpenChannelFromEnvironment();
         ScriptHelpers.InitializeHost();
         // Neither stdin nor dispatch needs a free thread-pool thread. User code
         // may occupy the pool while waiting for its cancellation token.
@@ -341,6 +375,10 @@ internal static class Program
                 }
                 Requests.Add(new(document, parseError, cancel));
             }
+        }
+        catch (IOException)
+        {
+            // Host closed the loopback channel.
         }
         finally
         {
@@ -454,6 +492,7 @@ internal static class Program
                     }
                     Run(id.Value, parameters.GetProperty("source").GetString()!,
                         parameters.TryGetProperty("path", out var path) ? path.GetString() : null,
+                        parameters.TryGetProperty("source_path", out var sourcePathParam) ? sourcePathParam.GetString() : null,
                         dataSource, connectionJson,
                         secrets.Item1, secrets.Item2,
                         parameters.TryGetProperty("connection", out var databaseClientConfig) && databaseClientConfig.ValueKind == JsonValueKind.Object ? databaseClientConfig : null,

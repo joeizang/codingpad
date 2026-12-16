@@ -1,12 +1,20 @@
 //! Bundled compiler/kernel assets; only a .NET runtime is needed by installed apps.
-use std::{path::PathBuf, sync::Arc};
+use serde_json::json;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{process::Command, sync::OnceCell};
 
-use crate::toolchains::{newest_runtime_version, resolve_dotnet};
+use crate::{
+    dap::DapAdapterLaunch,
+    toolchains::{newest_runtime_version, resolve_dotnet},
+};
 
 include!(concat!(env!("OUT_DIR"), "/csharp_assets.rs"));
 
 pub(crate) const NOT_FOUND: &str = ".NET was not found.";
+pub const NETCOREDBG_ENV: &str = "CODINGPAD_NETCOREDBG";
 
 pub(super) struct Installation {
     executable: PathBuf,
@@ -14,13 +22,20 @@ pub(super) struct Installation {
     files: Arc<tempfile::TempDir>,
 }
 
+pub(super) struct PreparedLaunch {
+    pub executable: PathBuf,
+    pub version: String,
+    pub kernel_dll: PathBuf,
+    pub files: Arc<tempfile::TempDir>,
+}
+
 // One successful preparation per supervisor (the desktop's app lifetime).
 // Failed or cancelled preparation remains retryable, including missing .NET.
-pub(super) async fn command(
+pub(super) async fn prepared_launch(
     cache: &OnceCell<Installation>,
-    data_dir: Option<&std::path::Path>,
-    dotnet: Option<&std::path::Path>,
-) -> Result<(Command, Arc<tempfile::TempDir>), String> {
+    data_dir: Option<&Path>,
+    dotnet: Option<&Path>,
+) -> Result<PreparedLaunch, String> {
     let installation = cache
         .get_or_try_init(|| async {
             let executable = match dotnet {
@@ -30,11 +45,129 @@ pub(super) async fn command(
             prepare(executable).await
         })
         .await?;
-    let mut command = Command::new(&installation.executable);
+    Ok(PreparedLaunch {
+        executable: installation.executable.clone(),
+        version: installation.version.clone(),
+        kernel_dll: installation.files.path().join("CodingPad.Kernel.dll"),
+        files: installation.files.clone(),
+    })
+}
+
+pub(super) async fn command(
+    cache: &OnceCell<Installation>,
+    data_dir: Option<&Path>,
+    dotnet: Option<&Path>,
+) -> Result<(Command, Arc<tempfile::TempDir>), String> {
+    let prepared = prepared_launch(cache, data_dir, dotnet).await?;
+    let mut command = Command::new(&prepared.executable);
     command
-        .args(["exec", "--fx-version", &installation.version])
-        .arg(installation.files.path().join("CodingPad.Kernel.dll"));
-    Ok((command, installation.files.clone()))
+        .args(["exec", "--fx-version", &prepared.version])
+        .arg(&prepared.kernel_dll);
+    Ok((command, prepared.files))
+}
+
+fn netcoredbg_executable_name() -> &'static str {
+    if cfg!(windows) {
+        "netcoredbg.exe"
+    } else {
+        "netcoredbg"
+    }
+}
+
+/// Locate the netcoredbg executable for C# debugging:
+/// 1. `CODINGPAD_NETCOREDBG` environment variable (explicit override)
+/// 2. Dev location `target/tools/netcoredbg/netcoredbg[.exe]` (populated by `just fetch-netcoredbg`)
+/// 3. Optional app data directory `tools/netcoredbg/netcoredbg[.exe]`
+pub fn resolve_netcoredbg(data_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let override_path = std::env::var_os(NETCOREDBG_ENV).map(PathBuf::from);
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        roots.push(exe);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    resolve_netcoredbg_from(override_path.as_deref(), &roots, data_dir)
+}
+
+fn resolve_netcoredbg_from(
+    env_override: Option<&Path>,
+    search_roots: &[PathBuf],
+    data_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let exe_name = netcoredbg_executable_name();
+    if let Some(path) = env_override.filter(|value| !value.as_os_str().is_empty()) {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!(
+            "C# debugger not found at {NETCOREDBG_ENV} ({}). Set {NETCOREDBG_ENV} to a valid {exe_name} executable or unset it and run `just fetch-netcoredbg`.",
+            path.display()
+        ));
+    }
+
+    for root in search_roots {
+        for ancestor in root.ancestors() {
+            let candidate = ancestor
+                .join("target")
+                .join("tools")
+                .join("netcoredbg")
+                .join(exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            if ancestor.file_name().is_some_and(|name| name == "target") {
+                let sibling = ancestor.join("tools").join("netcoredbg").join(exe_name);
+                if sibling.is_file() {
+                    return Ok(sibling);
+                }
+            }
+        }
+    }
+
+    if let Some(data_dir) = data_dir {
+        let candidate = data_dir.join("tools").join("netcoredbg").join(exe_name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(format!(
+        "C# debugger not found. Run `just fetch-netcoredbg` to install netcoredbg for development, or set {NETCOREDBG_ENV} to the {exe_name} executable."
+    ))
+}
+
+/// Build the generic DAP adapter launch description for starting a fresh C#
+/// kernel under netcoredbg, communicating kernel JSON-RPC over a separate
+/// authenticated loopback TCP socket.
+pub(super) fn debug_launch(
+    netcoredbg: PathBuf,
+    prepared: &PreparedLaunch,
+    port: u16,
+    token_hex: &str,
+    cwd: &Path,
+) -> DapAdapterLaunch {
+    DapAdapterLaunch {
+        program: netcoredbg,
+        args: vec!["--interpreter=vscode".into()],
+        adapter_id: "coreclr".into(),
+        launch_arguments: json!({
+            "program": prepared.executable.to_string_lossy(),
+            "args": [
+                "exec",
+                "--fx-version",
+                prepared.version,
+                prepared.kernel_dll.to_string_lossy(),
+            ],
+            "cwd": cwd.to_string_lossy(),
+            "env": {
+                "CODINGPAD_KERNEL_PORT": port.to_string(),
+                "CODINGPAD_KERNEL_TOKEN": token_hex,
+            },
+            "stopAtEntry": false,
+            "justMyCode": false,
+        }),
+    }
 }
 
 async fn prepare(executable: PathBuf) -> Result<Installation, String> {
@@ -90,5 +223,44 @@ mod tests {
         drop(first_files);
         drop(second_files);
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn resolve_netcoredbg_prefers_env_then_dev_folder_and_reports_clear_error() {
+        let root = tempfile::tempdir().unwrap();
+        let exe_name = super::netcoredbg_executable_name();
+
+        let missing =
+            super::resolve_netcoredbg_from(None, &[root.path().to_path_buf()], None).unwrap_err();
+        assert!(missing.starts_with("C# debugger not found."));
+
+        let bad_env = root.path().join("does-not-exist");
+        let missing_env =
+            super::resolve_netcoredbg_from(Some(&bad_env), &[root.path().to_path_buf()], None)
+                .unwrap_err();
+        assert!(missing_env.starts_with("C# debugger not found"));
+
+        let dev_exe = root
+            .path()
+            .join("target")
+            .join("tools")
+            .join("netcoredbg")
+            .join(exe_name);
+        std::fs::create_dir_all(dev_exe.parent().unwrap()).unwrap();
+        std::fs::write(&dev_exe, b"").unwrap();
+        let nested = root.path().join("target").join("debug").join("deps");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            super::resolve_netcoredbg_from(None, &[nested], None).unwrap(),
+            dev_exe
+        );
+
+        let override_exe = root.path().join(exe_name);
+        std::fs::write(&override_exe, b"").unwrap();
+        assert_eq!(
+            super::resolve_netcoredbg_from(Some(&override_exe), &[root.path().to_path_buf()], None)
+                .unwrap(),
+            override_exe
+        );
     }
 }

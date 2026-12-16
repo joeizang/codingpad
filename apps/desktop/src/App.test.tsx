@@ -9,7 +9,7 @@ import {
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App from "./App";
 import { resetPendingCrashForTests } from "./crash";
-import type { KernelEvent } from "./protocol";
+import type { DebugEvent, KernelEvent } from "./protocol";
 import { resetUpdateCheckForTests } from "./updates";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -42,9 +42,15 @@ vi.mock("./CodeEditor", () => ({
     onDiagnostics,
     toolchainVersion,
     compileDiagnostics,
+    breakpoints,
+    pausedLine,
+    onToggleBreakpoint,
   }: {
     toolchainVersion?: number;
     compileDiagnostics?: { message: string }[];
+    breakpoints?: number[];
+    pausedLine?: number | null;
+    onToggleBreakpoint?: (line: number) => void;
     source: string;
     onChange: (source: string) => void;
     onDiagnostics?: (summary: {
@@ -55,6 +61,22 @@ vi.mock("./CodeEditor", () => ({
   }) => (
     <div>
       <span data-testid="compiler-diagnostics">{compileDiagnostics?.map((d) => d.message).join(";")}</span>
+      <span data-testid="editor-breakpoints">{(breakpoints ?? []).join(",")}</span>
+      <span data-testid="editor-paused-line">{pausedLine ?? ""}</span>
+      {onToggleBreakpoint && (
+        <>
+          <button
+            type="button"
+            aria-label="Toggle breakpoint line 2"
+            onClick={() => onToggleBreakpoint(2)}
+          />
+          <button
+            type="button"
+            aria-label="Toggle breakpoint line 4"
+            onClick={() => onToggleBreakpoint(4)}
+          />
+        </>
+      )}
       <textarea
         aria-label="Code"
         data-toolchain-version={toolchainVersion}
@@ -2196,4 +2218,151 @@ test("opening Find at <=640px, resizing to wide, and pressing Escape keeps wide 
     narrowQuery.dispatchEvent(Object.assign(new Event("change"), { matches: true }));
   });
   expect(sidebar).toHaveAttribute("hidden");
+});
+
+test("Debug button is disabled for Python, enables for C#, pauses at breakpoints, continues with F5/button, and Run ignores breakpoints", async () => {
+  let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
+  let resolveDebug: ((value: { ok: boolean }) => void) | undefined;
+
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_script") {
+      debugChannel = args?.onEvent as { onmessage: (event: DebugEvent) => void };
+      return await new Promise<{ ok: boolean }>((resolve) => {
+        resolveDebug = resolve;
+      });
+    }
+    if (command === "debug_continue") {
+      return undefined;
+    }
+    if (command === "run_script") {
+      return { ok: true };
+    }
+    return undefined;
+  });
+
+  render(<App />);
+
+  // Initial Python tab: Debug button is disabled with a tooltip.
+  const initialDebug = screen.getByRole("button", { name: /^Debug/ });
+  expect(initialDebug).toBeDisabled();
+  expect(initialDebug).toHaveAttribute(
+    "title",
+    "Debugging is currently available for C# scripts",
+  );
+
+  // Create a C# script: Debug button becomes enabled.
+  createScript("C#");
+  const debugButton = screen.getByRole("button", { name: /^Debug/ });
+  expect(debugButton).toBeEnabled();
+  expect(debugButton).toHaveAttribute("title", "Debug script (F5)");
+
+  // Toggle breakpoints on lines 2 and 4; breakpoints are kept in memory only (not persisted).
+  fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 4" }));
+  fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 2" }));
+  expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2,4");
+  expect(localStorage.length).toBe(0);
+
+  // Run still ignores breakpoints and invokes run_script (never debug_script).
+  fireEvent.click(screen.getByRole("button", { name: /^Run/ }));
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith(
+      "run_script",
+      expect.objectContaining({ language: "csharp" }),
+    ),
+  );
+  expect(invoke).not.toHaveBeenCalledWith("debug_script", expect.anything());
+
+  // Press F5 to start debugging with both breakpoints.
+  fireEvent.keyDown(window, { key: "F5" });
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith(
+      "debug_script",
+      expect.objectContaining({
+        language: "csharp",
+        breakpoints: [2, 4],
+      }),
+    ),
+  );
+
+  // While running before hitting a breakpoint, Continue is shown but disabled.
+  const continueButton = screen.getByRole("button", { name: /^Continue/ });
+  expect(continueButton).toBeDisabled();
+
+  // Pause at line 2: editor highlights line 2, editor bar shows state (not Results), Continue enables.
+  act(() => {
+    debugChannel?.onmessage({
+      kind: "paused",
+      threadId: 7,
+      line: 2,
+      source: "script.cs",
+      reason: "breakpoint",
+    });
+  });
+  expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("2");
+  expect(continueButton).toBeEnabled();
+  const editorPane = screen.getByRole("region", { name: "C# editor" });
+  expect(within(editorPane).getByText("Paused on line 2")).toBeInTheDocument();
+
+  // Click Continue -> invokes debug_continue with the paused threadId.
+  fireEvent.click(continueButton);
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith(
+      "debug_continue",
+      expect.objectContaining({ threadId: 7 }),
+    ),
+  );
+
+  // Debugger resumes, streams output, pauses on line 4, then finishes.
+  act(() => {
+    debugChannel?.onmessage({ kind: "continued", threadId: 7 });
+    debugChannel?.onmessage({
+      kind: "kernel",
+      event: {
+        method: "stream",
+        params: { runId: 1, stream: "stdout", text: "mid-output\n" },
+      },
+    });
+    debugChannel?.onmessage({
+      kind: "paused",
+      threadId: 7,
+      line: 4,
+      source: "script.cs",
+      reason: "breakpoint",
+    });
+  });
+  expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("4");
+  expect(within(screen.getByRole("region", { name: "Results" })).getByText("mid-output")).toBeInTheDocument();
+
+  // Press F5 while paused to continue.
+  fireEvent.keyDown(window, { key: "F5" });
+  await waitFor(() =>
+    expect(
+      invoke.mock.calls.filter(([command]) => command === "debug_continue"),
+    ).toHaveLength(2),
+  );
+
+  await act(async () => {
+    resolveDebug?.({ ok: true });
+    await Promise.resolve();
+  });
+  expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("");
+  expect(screen.getByRole("button", { name: /^Debug/ })).toBeEnabled();
+  expect(within(screen.getByRole("region", { name: "Results" })).getByRole("status")).toHaveTextContent("Finished");
+});
+
+test("missing C# debugger shows a clear message without crashing", async () => {
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "debug_script") {
+      throw "C# debugger not found. Run `just fetch-netcoredbg` to install netcoredbg for development.";
+    }
+    return undefined;
+  });
+
+  render(<App />);
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(/C# debugger not found/);
+  expect(screen.getByRole("button", { name: /^Debug/ })).toBeEnabled();
 });

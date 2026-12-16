@@ -1,6 +1,7 @@
 //! Desktop-independent supervisor for one warm kernel process per script.
 pub mod crash;
 mod csharp;
+pub mod dap;
 pub mod data_context;
 pub mod databases;
 mod dump;
@@ -20,6 +21,9 @@ pub mod toolchains;
 mod ts7;
 mod typescript;
 pub mod updates;
+
+pub use csharp::resolve_netcoredbg;
+pub use dap::DebugEvent;
 
 use packages::Packages;
 use secrets::{SecretSnapshot, SecretStore};
@@ -110,15 +114,60 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard},
 };
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
-    net::{TcpListener, TcpStream},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines},
+    net::{
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+        TcpListener, TcpStream,
+    },
     process::{Child, ChildStdin, Command},
-    sync::{watch, Mutex, OnceCell},
+    sync::{watch, Mutex, OnceCell, OwnedMutexGuard},
 };
+
+/// Canonicalize a script path into one consistent string shared by the host,
+/// DAP `setBreakpoints`, Roslyn compilation/PDBs, and runtime error frames.
+/// On Windows this expands 8.3 short components (such as `RUNNER~1`) and strips
+/// the `\\?\` extended-length prefix for both existing files and non-existent
+/// paths whose parent directory exists (e.g. a scratch temp dir).
+pub fn canonical_script_path(path: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(path)
+        .map_err(|error| format!("Could not resolve script path {}: {error}", path.display()))?;
+    let mut existing = absolute.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(existing) {
+            let mut resolved = strip_windows_verbatim(canonical);
+            for component in tail.into_iter().rev() {
+                resolved.push(component);
+            }
+            return Ok(resolved);
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return Ok(strip_windows_verbatim(absolute)),
+        }
+    }
+}
+
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
 
 fn kill_process_tree(child: &mut Child) {
     #[cfg(unix)]
@@ -158,6 +207,65 @@ async fn accept_kernel(listener: &TcpListener, token: &[u8; 32]) -> std::io::Res
             return Ok(stream);
         }
     }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+/// Process one raw DAP event from the debug adapter. Returns `true` if Stop fired
+/// while resolving the paused stack frame.
+async fn handle_dap_event(
+    session: &dap::DapSession,
+    message: Value,
+    emit: &mut (impl FnMut(DebugEvent) + Send),
+    stop: &mut watch::Receiver<bool>,
+) -> bool {
+    let event = message
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let body = message.get("body").cloned().unwrap_or(Value::Null);
+    emit(DebugEvent::Dap {
+        event: event.clone(),
+        body: body.clone(),
+    });
+    match event.as_str() {
+        "stopped" => {
+            if let Some(thread_id) = body.get("threadId").and_then(Value::as_i64) {
+                let reason = body
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pause")
+                    .to_owned();
+                session.set_paused_thread(Some(thread_id)).await;
+                let location = tokio::select! {
+                    biased;
+                    _ = stop.changed() => return true,
+                    location = session.resolve_paused_location(thread_id) => location,
+                };
+                emit(DebugEvent::Paused {
+                    thread_id,
+                    line: location.0,
+                    source: location.1,
+                    reason,
+                });
+            }
+        }
+        "continued" => {
+            let thread_id = body.get("threadId").and_then(Value::as_i64);
+            session.set_paused_thread(None).await;
+            emit(DebugEvent::Continued { thread_id });
+        }
+        _ => {}
+    }
+    false
 }
 
 // Write bytes explicitly: Windows piped stdout may use an ANSI code page.
@@ -286,10 +394,20 @@ pub async fn attached_data_context(
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ResultsSource {
+    #[default]
+    Warm,
+    Debug,
+    Rust,
+}
+
 #[derive(Default)]
 struct SlotState {
     kernel: Option<Kernel>,
+    debug_kernel: Option<DebugKernel>,
     rust_dumps: Option<rust::Dumps>,
+    results_source: ResultsSource,
 }
 
 struct Slot {
@@ -312,12 +430,167 @@ impl Slot {
 
 type SharedSlot = Arc<Slot>;
 
+struct ActiveDebug {
+    stop: watch::Sender<bool>,
+    done: Arc<Mutex<()>>,
+    breakpoints: Arc<dap::BreakpointState>,
+}
+
+impl ActiveDebug {
+    fn new(initial_breakpoints: &[u32]) -> Self {
+        Self {
+            stop: watch::channel(false).0,
+            done: Arc::new(Mutex::new(())),
+            breakpoints: Arc::new(dap::BreakpointState::new(initial_breakpoints)),
+        }
+    }
+}
+
+/// Reservation for an in-flight debug session.
+///
+/// Registering the reservation before slow pre-launch work (such as data-context
+/// schema discovery) ensures breakpoint toggles arriving during preparation are
+/// queued into the session's `BreakpointState` and duplicate launches are
+/// rejected. Dropping the reservation automatically removes it from the
+/// supervisor and unblocks any waiting `stop`/`reset`/`close`/`shutdown`.
+pub struct DebugReservation {
+    sessions: Arc<StdMutex<HashMap<String, Arc<ActiveDebug>>>>,
+    script_id: String,
+    active: Arc<ActiveDebug>,
+    netcoredbg: PathBuf,
+    // Dropped after `Drop::drop` removes the map entry so waiters on `done`
+    // observe the slot as already free.
+    _done: OwnedMutexGuard<()>,
+}
+
+impl DebugReservation {
+    /// Wait until `stop`, `reset`, `close`, or `shutdown` cancels this
+    /// reserved debug session.
+    pub async fn cancelled(&self) {
+        let mut rx = self.active.stop.subscribe();
+        let _ = rx.wait_for(|&stopped| stopped).await;
+    }
+
+    /// Whether cancellation has already been requested for this reservation.
+    pub fn is_stopped(&self) -> bool {
+        *self.active.stop.borrow()
+    }
+
+    /// Run an async pre-launch step while holding this reservation, returning
+    /// `None` immediately if the session is stopped, reset, closed, or shut down.
+    pub async fn prepare<F, T>(&self, future: F) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        if self.is_stopped() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => None,
+            output = future => Some(output),
+        }
+    }
+}
+
+impl Drop for DebugReservation {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if sessions
+            .get(&self.script_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.active))
+        {
+            sessions.remove(&self.script_id);
+        }
+    }
+}
+
+struct PreparedRunInputs {
+    secrets: SecretSnapshot,
+    connection: Option<RunConnection>,
+    data: Option<Value>,
+}
+
+impl PreparedRunInputs {
+    fn into_params(
+        self,
+        source: &str,
+        path: Option<&str>,
+        source_path: Option<&str>,
+        eager: bool,
+        final_expression: Option<typescript::FinalExpression>,
+        sql_server_driver: Option<PathBuf>,
+    ) -> Value {
+        let mut params = json!({
+            "source": source,
+            "path": path,
+            "secrets": self.secrets.values,
+            "secret_errors": self.secrets.errors,
+            "connection": self.connection,
+            "data": self.data,
+            "eager": eager,
+            "final_expression": final_expression,
+            "sql_server_driver": sql_server_driver,
+        });
+        if let Some(source_path) = source_path {
+            params["source_path"] = json!(source_path);
+        }
+        params
+    }
+}
+
+enum PrepareOutcome<T> {
+    Ready(T),
+    Stopped,
+    Closed,
+}
+
+enum CancelKind {
+    Closed,
+    Stopped,
+}
+
+struct RunCancel<'a> {
+    closed: &'a mut watch::Receiver<bool>,
+    run_stop: Option<&'a mut watch::Receiver<u64>>,
+    debug_stop: Option<&'a mut watch::Receiver<bool>>,
+}
+
+impl RunCancel<'_> {
+    async fn cancelled(&mut self) -> CancelKind {
+        tokio::select! {
+            biased;
+            _ = self.closed.changed() => CancelKind::Closed,
+            _ = async {
+                match self.run_stop.as_mut() {
+                    Some(stop) => {
+                        let _ = stop.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => CancelKind::Stopped,
+            _ = async {
+                match self.debug_stop.as_mut() {
+                    Some(stop) => {
+                        let _ = stop.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => CancelKind::Stopped,
+        }
+    }
+}
+
 pub struct Supervisor {
     uv: PathBuf,
     dotnet: Option<PathBuf>,
     bun: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     kernels: Mutex<HashMap<String, SharedSlot>>,
+    debug_sessions: Arc<StdMutex<HashMap<String, Arc<ActiveDebug>>>>,
     shadow_projects: Arc<shadow::ShadowProjects>,
     csharp: OnceCell<csharp::Installation>,
     rust_cache: OnceCell<TempDir>,
@@ -375,6 +648,7 @@ impl Supervisor {
             bun: None,
             data_dir: None,
             kernels: Mutex::new(HashMap::new()),
+            debug_sessions: Arc::default(),
             shadow_projects: Arc::default(),
             csharp: OnceCell::new(),
             rust_cache: OnceCell::new(),
@@ -394,6 +668,7 @@ impl Supervisor {
             bun: None,
             data_dir: None,
             kernels: Mutex::new(HashMap::new()),
+            debug_sessions: Arc::default(),
             shadow_projects: Arc::default(),
             csharp: OnceCell::new(),
             rust_cache: OnceCell::new(),
@@ -559,6 +834,114 @@ impl Supervisor {
             .await
     }
 
+    /// Resolve vault secrets, attached connection + password, and data-context
+    /// payload shared between normal Run and Debug launches so they cannot drift.
+    async fn prepare_run_inputs(
+        &self,
+        source: &str,
+        all_secrets: bool,
+        data: Option<DataContextRun>,
+        cancel: &mut RunCancel<'_>,
+    ) -> Result<PrepareOutcome<PreparedRunInputs>, String> {
+        // Vault prompts block. Resolve values off the async thread and let Stop
+        // or Close cancel the wait before the kernel slot lock is taken.
+        let secrets = match &self.secrets {
+            Some(store) => {
+                let store = Arc::clone(store);
+                let names = if all_secrets {
+                    None
+                } else {
+                    referenced_secret_names(source)
+                };
+                let snapshot =
+                    tokio::task::spawn_blocking(move || store.snapshot_named(names.as_deref()));
+                tokio::select! {
+                    biased;
+                    kind = cancel.cancelled() => {
+                        return Ok(match kind {
+                            CancelKind::Closed => PrepareOutcome::Closed,
+                            CancelKind::Stopped => PrepareOutcome::Stopped,
+                        });
+                    }
+                    result = snapshot => result
+                        .map_err(|error| format!("Could not read secrets from the vault: {error}"))?,
+                }
+            }
+            None => SecretSnapshot::default(),
+        };
+        let connection = match attached_connection(source) {
+            Some(name) => {
+                let mut connection = self
+                    .connections
+                    .as_ref()
+                    .and_then(|store| store.by_name(&name))
+                    .ok_or_else(|| {
+                        format!("Connection \"{name}\" was not found. Add it in Connections…")
+                    })?;
+                if connection.kind == databases::DatabaseKind::Sqlite {
+                    if let Some(db_path) = connection
+                        .path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|db_path| !db_path.is_empty() && *db_path != ":memory:")
+                    {
+                        let db_path = std::path::absolute(db_path).map_err(|error| {
+                            format!("Could not resolve the SQLite database file: {error}")
+                        })?;
+                        connection.path = Some(db_path.to_string_lossy().into_owned());
+                    }
+                }
+                let secret = connection
+                    .secret
+                    .clone()
+                    .filter(|name| !name.trim().is_empty());
+                let password = if connection.kind != databases::DatabaseKind::Sqlite {
+                    if let Some(secret) = secret {
+                        let store = self
+                            .secrets
+                            .clone()
+                            .ok_or("The password vault is unavailable")?;
+                        let read = tokio::task::spawn_blocking(move || store.get(&secret));
+                        Some(tokio::select! {
+                            biased;
+                            kind = cancel.cancelled() => {
+                                return Ok(match kind {
+                                    CancelKind::Closed => PrepareOutcome::Closed,
+                                    CancelKind::Stopped => PrepareOutcome::Stopped,
+                                });
+                            }
+                            result = read => result.map_err(|error| format!("The password read failed: {error}"))??,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Some(RunConnection {
+                    settings: connection,
+                    password,
+                })
+            }
+            None => None,
+        };
+        let data = data.map(|data| json!({"source": data.source, "connection": data.connection}));
+        Ok(PrepareOutcome::Ready(PreparedRunInputs {
+            secrets,
+            connection,
+            data,
+        }))
+    }
+
+    async fn slot_for(&self, script_id: &str) -> SharedSlot {
+        self.kernels
+            .lock()
+            .await
+            .entry(script_id.into())
+            .or_insert_with(|| Arc::new(Slot::new()))
+            .clone()
+    }
+
     /// Run a script with generated data-context models available to it.
     pub async fn run_language_at_with_data(
         &self,
@@ -577,13 +960,7 @@ impl Supervisor {
         } else {
             None
         };
-        let slot = self
-            .kernels
-            .lock()
-            .await
-            .entry(script_id.into())
-            .or_insert_with(|| Arc::new(Slot::new()))
-            .clone();
+        let slot = self.slot_for(script_id).await;
         let mut closed = slot.closed.subscribe();
         let mut stop = slot.stop.subscribe();
         if language == Language::Rust {
@@ -597,7 +974,14 @@ impl Supervisor {
             if *closed.borrow() {
                 return Err("Script was closed".into());
             }
-            *guard = SlotState::default();
+            let old_debug = guard.debug_kernel.take();
+            *guard = SlotState {
+                results_source: ResultsSource::Rust,
+                ..SlotState::default()
+            };
+            if let Some(debug_kernel) = old_debug {
+                debug_kernel.shutdown().await;
+            }
             let project = slot
                 .rust_project
                 .get_or_try_init(|| async { shadow::ShadowProject::temporary(rust::SCRIPT_FILE) })
@@ -622,88 +1006,54 @@ impl Supervisor {
                 }
             };
         }
-        // Vault prompts block. Resolve values off the async thread and let Stop
-        // or Close cancel the wait before the kernel slot lock is taken.
-        let secrets = match &self.secrets {
-            Some(store) => {
-                let store = Arc::clone(store);
-                // Bun's require() can also load scripts that access secret().
-                let names = if typescript_script
-                    .as_ref()
-                    .is_some_and(|script| script.uses_require)
-                {
-                    None
-                } else {
-                    referenced_secret_names(source)
-                };
-                let snapshot =
-                    tokio::task::spawn_blocking(move || store.snapshot_named(names.as_deref()));
-                tokio::select! {
-                    result = snapshot => result
-                        .map_err(|error| format!("Could not read secrets from the vault: {error}"))?,
-                    _ = closed.changed() => return Err("Script was closed".into()),
-                    _ = stop.changed() => return Ok(RunResult { ok: false, stopped: true, cache_cleared: false }),
+        // Bun's require() can also load scripts that access secret().
+        let all_secrets = typescript_script
+            .as_ref()
+            .is_some_and(|script| script.uses_require);
+        let prepared_inputs = {
+            let mut cancel = RunCancel {
+                closed: &mut closed,
+                run_stop: Some(&mut stop),
+                debug_stop: None,
+            };
+            match self
+                .prepare_run_inputs(source, all_secrets, data.clone(), &mut cancel)
+                .await?
+            {
+                PrepareOutcome::Ready(inputs) => inputs,
+                PrepareOutcome::Closed => return Err("Script was closed".into()),
+                PrepareOutcome::Stopped => {
+                    return Ok(RunResult {
+                        ok: false,
+                        stopped: true,
+                        cache_cleared: false,
+                    });
                 }
             }
-            _ => SecretSnapshot::default(),
         };
-        let connection = match attached_connection(source) {
-            Some(name) => {
-                let mut connection = self
-                    .connections
-                    .as_ref()
-                    .and_then(|store| store.by_name(&name))
-                    .ok_or_else(|| {
-                        format!("Connection \"{name}\" was not found. Add it in Connections…")
-                    })?;
-                if connection.kind == databases::DatabaseKind::Sqlite {
-                    if let Some(path) = connection
-                        .path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|path| !path.is_empty() && *path != ":memory:")
-                    {
-                        let path = std::path::absolute(path).map_err(|error| {
-                            format!("Could not resolve the SQLite database file: {error}")
-                        })?;
-                        connection.path = Some(path.to_string_lossy().into_owned());
-                    }
-                }
-                let secret = connection
-                    .secret
-                    .clone()
-                    .filter(|name| !name.trim().is_empty());
-                let password = if connection.kind != databases::DatabaseKind::Sqlite {
-                    if let Some(secret) = secret {
-                        let store = self
-                            .secrets
-                            .clone()
-                            .ok_or("The password vault is unavailable")?;
-                        let read = tokio::task::spawn_blocking(move || store.get(&secret));
-                        Some(tokio::select! {
-                            result = read => result.map_err(|error| format!("The password read failed: {error}"))??,
-                            _ = closed.changed() => return Err("Script was closed".into()),
-                            _ = stop.changed() => return Ok(RunResult { ok: false, stopped: true, cache_cleared: false }),
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                Some(RunConnection {
-                    settings: connection,
-                    password,
-                })
+        let effective_path = if language == Language::Csharp {
+            match path.filter(|saved| !saved.trim().is_empty()) {
+                Some(saved) => Some(
+                    canonical_script_path(Path::new(saved))?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                None => None,
             }
-            None => None,
+        } else {
+            path.map(ToOwned::to_owned)
         };
         let mut guard = slot.state.lock().await;
         if *closed.borrow() {
             return Err("Script was closed".into());
         }
+        if let Some(old_debug) = guard.debug_kernel.take() {
+            old_debug.shutdown().await;
+        }
         guard.rust_dumps = None;
-        let connection_kind = connection
+        guard.results_source = ResultsSource::Warm;
+        let connection_kind = prepared_inputs
+            .connection
             .as_ref()
             .map(|connection| connection.settings.kind);
         let mut packages = if language == Language::Python {
@@ -833,8 +1183,14 @@ impl Supervisor {
             guard.kernel = Some(startup?);
         }
         let kernel = guard.kernel.as_mut().unwrap();
-        let data = data.map(|data| json!({"source": data.source, "connection": data.connection}));
-        let params = json!({"source": source, "path": path, "secrets": secrets.values, "secret_errors": secrets.errors, "connection": connection, "data": data, "eager": self.eager_dumps, "final_expression": final_expression, "sql_server_driver": sql_server_driver});
+        let params = prepared_inputs.into_params(
+            source,
+            effective_path.as_deref(),
+            None,
+            self.eager_dumps,
+            final_expression,
+            sql_server_driver,
+        );
         let result = tokio::select! {
             result = kernel.run(params, &mut emit, &mut stop) => result,
             _ = closed.changed() => Err("Script was closed".into()),
@@ -845,7 +1201,518 @@ impl Supervisor {
         result
     }
 
+    fn lock_debug_sessions(&self) -> StdMutexGuard<'_, HashMap<String, Arc<ActiveDebug>>> {
+        self.debug_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reserve a debug session before pre-launch preparation (such as data-context
+    /// discovery) so breakpoint toggles arriving during preparation are queued
+    /// and duplicate launches are rejected immediately. Dropping the returned
+    /// guard releases the reservation on any early return, error, or cancellation.
+    pub async fn reserve_debug_session(
+        &self,
+        script_id: &str,
+        language: Language,
+        breakpoints: &[u32],
+    ) -> Result<DebugReservation, String> {
+        if script_id.is_empty() {
+            return Err("A script id is required".into());
+        }
+        if language != Language::Csharp {
+            return Err("Debugging is currently available for C# scripts.".into());
+        }
+        let netcoredbg = csharp::resolve_netcoredbg(self.data_dir.as_deref())?;
+
+        let active = Arc::new(ActiveDebug::new(breakpoints));
+        let done = Arc::clone(&active.done).lock_owned().await;
+        {
+            let mut sessions = self.lock_debug_sessions();
+            if sessions.contains_key(script_id) {
+                return Err("A debug session is already running for this script.".into());
+            }
+            sessions.insert(script_id.to_owned(), Arc::clone(&active));
+        }
+
+        Ok(DebugReservation {
+            sessions: Arc::clone(&self.debug_sessions),
+            script_id: script_id.to_owned(),
+            active,
+            netcoredbg,
+            _done: done,
+        })
+    }
+
+    /// Launch a previously reserved debug session (desktop only; C# in M9.1).
+    /// Consumes `reservation` so it is always removed when the session ends.
+    pub async fn debug_reserved_language_at_with_data(
+        &self,
+        reservation: DebugReservation,
+        source: &str,
+        path: Option<&str>,
+        data: Option<DataContextRun>,
+        mut emit: impl FnMut(DebugEvent) + Send,
+    ) -> Result<RunResult, String> {
+        if !Arc::ptr_eq(&self.debug_sessions, &reservation.sessions) {
+            return Err("Debug reservation belongs to another supervisor.".into());
+        }
+        if reservation.is_stopped() {
+            return Ok(RunResult {
+                ok: false,
+                stopped: true,
+                cache_cleared: false,
+            });
+        }
+        let slot = self.slot_for(&reservation.script_id).await;
+        let outcome = self
+            .run_csharp_debug_session(
+                &slot,
+                &reservation.active,
+                reservation.netcoredbg.clone(),
+                source,
+                path,
+                data,
+                &mut emit,
+            )
+            .await;
+        drop(reservation);
+        outcome
+    }
+
+    /// Run a script under a DAP debug adapter (desktop only; C# in M9.1).
+    /// Starts a fresh, disposable kernel process under the debug adapter so the
+    /// warm kernel used by Run stays untouched. After the run finishes, the
+    /// debug kernel stays alive for lazy preview expansion / paging / export
+    /// until the next Run or Debug in this tab, Reset, or tab close.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn debug_language_at_with_data(
+        &self,
+        script_id: &str,
+        source: &str,
+        language: Language,
+        path: Option<&str>,
+        breakpoints: &[u32],
+        data: Option<DataContextRun>,
+        emit: impl FnMut(DebugEvent) + Send,
+    ) -> Result<RunResult, String> {
+        let reservation = self
+            .reserve_debug_session(script_id, language, breakpoints)
+            .await?;
+        self.debug_reserved_language_at_with_data(reservation, source, path, data, emit)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_csharp_debug_session(
+        &self,
+        slot: &SharedSlot,
+        active: &Arc<ActiveDebug>,
+        netcoredbg: PathBuf,
+        source: &str,
+        path: Option<&str>,
+        data: Option<DataContextRun>,
+        emit: &mut (impl FnMut(DebugEvent) + Send),
+    ) -> Result<RunResult, String> {
+        let mut closed = slot.closed.subscribe();
+        let mut stop_rx = active.stop.subscribe();
+        if *closed.borrow() {
+            return Err("Script was closed".into());
+        }
+        if *stop_rx.borrow() {
+            return Ok(RunResult {
+                ok: false,
+                stopped: true,
+                cache_cleared: false,
+            });
+        }
+
+        let prepared_inputs = {
+            let mut cancel = RunCancel {
+                closed: &mut closed,
+                run_stop: None,
+                debug_stop: Some(&mut stop_rx),
+            };
+            match self
+                .prepare_run_inputs(source, false, data, &mut cancel)
+                .await?
+            {
+                PrepareOutcome::Ready(inputs) => inputs,
+                PrepareOutcome::Closed => return Err("Script was closed".into()),
+                PrepareOutcome::Stopped => {
+                    return Ok(RunResult {
+                        ok: false,
+                        stopped: true,
+                        cache_cleared: false,
+                    });
+                }
+            }
+        };
+
+        let mut guard = tokio::select! {
+            biased;
+            _ = closed.changed() => return Err("Script was closed".into()),
+            _ = stop_rx.changed() => {
+                return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
+            }
+            guard = slot.state.lock() => guard,
+        };
+        if *closed.borrow() {
+            return Err("Script was closed".into());
+        }
+        if let Some(old_debug) = guard.debug_kernel.take() {
+            old_debug.shutdown().await;
+        }
+        guard.rust_dumps = None;
+        guard.results_source = ResultsSource::Debug;
+
+        let prepared = tokio::select! {
+            biased;
+            _ = closed.changed() => return Err("Script was closed".into()),
+            _ = stop_rx.changed() => {
+                return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
+            }
+            result = csharp::prepared_launch(&self.csharp, self.data_dir.as_deref(), self.dotnet.as_deref()) => result?,
+        };
+
+        // Match Run's working directory (the supervisor's cwd); NuGet config
+        // discovery stays on the saved script's parent directory via `path`.
+        let cwd = std::env::current_dir()
+            .map_err(|error| format!("Could not determine current working directory: {error}"))?;
+
+        // Compute one canonical source path in the host and pass it verbatim to
+        // both DAP setBreakpoints and the C# kernel so breakpoints, PDBs, and
+        // error frames always agree (including Windows 8.3 short paths).
+        let saved_path = path.filter(|saved| !saved.trim().is_empty());
+        let scratch_dir = if saved_path.is_none() {
+            Some(tempfile::tempdir().map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        let (dap_source_path, kernel_path, kernel_source_path) = match saved_path {
+            Some(saved) => {
+                let canonical = canonical_script_path(Path::new(saved))?
+                    .to_string_lossy()
+                    .into_owned();
+                (canonical.clone(), Some(canonical), None)
+            }
+            None => {
+                let synthetic =
+                    canonical_script_path(&scratch_dir.as_ref().unwrap().path().join("script.cs"))?
+                        .to_string_lossy()
+                        .into_owned();
+                (synthetic.clone(), None, Some(synthetic))
+            }
+        };
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|error| format!("Could not open debug kernel channel: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let mut token = [0u8; 32];
+        getrandom::fill(&mut token)
+            .map_err(|error| format!("Could not generate channel token: {error}"))?;
+        let token_hex = hex_encode(&token);
+
+        let launch = csharp::debug_launch(netcoredbg, &prepared, port, &token_hex, &cwd);
+        let (session, buffered_events, mut dap_events) = match dap::DapSession::start(
+            launch,
+            dap_source_path,
+            &active.breakpoints,
+            &mut stop_rx,
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err(_) if *stop_rx.borrow() => {
+                return Ok(RunResult {
+                    ok: false,
+                    stopped: true,
+                    cache_cleared: false,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let session = Arc::new(session);
+        if let Err(error) = active
+            .breakpoints
+            .attach_session(Arc::clone(&session))
+            .await
+        {
+            if *stop_rx.borrow() {
+                session.terminate().await;
+                return Ok(RunResult {
+                    ok: false,
+                    stopped: true,
+                    cache_cleared: false,
+                });
+            }
+            session.terminate().await;
+            return Err(error);
+        }
+
+        // Wait for the debugged C# kernel to authenticate on the loopback socket.
+        let mut extra_events = buffered_events;
+        let connect_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let stream = loop {
+            tokio::select! {
+                biased;
+                _ = closed.changed() => {
+                    session.terminate().await;
+                    return Err("Script was closed".into());
+                }
+                _ = stop_rx.changed() => {
+                    session.terminate().await;
+                    emit(DebugEvent::Kernel {
+                        event: KernelEvent {
+                            method: "run_finished".into(),
+                            params: json!({"runId": 1, "ok": false}),
+                        },
+                    });
+                    return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
+                }
+                accepted = accept_kernel(&listener, &token) => {
+                    match accepted {
+                        Ok(stream) => break stream,
+                        Err(error) => {
+                            session.terminate().await;
+                            return Err(format!("Could not accept debug kernel connection: {error}"));
+                        }
+                    }
+                }
+                maybe_dap = dap_events.recv() => {
+                    match maybe_dap {
+                        Some(message) => {
+                            let name = message.get("event").and_then(Value::as_str);
+                            if matches!(name, Some("terminated" | "exited")) {
+                                session.terminate().await;
+                                return Err("C# debug kernel exited before connecting.".into());
+                            }
+                            extra_events.push(message);
+                        }
+                        None => {
+                            session.terminate().await;
+                            return Err("Debug adapter exited before the C# kernel connected.".into());
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(connect_deadline) => {
+                    session.terminate().await;
+                    return Err("Timed out waiting for the C# debug kernel to connect.".into());
+                }
+            }
+        };
+        drop(listener);
+
+        let (tcp_read, mut tcp_write) = stream.into_split();
+        let mut kernel_lines = BufReader::new(tcp_read).lines();
+        let params = prepared_inputs.into_params(
+            source,
+            kernel_path.as_deref(),
+            kernel_source_path.as_deref(),
+            self.eager_dumps,
+            None,
+            None,
+        );
+        let run_request = format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "run", "params": params})
+        );
+        if let Err(error) = tcp_write.write_all(run_request.as_bytes()).await {
+            session.terminate().await;
+            return Err(format!("Could not send script to debug kernel: {error}"));
+        }
+        if let Err(error) = tcp_write.flush().await {
+            session.terminate().await;
+            return Err(format!("Could not flush debug kernel request: {error}"));
+        }
+
+        let mut stopped = false;
+        let run_outcome: Result<RunResult, String> = async {
+            for message in extra_events {
+                if handle_dap_event(&session, message, emit, &mut stop_rx).await {
+                    stopped = true;
+                    return Ok(RunResult {
+                        ok: false,
+                        stopped: true,
+                        cache_cleared: false,
+                    });
+                }
+            }
+            let mut dap_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = closed.changed() => {
+                        return Err("Script was closed".into());
+                    }
+                    _ = stop_rx.changed() => {
+                        stopped = true;
+                        return Ok(RunResult {
+                            ok: false,
+                            stopped: true,
+                            cache_cleared: false,
+                        });
+                    }
+                    maybe_dap = dap_events.recv(), if dap_open => {
+                        match maybe_dap {
+                            Some(message) => {
+                                if handle_dap_event(&session, message, emit, &mut stop_rx).await {
+                                    stopped = true;
+                                    return Ok(RunResult {
+                                        ok: false,
+                                        stopped: true,
+                                        cache_cleared: false,
+                                    });
+                                }
+                            }
+                            None => dap_open = false,
+                        }
+                    }
+                    line_result = kernel_lines.next_line() => {
+                        let line = match line_result {
+                            Ok(Some(line)) => line,
+                            Ok(None) => return Err("Debug kernel exited before finishing.".into()),
+                            Err(error) => return Err(format!("Could not read debug kernel output: {error}")),
+                        };
+                        let message: Value = serde_json::from_str(&line)
+                            .map_err(|error| format!("Invalid kernel message: {error}"))?;
+                        if message["jsonrpc"] != "2.0" {
+                            return Err("Invalid kernel protocol version".into());
+                        }
+                        if message.get("id").is_some() {
+                            if message["id"] != 1 {
+                                return Err("Unexpected kernel response id".into());
+                            }
+                            if message["error"]["code"] == -32603 {
+                                let text = message["error"]["message"]
+                                    .as_str()
+                                    .unwrap_or("Kernel run failed");
+                                emit(DebugEvent::Kernel {
+                                    event: KernelEvent {
+                                        method: "stream".into(),
+                                        params: json!({"runId": 1, "stream": "stderr", "text": format!("{text}\n")}),
+                                    },
+                                });
+                                emit(DebugEvent::Kernel {
+                                    event: KernelEvent {
+                                        method: "run_finished".into(),
+                                        params: json!({"runId": 1, "ok": false}),
+                                    },
+                                });
+                                return Ok(RunResult {
+                                    ok: false,
+                                    stopped: false,
+                                    cache_cleared: false,
+                                });
+                            }
+                            let value = response_result(&message, 1).map_err(CallError::message)?;
+                            let result: RunResult =
+                                serde_json::from_value(value).map_err(|error| error.to_string())?;
+                            return Ok(result);
+                        }
+                        if message["params"]["runId"] != 1 {
+                            return Err("Unexpected kernel notification run id".into());
+                        }
+                        let event: KernelEvent = serde_json::from_value(message)
+                            .map_err(|error| format!("Invalid kernel notification: {error}"))?;
+                        emit(DebugEvent::Kernel { event });
+                    }
+                }
+            }
+        }
+        .await;
+
+        drop(dap_events);
+        if stopped || run_outcome.is_err() {
+            drop(tcp_write);
+            drop(kernel_lines);
+            session.terminate().await;
+            if stopped {
+                emit(DebugEvent::Kernel {
+                    event: KernelEvent {
+                        method: "run_finished".into(),
+                        params: json!({"runId": 1, "ok": false}),
+                    },
+                });
+            }
+            drop(prepared.files);
+            drop(scratch_dir);
+        } else {
+            // Clear breakpoints so post-run lazy property evaluation or table
+            // paging on this retained kernel cannot pause inside a getter.
+            let _ = session.set_breakpoints(&[]).await;
+            guard.debug_kernel = Some(DebugKernel {
+                transport: Some(DebugTransport {
+                    input: tcp_write,
+                    output: kernel_lines,
+                }),
+                next_id: 1,
+                session: Some(session),
+                _files: prepared.files,
+                _scratch_dir: scratch_dir,
+            });
+        }
+        run_outcome
+    }
+
+    /// Resume a paused debug session for `script_id`.
+    pub async fn debug_continue(
+        &self,
+        script_id: &str,
+        thread_id: Option<i64>,
+    ) -> Result<(), String> {
+        let session = self.active_debug_session(script_id).await?;
+        session.continue_execution(thread_id).await
+    }
+
+    /// Update line breakpoints on an active debug session (queued while starting;
+    /// no-op if not debugging).
+    pub async fn debug_set_breakpoints(
+        &self,
+        script_id: &str,
+        lines: &[u32],
+    ) -> Result<(), String> {
+        let active = self.lock_debug_sessions().get(script_id).cloned();
+        let Some(active) = active else {
+            return Ok(());
+        };
+        active.breakpoints.update(lines).await
+    }
+
+    /// Forward an arbitrary DAP request to the active debug adapter for `script_id`.
+    pub async fn debug_dap_request(
+        &self,
+        script_id: &str,
+        command: &str,
+        arguments: Option<Value>,
+    ) -> Result<Value, String> {
+        let session = self.active_debug_session(script_id).await?;
+        session.request(command, arguments).await
+    }
+
+    async fn active_debug_session(&self, script_id: &str) -> Result<Arc<dap::DapSession>, String> {
+        let active = self
+            .lock_debug_sessions()
+            .get(script_id)
+            .cloned()
+            .ok_or_else(|| "No active debug session for this script.".to_owned())?;
+        active
+            .breakpoints
+            .session()
+            .await
+            .ok_or_else(|| "The debug session is still starting.".to_owned())
+    }
+
     pub async fn stop(&self, script_id: &str) {
+        let active_debug = self.lock_debug_sessions().get(script_id).cloned();
+        if let Some(debug) = active_debug {
+            debug.stop.send_replace(true);
+            drop(debug.done.lock().await);
+        }
         let slot = self.kernels.lock().await.get(script_id).cloned();
         if let Some(slot) = slot {
             // New subscribers see the current version as already consumed.
@@ -856,9 +1723,14 @@ impl Supervisor {
     }
 
     pub async fn reset(&self, script_id: &str) -> Result<(), String> {
+        let active_debug = self.lock_debug_sessions().get(script_id).cloned();
+        if let Some(debug) = active_debug {
+            debug.stop.send_replace(true);
+            drop(debug.done.lock().await);
+        }
         let slots = self.kernels.lock().await;
         let cache = self.rust_cache_path_if_initialized(script_id);
-        let retired = match slots.get(script_id).cloned() {
+        let (retired, old_debug) = match slots.get(script_id).cloned() {
             Some(slot) => {
                 drop(slots);
                 slot.stop.send_modify(|version| *version += 1);
@@ -866,26 +1738,40 @@ impl Supervisor {
                 if *slot.closed.borrow() {
                     return Err("Script was closed".into());
                 }
+                let old_debug = guard.debug_kernel.take();
                 *guard = SlotState::default();
-                rust::retire_cache(cache.as_deref())?
+                (rust::retire_cache(cache.as_deref())?, old_debug)
             }
             None => {
                 // Exclude registration of a new run until its old cache has
                 // been moved out of the way, without creating an idle slot.
                 let retired = rust::retire_cache(cache.as_deref())?;
                 drop(slots);
-                retired
+                (retired, None)
             }
         };
+        if let Some(debug_kernel) = old_debug {
+            debug_kernel.shutdown().await;
+        }
         rust::remove_retired_cache(retired).await
     }
 
     pub async fn close(&self, script_id: &str) {
+        let active_debug = self.lock_debug_sessions().get(script_id).cloned();
+        if let Some(debug) = active_debug {
+            debug.stop.send_replace(true);
+            drop(debug.done.lock().await);
+        }
         let slot = self.kernels.lock().await.get(script_id).cloned();
         let mut retired = None;
+        let mut old_debug = None;
         if let Some(slot) = slot {
             slot.closed.send_replace(true);
-            *slot.state.lock().await = SlotState::default();
+            {
+                let mut guard = slot.state.lock().await;
+                old_debug = guard.debug_kernel.take();
+                *guard = SlotState::default();
+            }
             let mut slots = self.kernels.lock().await;
             if slots
                 .get(script_id)
@@ -895,6 +1781,9 @@ impl Supervisor {
                 retired = rust::retire_cache(cache.as_deref()).unwrap_or_default();
                 slots.remove(script_id);
             }
+        }
+        if let Some(debug_kernel) = old_debug {
+            debug_kernel.shutdown().await;
         }
         self.shadow_projects.close(script_id).await;
         // Cache maintenance should never prevent closing a script.
@@ -985,34 +1874,75 @@ impl Supervisor {
         if *closed.borrow() {
             return Err(unavailable());
         }
-        if let Some(dumps) = &mut guard.rust_dumps {
-            return dumps.request(method, &params);
-        }
-        let outcome = {
-            let kernel = guard.kernel.as_mut().ok_or_else(unavailable)?;
-            // Getters and iterators can execute arbitrary script code. On
-            // cancellation/timeout, discard the process and its partial response.
-            tokio::select! {
-                biased;
-                _ = closed.changed() => Err(CallError::Transport(unavailable())),
-                _ = stop.changed() => Err(CallError::Transport("Preview stopped; the kernel and cache were cleared. Run the script again.".into())),
-                _ = tokio::time::sleep(preview_timeout) => Err(CallError::Transport("Preview timed out; the kernel and cache were cleared. Run the script again.".into())),
-                result = kernel.request(method, params) => result,
+        match guard.results_source {
+            ResultsSource::Rust => {
+                let dumps = guard.rust_dumps.as_mut().ok_or_else(unavailable)?;
+                dumps.request(method, &params)
             }
-        };
-        match outcome {
-            Ok(value) => Ok(value),
-            Err(CallError::Kernel(message)) => Err(message),
-            Err(CallError::Transport(message)) => {
-                // The kernel died or answered with garbage. Drop it so the next
-                // run starts a fresh process instead of failing once.
-                guard.kernel = None;
-                Err(message)
+            ResultsSource::Debug => {
+                // Never route debug-run handles to the warm kernel.
+                let outcome = {
+                    let debug_kernel = guard.debug_kernel.as_mut().ok_or_else(unavailable)?;
+                    tokio::select! {
+                        biased;
+                        _ = closed.changed() => Err(CallError::Transport(unavailable())),
+                        _ = stop.changed() => Err(CallError::Transport("Preview stopped. Run the script again.".into())),
+                        _ = tokio::time::sleep(preview_timeout) => Err(CallError::Transport("Preview timed out. Run the script again.".into())),
+                        result = debug_kernel.request(method, params) => result,
+                    }
+                };
+                match outcome {
+                    Ok(value) => Ok(value),
+                    Err(CallError::Kernel(message)) => Err(message),
+                    Err(CallError::Transport(message)) => {
+                        let old = guard.debug_kernel.take();
+                        drop(guard);
+                        if let Some(debug_kernel) = old {
+                            debug_kernel.terminate().await;
+                        }
+                        Err(message)
+                    }
+                }
+            }
+            ResultsSource::Warm => {
+                let outcome = {
+                    let kernel = guard.kernel.as_mut().ok_or_else(unavailable)?;
+                    // Getters and iterators can execute arbitrary script code. On
+                    // cancellation/timeout, discard the process and its partial response.
+                    tokio::select! {
+                        biased;
+                        _ = closed.changed() => Err(CallError::Transport(unavailable())),
+                        _ = stop.changed() => Err(CallError::Transport("Preview stopped; the kernel and cache were cleared. Run the script again.".into())),
+                        _ = tokio::time::sleep(preview_timeout) => Err(CallError::Transport("Preview timed out; the kernel and cache were cleared. Run the script again.".into())),
+                        result = kernel.request(method, params) => result,
+                    }
+                };
+                match outcome {
+                    Ok(value) => Ok(value),
+                    Err(CallError::Kernel(message)) => Err(message),
+                    Err(CallError::Transport(message)) => {
+                        // The kernel died or answered with garbage. Drop it so the next
+                        // run starts a fresh process instead of failing once.
+                        guard.kernel = None;
+                        Err(message)
+                    }
+                }
             }
         }
     }
 
     pub async fn shutdown(&self) {
+        let debug_sessions: Vec<_> = self
+            .lock_debug_sessions()
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
+        for session in &debug_sessions {
+            session.stop.send_replace(true);
+        }
+        for session in debug_sessions {
+            drop(session.done.lock().await);
+        }
         let slots: Vec<_> = self
             .kernels
             .lock()
@@ -1023,11 +1953,120 @@ impl Supervisor {
         for slot in &slots {
             slot.closed.send_replace(true);
         }
+        let mut retained_debug = Vec::new();
         for slot in slots {
-            *slot.state.lock().await = SlotState::default();
+            let mut guard = slot.state.lock().await;
+            if let Some(debug_kernel) = guard.debug_kernel.take() {
+                retained_debug.push(debug_kernel);
+            }
+            *guard = SlotState::default();
+        }
+        for debug_kernel in retained_debug {
+            debug_kernel.shutdown().await;
         }
         self.shadow_projects.shutdown().await;
     }
+}
+
+struct DebugTransport {
+    input: OwnedWriteHalf,
+    output: Lines<BufReader<OwnedReadHalf>>,
+}
+
+/// Retained debug kernel kept alive after a debug run finishes so lazy dump
+/// expansion, table paging, and export continue to work until the next Run or
+/// Debug in that tab, Reset, or tab close.
+struct DebugKernel {
+    transport: Option<DebugTransport>,
+    next_id: u64,
+    session: Option<Arc<dap::DapSession>>,
+    _files: Arc<TempDir>,
+    _scratch_dir: Option<TempDir>,
+}
+
+impl DebugKernel {
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, CallError> {
+        let transport = self.transport.as_mut().ok_or_else(|| {
+            CallError::Transport(
+                "That preview is no longer available. Run the script again.".into(),
+            )
+        })?;
+        self.next_id += 1;
+        jsonrpc_request(
+            &mut transport.input,
+            &mut transport.output,
+            self.next_id,
+            method,
+            params,
+        )
+        .await
+    }
+
+    async fn shutdown(mut self) {
+        self.transport = None;
+        if let Some(session) = self.session.take() {
+            session.shutdown_graceful().await;
+        }
+    }
+
+    async fn terminate(mut self) {
+        self.transport = None;
+        if let Some(session) = self.session.take() {
+            session.terminate().await;
+        }
+    }
+}
+
+impl Drop for DebugKernel {
+    fn drop(&mut self) {
+        self.transport = None;
+        if let Some(session) = self.session.take() {
+            session.terminate_sync();
+        }
+    }
+}
+
+async fn jsonrpc_request<W, R>(
+    input: &mut W,
+    output: &mut Lines<BufReader<R>>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value, CallError>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let mut request = serde_json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+    )
+    .map_err(|e| CallError::Transport(e.to_string()))?;
+    request.push(b'\n');
+    input
+        .write_all(&request)
+        .await
+        .map_err(|e| CallError::Transport(format!("Could not send request to kernel: {e}")))?;
+    input
+        .flush()
+        .await
+        .map_err(|e| CallError::Transport(format!("Could not flush request to kernel: {e}")))?;
+    let line = output
+        .next_line()
+        .await
+        .map_err(|e| CallError::Transport(format!("Could not read kernel output: {e}")))?
+        .ok_or_else(|| {
+            CallError::Transport(
+                "Kernel exited before finishing. Run again to start a fresh kernel.".to_owned(),
+            )
+        })?;
+    let message: Value = serde_json::from_str(&line)
+        .map_err(|e| CallError::Transport(format!("Invalid kernel message: {e}")))?;
+    if message.get("id").is_some() {
+        return response_result(&message, id);
+    }
+    Err(CallError::Transport(
+        "Unexpected kernel notification while waiting for a preview".into(),
+    ))
 }
 
 struct Kernel {
@@ -1159,27 +2198,14 @@ impl Kernel {
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, CallError> {
         self.next_id += 1;
-        let id = self.next_id;
-        let mut request = serde_json::to_vec(
-            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        jsonrpc_request(
+            &mut self.input,
+            &mut self.output,
+            self.next_id,
+            method,
+            params,
         )
-        .map_err(|e| CallError::Transport(e.to_string()))?;
-        request.push(b'\n');
-        self.input
-            .write_all(&request)
-            .await
-            .map_err(|e| CallError::Transport(format!("Could not send request to kernel: {e}")))?;
-        self.input
-            .flush()
-            .await
-            .map_err(|e| CallError::Transport(format!("Could not flush request to kernel: {e}")))?;
-        let message = self.next_message().await?;
-        if message.get("id").is_some() {
-            return response_result(&message, id);
-        }
-        Err(CallError::Transport(
-            "Unexpected kernel notification while waiting for a preview".into(),
-        ))
+        .await
     }
 
     async fn next_message(&mut self) -> Result<Value, CallError> {
@@ -1754,5 +2780,22 @@ mod tests {
         assert!(paths.contains(&PathBuf::from("/opt/homebrew/bin")));
         assert!(paths.contains(&PathBuf::from("/usr/local/bin")));
         assert!(!uv_search_dirs(None, None, false).contains(&PathBuf::from("/opt/homebrew/bin")));
+    }
+
+    #[test]
+    fn canonical_script_path_handles_existing_and_unsaved_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("saved.cs");
+        std::fs::write(&existing, "1.Dump();").unwrap();
+        let expected_dir = strip_windows_verbatim(std::fs::canonicalize(dir.path()).unwrap());
+        assert_eq!(
+            canonical_script_path(&existing).unwrap(),
+            expected_dir.join("saved.cs")
+        );
+        let unsaved = dir.path().join("nested").join("script.cs");
+        assert_eq!(
+            canonical_script_path(&unsaved).unwrap(),
+            expected_dir.join("nested").join("script.cs")
+        );
     }
 }

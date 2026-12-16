@@ -7,6 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
+  Bug,
   Check,
   CircleAlert,
   CircleCheck,
@@ -45,7 +46,9 @@ import { uniqueId, type DiagnosticsSummary } from "./lsp";
 import {
   appendOutputBatch,
   collectDumpUpdates,
+  toggleBreakpointLine,
   type CompileDiagnostic,
+  type DebugEvent,
   type DumpNode,
   type KernelEvent,
   type Output,
@@ -146,6 +149,14 @@ type Script = {
   /** How long the last finished run took, measured from the click. */
   elapsed?: number;
   compilation?: { source: string; diagnostics: CompileDiagnostic[] };
+  /** Breakpoint lines kept in memory only while the tab is open (D79). */
+  breakpoints: number[];
+  debug?: {
+    state: "starting" | "running" | "paused";
+    pausedLine: number | null;
+    threadId: number | null;
+    continuing?: boolean;
+  };
 };
 function intelligenceLabel(summary: DiagnosticsSummary): string {
   if (summary.message) return summary.message;
@@ -248,6 +259,7 @@ const newScript = (
   version: 0,
   updates: {},
   tablePages: {},
+  breakpoints: [],
 });
 
 const EMPTY_DIAGNOSTICS: CompileDiagnostic[] = [];
@@ -707,6 +719,188 @@ export default function App() {
     }
   }
 
+  function toggleBreakpoint(scriptId: string, line: number) {
+    const target = scriptsRef.current.find((item) => item.id === scriptId);
+    if (!target || scriptLanguage(target) !== "csharp") return;
+    const next = toggleBreakpointLine(target.breakpoints, line);
+    update(scriptId, (item) => ({
+      ...item,
+      breakpoints: next,
+    }));
+    if (target.debug) {
+      void invoke("debug_set_breakpoints", {
+        scriptId,
+        lines: next,
+      }).catch(() => {});
+    }
+  }
+
+  async function debugScript(script: Script) {
+    if (
+      installingToolchain.current ||
+      running.current.has(script.id) ||
+      script.controlling
+    )
+      return;
+    if (scriptLanguage(script) !== "csharp") return;
+    running.current.add(script.id);
+    const version = (generation.current.get(script.id) ?? 0) + 1;
+    generation.current.set(script.id, version);
+    cancelFrame(script.id);
+    const started = performance.now();
+    update(script.id, (item) => ({
+      ...item,
+      output: [],
+      running: true,
+      status: "Debugging…",
+      missingToolchain: undefined,
+      version,
+      updates: {},
+      tablePages: {},
+      compilation: undefined,
+      error: undefined,
+      elapsed: undefined,
+      debug: {
+        state: "starting",
+        pausedLine: null,
+        threadId: null,
+      },
+    }));
+    const pending: KernelEvent[] = [];
+    const flush = () => {
+      cancelFrame(script.id);
+      const batch = pending.splice(0);
+      if (generation.current.get(script.id) === version && batch.length) {
+        const updates = collectDumpUpdates(batch);
+        update(script.id, (item) => ({
+          ...item,
+          output: appendOutputBatch(item.output, batch),
+          updates: Object.keys(updates).length
+            ? { ...item.updates, ...updates }
+            : item.updates,
+        }));
+      }
+    };
+    const onEvent = new Channel<DebugEvent>();
+    onEvent.onmessage = (event) => {
+      if (generation.current.get(script.id) !== version) return;
+      if (event.kind === "kernel") {
+        const kernelEvent = event.event;
+        if (kernelEvent.method === "run_finished") return;
+        if (kernelEvent.method === "diagnostics") {
+          update(script.id, (item) => ({
+            ...item,
+            compilation: {
+              source: script.source,
+              diagnostics: kernelEvent.params.diagnostics,
+            },
+          }));
+          return;
+        }
+        pending.push(kernelEvent);
+        if (!frames.current.has(script.id)) {
+          frames.current.set(script.id, requestAnimationFrame(flush));
+        }
+        return;
+      }
+      if (event.kind === "paused") {
+        flush();
+        update(script.id, (item) => ({
+          ...item,
+          status: event.line ? `Paused · Line ${event.line}` : "Paused",
+          debug: {
+            state: "paused",
+            pausedLine: event.line,
+            threadId: event.threadId,
+            continuing: false,
+          },
+        }));
+        return;
+      }
+      if (event.kind === "continued") {
+        update(script.id, (item) => ({
+          ...item,
+          status: "Debugging…",
+          debug: {
+            state: "running",
+            pausedLine: null,
+            threadId: null,
+            continuing: false,
+          },
+        }));
+      }
+    };
+    try {
+      const result = await invoke<{
+        ok: boolean;
+        stopped?: boolean;
+        cacheCleared?: boolean;
+      }>("debug_script", {
+        scriptId: script.id,
+        source: script.source,
+        language: "csharp",
+        path: script.path ?? null,
+        breakpoints: script.breakpoints,
+        onEvent,
+      });
+      update(script.id, (item) => ({
+        ...item,
+        status: result.cacheCleared
+          ? "Stopped · cache cleared"
+          : result.stopped
+            ? "Stopped"
+            : result.ok
+              ? "Finished"
+              : "Script error",
+      }));
+    } catch (error) {
+      const message = String(error);
+      update(script.id, (item) => ({
+        ...item,
+        status: "Could not debug",
+        error: message,
+        missingToolchain: missingToolchainFor(message),
+      }));
+    } finally {
+      flush();
+      running.current.delete(script.id);
+      const elapsed = performance.now() - started;
+      update(script.id, (item) =>
+        item.version === version
+          ? { ...item, running: false, debug: undefined, elapsed }
+          : { ...item, running: false, debug: undefined },
+      );
+    }
+  }
+
+  async function continueDebug(script: Script) {
+    if (
+      !script.debug ||
+      script.debug.state !== "paused" ||
+      script.debug.continuing ||
+      script.controlling
+    )
+      return;
+    const threadId = script.debug.threadId;
+    update(script.id, (item) =>
+      item.debug
+        ? { ...item, debug: { ...item.debug, continuing: true } }
+        : item,
+    );
+    try {
+      await invoke("debug_continue", {
+        scriptId: script.id,
+        threadId,
+      });
+    } catch (error) {
+      update(script.id, (item) => ({
+        ...item,
+        error: String(error),
+        debug: item.debug ? { ...item.debug, continuing: false } : undefined,
+      }));
+    }
+  }
+
   async function runSqlScript(script: Script) {
     running.current.add(script.id);
     const version = (generation.current.get(script.id) ?? 0) + 1;
@@ -1098,6 +1292,7 @@ export default function App() {
         version: 0,
         updates: {},
         tablePages: {},
+        breakpoints: [],
       };
       scriptsRef.current = [...scriptsRef.current, script];
       setScripts((all) =>
@@ -1141,6 +1336,7 @@ export default function App() {
       version: 0,
       updates: {},
       tablePages: {},
+      breakpoints: [],
     };
     scriptsRef.current = [...scriptsRef.current, script];
     setScripts((all) => [...all, script]);
@@ -1272,6 +1468,19 @@ export default function App() {
   runActive.current = () => {
     void runScript(active);
   };
+  const debugOrContinueActive = useRef(() => {});
+  debugOrContinueActive.current = () => {
+    if (active.debug?.state === "paused") {
+      void continueDebug(active);
+    } else if (
+      scriptLanguage(active) === "csharp" &&
+      !active.running &&
+      !active.controlling &&
+      installProgress === null
+    ) {
+      void debugScript(active);
+    }
+  };
   const saveActive = useRef(() => {});
   saveActive.current = () => {
     void saveScript(active);
@@ -1306,6 +1515,19 @@ export default function App() {
     connectionsOpen || secretsOpen || rustBuildCacheOpen || Boolean(pendingCrash);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "F5" &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        if (!modalOpen) {
+          event.preventDefault();
+          if (!event.repeat) debugOrContinueActive.current();
+        }
+        return;
+      }
       if (!event.metaKey && !event.ctrlKey) return;
       const key = event.key.toLowerCase();
       if (key === "s") {
@@ -1365,8 +1587,11 @@ export default function App() {
         ? "Could not copy results to the clipboard"
         : "Copy results";
   const diagnostics = intelligenceLabel(intelligence);
+  const debuggable = language === "csharp";
   const runDisabled =
     !runnable || active.running || active.controlling || installProgress !== null;
+  const debugDisabled =
+    !debuggable || active.running || active.controlling || installProgress !== null;
   const sidebarToggleLabel = sidebarCollapsed ? "Show sidebar" : "Hide sidebar";
 
   return (
@@ -1419,7 +1644,13 @@ export default function App() {
                     <span className="dirty-dot" aria-hidden="true" />
                   )}
                   {script.running && (
-                    <span className="tab-running"> · running</span>
+                    <span className="tab-running">
+                      {script.debug?.state === "paused"
+                        ? " · paused"
+                        : script.debug
+                          ? " · debugging"
+                          : " · running"}
+                    </span>
                   )}
                 </button>
                 {scripts.length > 1 && (
@@ -1460,6 +1691,39 @@ export default function App() {
             <RotateCcw size={15} strokeWidth={1.75} aria-hidden="true" />
             <span>Reset</span>
           </button>
+          {active.debug ? (
+            <button
+              type="button"
+              className={`control-button debug-continue-button ${active.debug.state === "paused" ? "is-paused" : ""}`}
+              disabled={
+                active.debug.state !== "paused" ||
+                active.debug.continuing ||
+                active.controlling
+              }
+              title="Continue debugging (F5)"
+              onClick={() => void continueDebug(active)}
+            >
+              <Play size={13} strokeWidth={2} fill="currentColor" aria-hidden="true" />
+              <span>Continue</span>
+              <kbd aria-hidden="true">F5</kbd>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="control-button debug-button"
+              disabled={debugDisabled}
+              title={
+                debuggable
+                  ? "Debug script (F5)"
+                  : "Debugging is currently available for C# scripts"
+              }
+              onClick={() => void debugScript(active)}
+            >
+              <Bug size={14} strokeWidth={1.85} aria-hidden="true" />
+              <span>Debug</span>
+              <kbd aria-hidden="true">F5</kbd>
+            </button>
+          )}
           {active.running ? (
             <button
               type="button"
@@ -1619,6 +1883,24 @@ export default function App() {
                   </span>
                 </>
               )}
+              {active.debug && (
+                <>
+                  <span className="vsep" aria-hidden="true" />
+                  <span
+                    className={`context-item context-pill debug-state-pill ${active.debug.state === "paused" ? "is-paused" : ""}`}
+                    role="status"
+                  >
+                    <Bug size={13} strokeWidth={1.85} aria-hidden="true" />
+                    <b>
+                      {active.debug.state === "paused"
+                        ? active.debug.pausedLine
+                          ? `Paused on line ${active.debug.pausedLine}`
+                          : "Paused"
+                        : "Debugging…"}
+                    </b>
+                  </span>
+                </>
+              )}
               <div className="context-actions">
                 {language === "rust" && (
                   <button
@@ -1657,6 +1939,8 @@ export default function App() {
                 language={language}
                 path={active.path}
                 compileDiagnostics={compileDiagnostics}
+                breakpoints={active.breakpoints}
+                pausedLine={active.debug?.pausedLine ?? null}
                 toolchainVersion={toolchainVersion}
                 sqlSchema={schemaState.schema}
                 dataRevision={schemaRevision}
@@ -1671,6 +1955,8 @@ export default function App() {
                   }))
                 }
                 onRun={() => runActive.current()}
+                onDebug={() => debugOrContinueActive.current()}
+                onToggleBreakpoint={(line) => toggleBreakpoint(active.id, line)}
                 onMount={(instance) => {
                   editor.current = instance;
                 }}

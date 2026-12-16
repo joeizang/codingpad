@@ -10,7 +10,7 @@ import "monaco-editor/languages/definitions/typescript/register.js";
 import "monaco-editor/languages/definitions/rust/register.js";
 import { scriptLanguageDetails } from "./scriptLanguages";
 import { createSqlCompletions } from "./sqlCompletions";
-import { EDITOR_OPTIONS } from "./editorOptions";
+import { editorOptionsForLanguage } from "./editorOptions";
 import type { ConnectionSchema } from "./schema";
 import type { CompileDiagnostic } from "./protocol";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
@@ -82,18 +82,23 @@ type Props = {
   language?: string;
   path?: string;
   compileDiagnostics?: CompileDiagnostic[];
+  breakpoints?: number[];
+  pausedLine?: number | null;
   toolchainVersion?: number;
   sqlSchema?: ConnectionSchema;
   dataRevision?: number;
   source: string;
   onChange: (source: string) => void;
   onRun: () => void;
+  onDebug?: () => void;
+  onToggleBreakpoint?: (line: number) => void;
   onMount?: (editor: EditorHandle) => void;
   onCursor?: (line: number, column: number) => void;
   onDiagnostics?: (summary: DiagnosticsSummary) => void;
 };
 
 const EMPTY_DIAGNOSTICS: CompileDiagnostic[] = [];
+const EMPTY_BREAKPOINTS: number[] = [];
 
 const COMPLETION_TRIGGERS = [".", "'", '"', "/", "`", "@", "<"];
 
@@ -196,18 +201,32 @@ export default function CodeEditor({
   language = "python",
   path,
   compileDiagnostics = EMPTY_DIAGNOSTICS,
+  breakpoints = EMPTY_BREAKPOINTS,
+  pausedLine = null,
   toolchainVersion = 0,
   sqlSchema,
   dataRevision = 0,
   source,
   onChange,
   onRun,
+  onDebug,
+  onToggleBreakpoint,
   onMount,
   onCursor,
   onDiagnostics,
 }: Props) {
   const onCursorRef = useRef(onCursor);
   onCursorRef.current = onCursor;
+  const onDebugRef = useRef(onDebug);
+  onDebugRef.current = onDebug;
+  const onToggleBreakpointRef = useRef(onToggleBreakpoint);
+  onToggleBreakpointRef.current = onToggleBreakpoint;
+  const breakpointsRef = useRef(breakpoints);
+  breakpointsRef.current = breakpoints;
+  const pausedLineRef = useRef(pausedLine);
+  pausedLineRef.current = pausedLine;
+  const debugDecorations = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const editorOptions = useMemo(() => editorOptionsForLanguage(language), [language]);
   const completeSql = useMemo(() => createSqlCompletions(sqlSchema), [sqlSchema]);
   const completeSqlRef = useRef(completeSql);
   completeSqlRef.current = completeSql;
@@ -358,6 +377,51 @@ export default function CodeEditor({
   useEffect(() => {
     if (language === "csharp" || language === "rust") applyCompileDiagnostics();
   }, [language, compileDiagnostics]);
+
+  const applyDebugDecorations = () => {
+    const currentEditor = editorRef.current;
+    if (!currentEditor) return;
+    const decorations: monaco.editor.IModelDeltaDecoration[] = [];
+    const lines = language === "csharp" ? breakpointsRef.current : EMPTY_BREAKPOINTS;
+    const breakpointSet = new Set(lines);
+    const paused = language === "csharp" ? pausedLineRef.current : null;
+    for (const line of lines) {
+      if (line < 1 || line === paused) continue;
+      decorations.push({
+        range: new monaco.Range(line, 1, line, 1),
+        options: {
+          isWholeLine: false,
+          glyphMarginClassName: "debug-breakpoint-glyph",
+          glyphMarginHoverMessage: { value: "Breakpoint (click to remove)" },
+        },
+      });
+    }
+    if (paused !== null && paused !== undefined && paused >= 1) {
+      decorations.push({
+        range: new monaco.Range(paused, 1, paused, 1),
+        options: {
+          isWholeLine: true,
+          className: "debug-paused-line",
+          glyphMarginClassName: breakpointSet.has(paused)
+            ? "debug-breakpoint-glyph debug-paused-glyph"
+            : "debug-paused-glyph",
+          glyphMarginHoverMessage: { value: `Paused on line ${paused}` },
+        },
+      });
+    }
+    if (debugDecorations.current) {
+      debugDecorations.current.set(decorations);
+    } else if (typeof currentEditor.createDecorationsCollection === "function") {
+      debugDecorations.current = currentEditor.createDecorationsCollection(decorations);
+    }
+  };
+
+  useEffect(() => {
+    applyDebugDecorations();
+    if (language === "csharp" && pausedLine !== null && pausedLine !== undefined && pausedLine >= 1) {
+      editorRef.current?.revealLineInCenter?.(pausedLine);
+    }
+  }, [language, breakpoints, pausedLine]);
 
   useEffect(() => {
     if (!interactive || language !== "typescript") {
@@ -548,6 +612,22 @@ export default function CodeEditor({
           }));
         };
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, onRun);
+        if (monaco.KeyCode?.F5 !== undefined) {
+          editor.addCommand(monaco.KeyCode.F5, () => onDebugRef.current?.());
+        }
+        debugDecorations.current = null;
+        applyDebugDecorations();
+        const mouseDown = editor.onMouseDown?.((event) => {
+          if (language !== "csharp") return;
+          const glyphTarget = monaco.editor.MouseTargetType?.GUTTER_GLYPH_MARGIN;
+          if (
+            glyphTarget !== undefined &&
+            event.target.type === glyphTarget &&
+            event.target.position?.lineNumber
+          ) {
+            onToggleBreakpointRef.current?.(event.target.position.lineNumber);
+          }
+        });
         const suggest = editor.addAction({
           id: "codingpad.triggerSuggest",
           label: "Trigger Suggestions",
@@ -555,7 +635,13 @@ export default function CodeEditor({
           keybindingContext: "editorTextFocus",
           run: (editor) => editor.trigger("keyboard", "editor.action.triggerSuggest", {}),
         });
-        cleanup.current = () => suggest.dispose();
+        const disposeBase = () => {
+          suggest.dispose();
+          mouseDown?.dispose();
+          debugDecorations.current?.clear();
+          debugDecorations.current = null;
+        };
+        cleanup.current = disposeBase;
         if (language === "sql") {
           const completion = monaco.languages.registerCompletionItemProvider("sql", {
             triggerCharacters: ["."],
@@ -580,7 +666,7 @@ export default function CodeEditor({
             },
           });
           cleanup.current = () => {
-            suggest.dispose();
+            disposeBase();
             completion.dispose();
           };
         }
@@ -727,7 +813,7 @@ export default function CodeEditor({
         });
 
         cleanup.current = () => {
-          suggest.dispose();
+          disposeBase();
           change.dispose();
           completion.dispose();
           hover.dispose();
@@ -735,7 +821,7 @@ export default function CodeEditor({
         onMount?.(editor);
         reportReady();
       }}
-      options={EDITOR_OPTIONS}
+      options={editorOptions}
     />
   );
 }

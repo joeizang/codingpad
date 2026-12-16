@@ -91,7 +91,7 @@
 ## Open
 
 - **What 1.0 means** ([#140](https://github.com/joeizang/codingpad/issues/140)): where the switch to ty (D26), bundled Chromium (D7), code signing (D30) and M8 (Scratchpad tools) fall relative to 1.0.
-- **C# debugging on Apple-silicon Macs**: netcoredbg has no official build for them, so the macOS installer either leaves C# debugging out or builds netcoredbg from source (D71, D80).
+- **C# debugging on Intel Macs**: netcoredbg 3.2.0 (2026-06-25) ships official builds for Apple-silicon macOS, Linux and Windows but dropped Intel macOS, whose last official build is 3.1.3. The Intel DMG either pins 3.1.3, builds 3.2.0 from source, or leaves C# debugging out (D71, D80).
 - **TypeScript debugging inside a worker**: each run uses a fresh worker in the warm kernel (D5). Whether Bun's inspector can debug code there decides how M12 runs a debug session.
 
 The design interviews up to the debugging session (D76–D82, 2026-12-16) are otherwise settled.

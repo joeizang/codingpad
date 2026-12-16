@@ -351,6 +351,33 @@ kbd {
   border-color: rgba(234, 193, 131, 0.45);
   color: var(--warn);
 }
+.debug-step-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.debug-step-button {
+  height: 34px;
+  padding: 0 9px;
+  border-radius: 7px;
+  gap: 5px;
+}
+.debug-step-button kbd {
+  font-weight: 600;
+  font-size: 10.5px;
+  line-height: 1.3;
+  border: 1px solid var(--rule-strong);
+  border-radius: 4px;
+  padding: 1px 4px;
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.04);
+}
+.debug-step-button:not(:disabled) svg {
+  color: var(--text-2);
+}
+.debug-step-button:hover:not(:disabled) svg {
+  color: var(--text);
+}
 .debug-state-pill {
   color: var(--text-2);
 }
@@ -399,6 +426,25 @@ kbd {
   border-top: 5px solid transparent;
   border-bottom: 5px solid transparent;
   border-left: 8px solid var(--warn);
+}
+.monaco-editor .debug-frame-line {
+  background: rgba(141, 200, 255, 0.14);
+  box-shadow: inset 2px 0 0 var(--lang-py);
+}
+.monaco-editor .debug-frame-glyph {
+  position: relative;
+}
+.monaco-editor .debug-frame-glyph::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 0;
+  transform: translate(-35%, -50%);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 7px solid var(--lang-py);
 }
 .update-notice {
   display: flex;
@@ -1133,12 +1179,221 @@ kbd {
   flex-direction: column;
   background: var(--ink);
 }
+.editor-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
 .editor {
   flex: 1;
   min-width: 0;
   min-height: 0;
   position: relative;
   background: var(--ink);
+}
+.debug-side-panel {
+  width: clamp(220px, 28%, 320px);
+  flex: 0 0 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--chrome);
+  border-left: 1px solid var(--rule);
+  overflow: hidden;
+  font-size: 12.5px;
+}
+.debug-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--raised);
+  flex-shrink: 0;
+}
+.debug-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.debug-panel-title svg {
+  color: var(--lang-cs);
+  flex-shrink: 0;
+}
+.debug-panel-status {
+  font: 550 11.5px var(--mono);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.debug-panel-status.is-paused {
+  color: var(--warn);
+}
+.debug-panel-sections {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.debug-section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-bottom: 1px solid var(--rule-soft);
+}
+.debug-section:last-child {
+  border-bottom: 0;
+}
+.debug-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 6px 12px;
+  flex-shrink: 0;
+}
+.debug-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--muted);
+  min-width: 0;
+}
+.debug-section-title svg {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.debug-section-count {
+  font: 600 10.5px var(--mono);
+  color: var(--muted);
+  background: var(--raised);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 16px;
+}
+.debug-external-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--rule);
+  background: var(--ink);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.debug-external-toggle:hover {
+  color: var(--text-2);
+  border-color: var(--rule-strong);
+  background: var(--hover);
+}
+.debug-external-toggle.is-active {
+  color: var(--text);
+  border-color: var(--rule-strong);
+  background: var(--raised);
+}
+.debug-section-body {
+  padding: 2px 8px 10px;
+  min-width: 0;
+}
+.debug-empty {
+  margin: 0;
+  padding: 6px 6px;
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.call-stack-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.call-stack-item {
+  min-width: 0;
+}
+.call-stack-frame {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  text-align: left;
+  font: 500 12px/1.35 var(--mono);
+  min-width: 0;
+}
+.call-stack-frame.is-script {
+  color: var(--text-2);
+}
+.call-stack-frame.is-script:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.call-stack-frame.is-selected {
+  background: var(--selected);
+  color: var(--text);
+  box-shadow: inset 2px 0 0 var(--sage);
+}
+.call-stack-frame.is-top.is-selected {
+  background: rgba(234, 193, 131, 0.14);
+  box-shadow: inset 2px 0 0 var(--warn);
+}
+.call-stack-frame.is-external {
+  color: var(--faint);
+  opacity: 0.72;
+  cursor: default;
+  font-style: italic;
+}
+.call-stack-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.call-stack-line {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.call-stack-frame.is-selected .call-stack-line {
+  color: var(--text-2);
+}
+.call-stack-frame.is-top.is-selected .call-stack-line {
+  color: var(--warn);
+}
+.call-stack-meta {
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--faint);
 }
 .splitter {
   flex: 0 0 7px;
@@ -1605,8 +1860,25 @@ summary {
     width: auto;
     padding: 0 10px;
   }
-  .run-button kbd {
+  .run-button kbd,
+  .debug-button kbd,
+  .debug-continue-button kbd,
+  .debug-step-button kbd {
     display: none;
+  }
+  .debug-side-panel {
+    width: clamp(190px, 32%, 260px);
+  }
+}
+@media (max-width: 640px) {
+  .editor-body.has-debug-panel {
+    flex-direction: column;
+  }
+  .debug-side-panel {
+    width: 100%;
+    max-height: 44%;
+    border-left: 0;
+    border-top: 1px solid var(--rule);
   }
 }
 @media (prefers-reduced-motion: reduce) {

@@ -393,6 +393,33 @@ async fn debug_continue(
 }
 
 #[tauri::command]
+async fn debug_step_over(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    thread_id: Option<i64>,
+) -> Result<(), String> {
+    supervisor.debug_step_over(&script_id, thread_id).await
+}
+
+#[tauri::command]
+async fn debug_step_into(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    thread_id: Option<i64>,
+) -> Result<(), String> {
+    supervisor.debug_step_into(&script_id, thread_id).await
+}
+
+#[tauri::command]
+async fn debug_step_out(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    thread_id: Option<i64>,
+) -> Result<(), String> {
+    supervisor.debug_step_out(&script_id, thread_id).await
+}
+
+#[tauri::command]
 async fn debug_set_breakpoints(
     supervisor: State<'_, Supervisor>,
     script_id: String,
@@ -801,6 +828,9 @@ fn main() {
             run_script,
             debug_script,
             debug_continue,
+            debug_step_over,
+            debug_step_into,
+            debug_step_out,
             debug_set_breakpoints,
             debug_dap_request,
             stop_script,

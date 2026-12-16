@@ -84,6 +84,7 @@ type Props = {
   compileDiagnostics?: CompileDiagnostic[];
   breakpoints?: number[];
   pausedLine?: number | null;
+  inspectedLine?: number | null;
   toolchainVersion?: number;
   sqlSchema?: ConnectionSchema;
   dataRevision?: number;
@@ -203,6 +204,7 @@ export default function CodeEditor({
   compileDiagnostics = EMPTY_DIAGNOSTICS,
   breakpoints = EMPTY_BREAKPOINTS,
   pausedLine = null,
+  inspectedLine = null,
   toolchainVersion = 0,
   sqlSchema,
   dataRevision = 0,
@@ -225,6 +227,8 @@ export default function CodeEditor({
   breakpointsRef.current = breakpoints;
   const pausedLineRef = useRef(pausedLine);
   pausedLineRef.current = pausedLine;
+  const inspectedLineRef = useRef(inspectedLine);
+  inspectedLineRef.current = inspectedLine;
   const debugDecorations = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const editorOptions = useMemo(() => editorOptionsForLanguage(language), [language]);
   const completeSql = useMemo(() => createSqlCompletions(sqlSchema), [sqlSchema]);
@@ -385,8 +389,16 @@ export default function CodeEditor({
     const lines = language === "csharp" ? breakpointsRef.current : EMPTY_BREAKPOINTS;
     const breakpointSet = new Set(lines);
     const paused = language === "csharp" ? pausedLineRef.current : null;
+    const inspected =
+      language === "csharp" &&
+      inspectedLineRef.current !== null &&
+      inspectedLineRef.current !== undefined &&
+      inspectedLineRef.current >= 1 &&
+      inspectedLineRef.current !== paused
+        ? inspectedLineRef.current
+        : null;
     for (const line of lines) {
-      if (line < 1 || line === paused) continue;
+      if (line < 1 || line === paused || line === inspected) continue;
       decorations.push({
         range: new monaco.Range(line, 1, line, 1),
         options: {
@@ -409,6 +421,19 @@ export default function CodeEditor({
         },
       });
     }
+    if (inspected !== null) {
+      decorations.push({
+        range: new monaco.Range(inspected, 1, inspected, 1),
+        options: {
+          isWholeLine: true,
+          className: "debug-frame-line",
+          glyphMarginClassName: breakpointSet.has(inspected)
+            ? "debug-breakpoint-glyph debug-frame-glyph"
+            : "debug-frame-glyph",
+          glyphMarginHoverMessage: { value: `Call stack frame on line ${inspected}` },
+        },
+      });
+    }
     if (debugDecorations.current) {
       debugDecorations.current.set(decorations);
     } else if (typeof currentEditor.createDecorationsCollection === "function") {
@@ -418,10 +443,19 @@ export default function CodeEditor({
 
   useEffect(() => {
     applyDebugDecorations();
+  }, [language, breakpoints, pausedLine, inspectedLine]);
+
+  useEffect(() => {
     if (language === "csharp" && pausedLine !== null && pausedLine !== undefined && pausedLine >= 1) {
       editorRef.current?.revealLineInCenter?.(pausedLine);
     }
-  }, [language, breakpoints, pausedLine]);
+  }, [language, pausedLine]);
+
+  useEffect(() => {
+    if (language === "csharp" && inspectedLine !== null && inspectedLine !== undefined && inspectedLine >= 1) {
+      editorRef.current?.revealLineInCenter?.(inspectedLine);
+    }
+  }, [language, inspectedLine]);
 
   useEffect(() => {
     if (!interactive || language !== "typescript") {

@@ -165,9 +165,94 @@ pub(super) fn debug_launch(
                 "CODINGPAD_KERNEL_TOKEN": token_hex,
             },
             "stopAtEntry": false,
-            "justMyCode": false,
+            "justMyCode": true,
         }),
+        format_script_frame_name: Some(format_csharp_frame_name),
     }
+}
+
+/// Clean Roslyn compiler-generated names for C# script frames so top-level
+/// statements, local functions, async state machines, and lambdas are readable
+/// in the call stack.
+pub(crate) fn format_csharp_frame_name(raw: &str) -> String {
+    let params = raw
+        .rfind('(')
+        .filter(|_| raw.ends_with(')'))
+        .map(|start| &raw[start..])
+        .unwrap_or("()");
+
+    // Local functions (sync or async): e.g.
+    // `Program.<<Main>$>g__Add|0_0()` -> `Add()`
+    // `Program.<<<Main>$>g__ComputeAsync|0_1>d.MoveNext()` -> `ComputeAsync()`
+    // `Helper.<Outer>g__Inner|1_0()` -> `Helper.Inner()`
+    if let Some(local_pos) = raw.find(">g__") {
+        let after = &raw[local_pos + 4..];
+        let local_end = after.find(['|', '>', '(']).unwrap_or(after.len());
+        let local_name = &after[..local_end];
+        if !local_name.is_empty() {
+            let prefix = raw[..local_pos]
+                .split(".<")
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('.');
+            let is_async = raw.ends_with(".MoveNext()");
+            let display_params = if is_async { "()" } else { params };
+            if prefix.is_empty() || prefix == "Program" {
+                return format!("{local_name}{display_params}");
+            }
+            return format!("{prefix}.{local_name}{display_params}");
+        }
+    }
+
+    // Lambdas / anonymous methods: e.g.
+    // `Program.<>c.<<Main>$>b__0_0()` -> `<lambda>`
+    // `Helper.<>c.<Outer>b__1_0()` -> `Helper.Outer <lambda>`
+    if let Some(lambda_pos) = raw.find(">b__") {
+        if raw.contains("<Main>$") {
+            return "<lambda>".to_owned();
+        }
+        let before = &raw[..lambda_pos];
+        if let Some(open) = before.rfind('<') {
+            let enclosing = &before[open + 1..];
+            let prefix = raw[..open]
+                .split(".<>")
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('.');
+            if !enclosing.is_empty() {
+                if prefix.is_empty() || prefix == "Program" {
+                    return format!("{enclosing} <lambda>");
+                }
+                return format!("{prefix}.{enclosing} <lambda>");
+            }
+        }
+        return "<lambda>".to_owned();
+    }
+
+    // Top-level statements (sync or async): e.g.
+    // `Program.<Main>$()` or `Program.<<Main>$>d__0.MoveNext()`
+    if raw.contains("<Main>$") {
+        return "<top-level>".to_owned();
+    }
+
+    // Async state machine on a script type: `Helper.<ComputeAsync>d__2.MoveNext()` -> `Helper.ComputeAsync()`
+    if let Some(before_move_next) = raw.strip_suffix(".MoveNext()") {
+        if let Some(d_pos) = before_move_next.rfind(">d__") {
+            let before = &before_move_next[..d_pos];
+            if let Some(open) = before.rfind('<') {
+                let method = &before[open + 1..];
+                let prefix = before[..open].trim_end_matches('.');
+                if !method.is_empty() {
+                    if prefix.is_empty() || prefix == "Program" {
+                        return format!("{method}()");
+                    }
+                    return format!("{prefix}.{method}()");
+                }
+            }
+        }
+    }
+
+    raw.to_owned()
 }
 
 async fn prepare(executable: PathBuf) -> Result<Installation, String> {
@@ -261,6 +346,58 @@ mod tests {
             super::resolve_netcoredbg_from(Some(&override_exe), &[root.path().to_path_buf()], None)
                 .unwrap(),
             override_exe
+        );
+    }
+
+    #[test]
+    fn format_csharp_frame_name_cleans_compiler_generated_script_frames() {
+        assert_eq!(
+            super::format_csharp_frame_name("Program.<Main>$()"),
+            "<top-level>"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Program.<<Main>$>d__0.MoveNext()"),
+            "<top-level>"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Program.<<Main>$>g__Add|0_0()"),
+            "Add()"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Program.<<<Main>$>g__ComputeAsync|0_1>d.MoveNext()"),
+            "ComputeAsync()"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Program.<>c.<<Main>$>b__0_0()"),
+            "<lambda>"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Program.<>c__DisplayClass0_0.<<Main>$>b__0()"),
+            "<lambda>"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Helper.<ComputeAsync>d__2.MoveNext()"),
+            "Helper.ComputeAsync()"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Helper.<Outer>g__Inner|1_0()"),
+            "Helper.Inner()"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Helper.<>c.<Outer>b__1_0()"),
+            "Helper.Outer <lambda>"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Helper.Add()"),
+            "Helper.Add()"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Helper.Log__Add()"),
+            "Helper.Log__Add()"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("debug__log()"),
+            "debug__log()"
         );
     }
 }

@@ -44,12 +44,14 @@ vi.mock("./CodeEditor", () => ({
     compileDiagnostics,
     breakpoints,
     pausedLine,
+    inspectedLine,
     onToggleBreakpoint,
   }: {
     toolchainVersion?: number;
     compileDiagnostics?: { message: string }[];
     breakpoints?: number[];
     pausedLine?: number | null;
+    inspectedLine?: number | null;
     onToggleBreakpoint?: (line: number) => void;
     source: string;
     onChange: (source: string) => void;
@@ -63,6 +65,7 @@ vi.mock("./CodeEditor", () => ({
       <span data-testid="compiler-diagnostics">{compileDiagnostics?.map((d) => d.message).join(";")}</span>
       <span data-testid="editor-breakpoints">{(breakpoints ?? []).join(",")}</span>
       <span data-testid="editor-paused-line">{pausedLine ?? ""}</span>
+      <span data-testid="editor-inspected-line">{inspectedLine ?? ""}</span>
       {onToggleBreakpoint && (
         <>
           <button
@@ -2365,4 +2368,226 @@ test("missing C# debugger shows a clear message without crashing", async () => {
   const alert = await screen.findByRole("alert");
   expect(alert).toHaveTextContent(/C# debugger not found/);
   expect(screen.getByRole("button", { name: /^Debug/ })).toBeEnabled();
+});
+
+test("debug stepping buttons, F10/F11/Shift+F11 shortcuts, side panel lifecycle, and call stack frame click", async () => {
+  let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
+  let resolveDebug: ((value: { ok: boolean }) => void) | undefined;
+
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_script") {
+      debugChannel = args?.onEvent as { onmessage: (event: DebugEvent) => void };
+      return await new Promise<{ ok: boolean }>((resolve) => {
+        resolveDebug = resolve;
+      });
+    }
+    return undefined;
+  });
+
+  render(<App />);
+  createScript("C#");
+
+  // Before debugging: side panel and step buttons are hidden; F10/F11/Shift+F11 do nothing.
+  expect(screen.queryByRole("complementary", { name: "Debugger" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Step over" })).not.toBeInTheDocument();
+  fireEvent.keyDown(window, { key: "F10" });
+  fireEvent.keyDown(window, { key: "F11" });
+  fireEvent.keyDown(window, { key: "F11", shiftKey: true });
+  expect(invoke).not.toHaveBeenCalledWith("debug_step_over", expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith("debug_step_into", expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith("debug_step_out", expect.anything());
+
+  // Start debugging: side panel appears right away (starting) and Results stays visible.
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("debug_script", expect.anything()),
+  );
+  const debugPanel = screen.getByRole("complementary", { name: "Debugger" });
+  expect(debugPanel).toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "Results" })).toBeInTheDocument();
+
+  // While starting/running (not paused), step buttons are rendered but disabled and shortcuts do nothing.
+  const stepOver = screen.getByRole("button", { name: "Step over" });
+  const stepInto = screen.getByRole("button", { name: "Step into" });
+  const stepOut = screen.getByRole("button", { name: "Step out" });
+  expect(stepOver).toBeDisabled();
+  expect(stepInto).toBeDisabled();
+  expect(stepOut).toBeDisabled();
+  fireEvent.keyDown(window, { key: "F10" });
+  expect(invoke).not.toHaveBeenCalledWith("debug_step_over", expect.anything());
+
+  // Pause inside a local function called from top-level with external frames present.
+  const pauseEvent: DebugEvent = {
+    kind: "paused",
+    threadId: 11,
+    line: 9,
+    source: "script.cs",
+    reason: "step",
+    frames: [
+      { id: 1, name: "Add()", line: 9, column: 5, source: "script.cs", script: true },
+      { id: 2, name: "<top-level>", line: 2, column: 1, source: "script.cs", script: true },
+    ],
+    allFrames: [
+      { id: 1, name: "Add()", line: 9, column: 5, source: "script.cs", script: true },
+      { id: 2, name: "<top-level>", line: 2, column: 1, source: "script.cs", script: true },
+      { id: 3, name: "Program.Execute()", line: 295, column: 1, source: "Program.cs", script: false },
+    ],
+  };
+  act(() => {
+    debugChannel?.onmessage(pauseEvent);
+  });
+
+  // Step buttons enable when paused; call stack shows only script frames by default.
+  expect(stepOver).toBeEnabled();
+  expect(stepInto).toBeEnabled();
+  expect(stepOut).toBeEnabled();
+  expect(within(debugPanel).getByRole("button", { name: /Add\(\)/ })).toBeInTheDocument();
+  expect(within(debugPanel).getByRole("button", { name: /<top-level>/ })).toBeInTheDocument();
+  expect(within(debugPanel).queryByText("Program.Execute()")).not.toBeInTheDocument();
+
+  // Clicking a caller script frame highlights its line WITHOUT changing the paused line.
+  expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("9");
+  expect(screen.getByTestId("editor-inspected-line")).toHaveTextContent("");
+  fireEvent.click(within(debugPanel).getByRole("button", { name: /<top-level>/ }));
+  expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("9");
+  expect(screen.getByTestId("editor-inspected-line")).toHaveTextContent("2");
+  expect(screen.getByText("Paused on line 9")).toBeInTheDocument();
+
+  // Clicking the top frame clears the separate inspected highlight.
+  fireEvent.click(within(debugPanel).getByRole("button", { name: /Add\(\)/ }));
+  expect(screen.getByTestId("editor-inspected-line")).toHaveTextContent("");
+
+  // Switching to another tab that is not paused hides the side panel and prevents F10 from stepping the background tab.
+  fireEvent.click(screen.getByRole("button", { name: /^Scratch 1\.py$/ }));
+  expect(screen.queryByRole("complementary", { name: "Debugger" })).not.toBeInTheDocument();
+  fireEvent.keyDown(window, { key: "F10" });
+  expect(invoke).not.toHaveBeenCalledWith("debug_step_over", expect.anything());
+
+  // Switch back to the paused C# tab.
+  fireEvent.click(screen.getByRole("button", { name: /^Scratch 2\.cs/ }));
+  expect(screen.getByRole("complementary", { name: "Debugger" })).toBeInTheDocument();
+
+  // F10 on the focused paused tab invokes debug_step_over, prevents browser default, and stops propagation before Monaco.
+  const childSpy = vi.fn();
+  const editorText = screen.getByLabelText("Code");
+  editorText.addEventListener("keydown", childSpy);
+  const f10Event = new KeyboardEvent("keydown", {
+    key: "F10",
+    bubbles: true,
+    cancelable: true,
+  });
+  editorText.dispatchEvent(f10Event);
+  expect(f10Event.defaultPrevented).toBe(true);
+  expect(childSpy).not.toHaveBeenCalled();
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith(
+      "debug_step_over",
+      expect.objectContaining({ threadId: 11 }),
+    ),
+  );
+  editorText.removeEventListener("keydown", childSpy);
+
+  // Pause again -> F11 invokes debug_step_into.
+  act(() => {
+    debugChannel?.onmessage({ ...pauseEvent, line: 10 });
+  });
+  fireEvent.keyDown(window, { key: "F11" });
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith(
+      "debug_step_into",
+      expect.objectContaining({ threadId: 11 }),
+    ),
+  );
+
+  // Pause again -> Shift+F11 invokes debug_step_out.
+  act(() => {
+    debugChannel?.onmessage({ ...pauseEvent, line: 2 });
+  });
+  fireEvent.keyDown(window, { key: "F11", shiftKey: true });
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith(
+      "debug_step_out",
+      expect.objectContaining({ threadId: 11 }),
+    ),
+  );
+
+  // Pause again -> clicking the buttons works too.
+  act(() => {
+    debugChannel?.onmessage({ ...pauseEvent, line: 3 });
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Step over" }));
+  await waitFor(() =>
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "debug_step_over"),
+    ).toHaveLength(2),
+  );
+
+  // Ending the debug session hides the side panel and step buttons.
+  await act(async () => {
+    resolveDebug?.({ ok: true });
+    await Promise.resolve();
+  });
+  expect(screen.queryByRole("complementary", { name: "Debugger" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Step over" })).not.toBeInTheDocument();
+});
+
+test("F10 does nothing while the New Script menu is open", async () => {
+  let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
+  let resolveDebug: ((value: { ok: boolean }) => void) | undefined;
+
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_script") {
+      debugChannel = args?.onEvent as { onmessage: (event: DebugEvent) => void };
+      return await new Promise<{ ok: boolean }>((resolve) => {
+        resolveDebug = resolve;
+      });
+    }
+    return undefined;
+  });
+
+  render(<App />);
+  createScript("C#");
+
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("debug_script", expect.anything()),
+  );
+
+  act(() => {
+    debugChannel?.onmessage({
+      kind: "paused",
+      threadId: 11,
+      line: 4,
+      source: "script.cs",
+      reason: "breakpoint",
+      frames: [{ id: 1, name: "<top-level>", line: 4, column: 1, source: "script.cs", script: true }],
+      allFrames: [{ id: 1, name: "<top-level>", line: 4, column: 1, source: "script.cs", script: true }],
+    });
+  });
+
+  // Open the New Script menu dialog while paused.
+  const nav = screen.getByRole("navigation", { name: "Open scripts" });
+  fireEvent.click(within(nav).getByRole("button", { name: "New script" }));
+  const dialog = screen.getByRole("dialog", { name: "New script" });
+  expect(dialog).toBeInTheDocument();
+
+  // F10 must not step while the New Script dialog is open.
+  fireEvent.keyDown(window, { key: "F10" });
+  expect(invoke).not.toHaveBeenCalledWith("debug_step_over", expect.anything());
+
+  // Closing the dialog restores F10 stepping.
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: "New script" })).not.toBeInTheDocument();
+  fireEvent.keyDown(window, { key: "F10" });
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith(
+      "debug_step_over",
+      expect.objectContaining({ threadId: 11 }),
+    ),
+  );
+
+  await act(async () => {
+    resolveDebug?.({ ok: true });
+    await Promise.resolve();
+  });
 });

@@ -23,7 +23,7 @@ mod typescript;
 pub mod updates;
 
 pub use csharp::resolve_netcoredbg;
-pub use dap::DebugEvent;
+pub use dap::{DebugEvent, DebugStackFrame};
 
 use packages::Packages;
 use secrets::{SecretSnapshot, SecretStore};
@@ -244,24 +244,35 @@ async fn handle_dap_event(
                     .and_then(Value::as_str)
                     .unwrap_or("pause")
                     .to_owned();
-                session.set_paused_thread(Some(thread_id)).await;
-                let location = tokio::select! {
+                let outcome = tokio::select! {
                     biased;
                     _ = stop.changed() => return true,
-                    location = session.resolve_paused_location(thread_id) => location,
+                    outcome = session.handle_stopped(thread_id, reason) => outcome,
                 };
-                emit(DebugEvent::Paused {
-                    thread_id,
-                    line: location.0,
-                    source: location.1,
-                    reason,
-                });
+                if let dap::StoppedOutcome::Paused { event, note } = outcome {
+                    if let Some(text) = note {
+                        emit(DebugEvent::Kernel {
+                            event: KernelEvent {
+                                method: "stream".into(),
+                                params: json!({
+                                    "runId": 1,
+                                    "stream": "stderr",
+                                    "text": format!("{text}\n"),
+                                }),
+                            },
+                        });
+                    }
+                    emit(event);
+                }
             }
         }
         "continued" => {
             let thread_id = body.get("threadId").and_then(Value::as_i64);
-            session.set_paused_thread(None).await;
+            session.handle_continued().await;
             emit(DebugEvent::Continued { thread_id });
+        }
+        "terminated" | "exited" => {
+            session.handle_terminated().await;
         }
         _ => {}
     }
@@ -1667,6 +1678,36 @@ impl Supervisor {
     ) -> Result<(), String> {
         let session = self.active_debug_session(script_id).await?;
         session.continue_execution(thread_id).await
+    }
+
+    /// Step over the current line in a paused debug session for `script_id`.
+    pub async fn debug_step_over(
+        &self,
+        script_id: &str,
+        thread_id: Option<i64>,
+    ) -> Result<(), String> {
+        let session = self.active_debug_session(script_id).await?;
+        session.step(dap::StepAction::Over, thread_id).await
+    }
+
+    /// Step into a call on the current line in a paused debug session for `script_id`.
+    pub async fn debug_step_into(
+        &self,
+        script_id: &str,
+        thread_id: Option<i64>,
+    ) -> Result<(), String> {
+        let session = self.active_debug_session(script_id).await?;
+        session.step(dap::StepAction::Into, thread_id).await
+    }
+
+    /// Step out of the current frame in a paused debug session for `script_id`.
+    pub async fn debug_step_out(
+        &self,
+        script_id: &str,
+        thread_id: Option<i64>,
+    ) -> Result<(), String> {
+        let session = self.active_debug_session(script_id).await?;
+        session.step(dap::StepAction::Out, thread_id).await
     }
 
     /// Update line breakpoints on an active debug session (queued while starting;

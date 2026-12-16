@@ -7,6 +7,8 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
+  ArrowDownToDot,
+  ArrowUpFromDot,
   Bug,
   Check,
   CircleAlert,
@@ -20,6 +22,7 @@ import {
   PanelLeft,
   Play,
   Plus,
+  RedoDot,
   RotateCcw,
   Save,
   Square,
@@ -36,6 +39,7 @@ import {
 import CodeEditor, { type EditorHandle } from "./CodeEditor";
 import { ConnectionsDialog, type Connection } from "./ConnectionsDialog";
 import { CrashScreen } from "./CrashScreen";
+import { DebugSidePanel } from "./DebugSidePanel";
 import { usePendingCrash } from "./crash";
 import {
   DumpTree,
@@ -49,6 +53,7 @@ import {
   toggleBreakpointLine,
   type CompileDiagnostic,
   type DebugEvent,
+  type DebugStackFrame,
   type DumpNode,
   type KernelEvent,
   type Output,
@@ -156,6 +161,10 @@ type Script = {
     pausedLine: number | null;
     threadId: number | null;
     continuing?: boolean;
+    pauseSeq: number;
+    frames: DebugStackFrame[];
+    allFrames: DebugStackFrame[];
+    selectedFrameId: number | null;
   };
 };
 function intelligenceLabel(summary: DiagnosticsSummary): string {
@@ -764,6 +773,10 @@ export default function App() {
         state: "starting",
         pausedLine: null,
         threadId: null,
+        pauseSeq: 0,
+        frames: [],
+        allFrames: [],
+        selectedFrameId: null,
       },
     }));
     const pending: KernelEvent[] = [];
@@ -805,6 +818,22 @@ export default function App() {
       }
       if (event.kind === "paused") {
         flush();
+        const frames: DebugStackFrame[] =
+          event.frames ??
+          (event.line
+            ? [
+                {
+                  id: 0,
+                  name: "<top-level>",
+                  line: event.line,
+                  column: null,
+                  source: event.source,
+                  script: true,
+                },
+              ]
+            : []);
+        const allFrames = event.allFrames ?? frames;
+        const selectedFrameId = frames[0]?.id ?? null;
         update(script.id, (item) => ({
           ...item,
           status: event.line ? `Paused · Line ${event.line}` : "Paused",
@@ -813,6 +842,10 @@ export default function App() {
             pausedLine: event.line,
             threadId: event.threadId,
             continuing: false,
+            pauseSeq: (item.debug?.pauseSeq ?? 0) + 1,
+            frames,
+            allFrames,
+            selectedFrameId,
           },
         }));
         return;
@@ -826,6 +859,10 @@ export default function App() {
             pausedLine: null,
             threadId: null,
             continuing: false,
+            pauseSeq: item.debug?.pauseSeq ?? 0,
+            frames: [],
+            allFrames: [],
+            selectedFrameId: null,
           },
         }));
       }
@@ -873,7 +910,14 @@ export default function App() {
     }
   }
 
-  async function continueDebug(script: Script) {
+  async function resumeDebug(
+    script: Script,
+    command:
+      | "debug_continue"
+      | "debug_step_over"
+      | "debug_step_into"
+      | "debug_step_out",
+  ) {
     if (
       !script.debug ||
       script.debug.state !== "paused" ||
@@ -882,22 +926,75 @@ export default function App() {
     )
       return;
     const threadId = script.debug.threadId;
+    const pauseSeq = script.debug.pauseSeq;
     update(script.id, (item) =>
       item.debug
         ? { ...item, debug: { ...item.debug, continuing: true } }
         : item,
     );
     try {
-      await invoke("debug_continue", {
+      await invoke(command, {
         scriptId: script.id,
         threadId,
       });
+      // DAP adapters such as netcoredbg may omit a `continued` event after
+      // stepping. Only transition to `running` if no newer `paused` event has
+      // already arrived while awaiting the command response.
+      update(script.id, (item) =>
+        item.debug &&
+        item.debug.pauseSeq === pauseSeq &&
+        item.debug.state === "paused"
+          ? {
+              ...item,
+              status: "Debugging…",
+              debug: {
+                ...item.debug,
+                state: "running",
+                pausedLine: null,
+                threadId: null,
+                continuing: false,
+                frames: [],
+                allFrames: [],
+                selectedFrameId: null,
+              },
+            }
+          : item,
+      );
     } catch (error) {
       update(script.id, (item) => ({
         ...item,
         error: String(error),
-        debug: item.debug ? { ...item.debug, continuing: false } : undefined,
+        debug:
+          item.debug && item.debug.pauseSeq === pauseSeq
+            ? { ...item.debug, continuing: false }
+            : item.debug,
       }));
+    }
+  }
+
+  function continueDebug(script: Script) {
+    return resumeDebug(script, "debug_continue");
+  }
+
+  function stepDebug(script: Script, action: "over" | "into" | "out") {
+    const command =
+      action === "over"
+        ? "debug_step_over"
+        : action === "into"
+          ? "debug_step_into"
+          : "debug_step_out";
+    return resumeDebug(script, command);
+  }
+
+  function selectDebugFrame(scriptId: string, frame: DebugStackFrame) {
+    if (!frame.script) return;
+    update(scriptId, (item) =>
+      item.debug && item.debug.state === "paused"
+        ? { ...item, debug: { ...item.debug, selectedFrameId: frame.id } }
+        : item,
+    );
+    if (frame.line !== null && frame.line >= 1) {
+      editor.current?.revealLineInCenter(frame.line);
     }
   }
 
@@ -1481,6 +1578,12 @@ export default function App() {
       void debugScript(active);
     }
   };
+  const stepActive = useRef<(action: "over" | "into" | "out") => void>(() => {});
+  stepActive.current = (action) => {
+    void stepDebug(active, action);
+  };
+  const isActivePaused = useRef(false);
+  isActivePaused.current = active.debug?.state === "paused" && !active.controlling;
   const saveActive = useRef(() => {});
   saveActive.current = () => {
     void saveScript(active);
@@ -1511,8 +1614,30 @@ export default function App() {
       unlisten?.();
     };
   }, []);
-  const modalOpen =
+  const blockingModalOpen =
     connectionsOpen || secretsOpen || rustBuildCacheOpen || Boolean(pendingCrash);
+  const modalOpen = blockingModalOpen || newScriptOpen;
+  useEffect(() => {
+    const onStepKeyDown = (event: KeyboardEvent) => {
+      if (modalOpen || !isActivePaused.current) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key === "F10" && !event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) stepActive.current("over");
+      } else if (event.key === "F11" && !event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) stepActive.current("into");
+      } else if (event.key === "F11" && event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) stepActive.current("out");
+      }
+    };
+    window.addEventListener("keydown", onStepKeyDown, true);
+    return () => window.removeEventListener("keydown", onStepKeyDown, true);
+  }, [modalOpen]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
@@ -1540,17 +1665,17 @@ export default function App() {
         newScriptAnchor.current = newScriptButton.current;
         setNewScriptSource("topbar");
         setNewScriptOpen(true);
-      } else if (key === "b" && !modalOpen) {
+      } else if (key === "b" && !blockingModalOpen) {
         event.preventDefault();
         if (!event.repeat) toggleSidebar();
       } else if (key === "p") {
         event.preventDefault();
-        if (!modalOpen && !event.repeat) openFindScripts();
+        if (!blockingModalOpen && !event.repeat) openFindScripts();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalOpen, openFindScripts, toggleSidebar]);
+  }, [blockingModalOpen, modalOpen, openFindScripts, toggleSidebar]);
 
   const packages = language === "python" ? scriptPackages(active.source) : [];
   const otherHeader = activeHeader
@@ -1588,6 +1713,22 @@ export default function App() {
         : "Copy results";
   const diagnostics = intelligenceLabel(intelligence);
   const debuggable = language === "csharp";
+  const debugStepDisabled =
+    !active.debug ||
+    active.debug.state !== "paused" ||
+    Boolean(active.debug.continuing) ||
+    Boolean(active.controlling);
+  const selectedDebugFrame =
+    active.debug?.state === "paused"
+      ? active.debug.frames.find(
+          (frame) => frame.id === active.debug?.selectedFrameId,
+        ) ?? null
+      : null;
+  const inspectedLine =
+    selectedDebugFrame?.line &&
+    selectedDebugFrame.line !== active.debug?.pausedLine
+      ? selectedDebugFrame.line
+      : null;
   const runDisabled =
     !runnable || active.running || active.controlling || installProgress !== null;
   const debugDisabled =
@@ -1692,21 +1833,58 @@ export default function App() {
             <span>Reset</span>
           </button>
           {active.debug ? (
-            <button
-              type="button"
-              className={`control-button debug-continue-button ${active.debug.state === "paused" ? "is-paused" : ""}`}
-              disabled={
-                active.debug.state !== "paused" ||
-                active.debug.continuing ||
-                active.controlling
-              }
-              title="Continue debugging (F5)"
-              onClick={() => void continueDebug(active)}
-            >
-              <Play size={13} strokeWidth={2} fill="currentColor" aria-hidden="true" />
-              <span>Continue</span>
-              <kbd aria-hidden="true">F5</kbd>
-            </button>
+            <>
+              <button
+                type="button"
+                className={`control-button debug-continue-button ${active.debug.state === "paused" ? "is-paused" : ""}`}
+                disabled={debugStepDisabled}
+                title="Continue debugging (F5)"
+                onClick={() => void continueDebug(active)}
+              >
+                <Play size={13} strokeWidth={2} fill="currentColor" aria-hidden="true" />
+                <span>Continue</span>
+                <kbd aria-hidden="true">F5</kbd>
+              </button>
+              <div
+                className="debug-step-group"
+                role="group"
+                aria-label="Step controls"
+              >
+                <button
+                  type="button"
+                  className="control-button debug-step-button"
+                  aria-label="Step over"
+                  disabled={debugStepDisabled}
+                  title="Step over (F10)"
+                  onClick={() => void stepDebug(active, "over")}
+                >
+                  <RedoDot size={14} strokeWidth={1.85} aria-hidden="true" />
+                  <kbd aria-hidden="true">F10</kbd>
+                </button>
+                <button
+                  type="button"
+                  className="control-button debug-step-button"
+                  aria-label="Step into"
+                  disabled={debugStepDisabled}
+                  title="Step into (F11)"
+                  onClick={() => void stepDebug(active, "into")}
+                >
+                  <ArrowDownToDot size={14} strokeWidth={1.85} aria-hidden="true" />
+                  <kbd aria-hidden="true">F11</kbd>
+                </button>
+                <button
+                  type="button"
+                  className="control-button debug-step-button"
+                  aria-label="Step out"
+                  disabled={debugStepDisabled}
+                  title="Step out (Shift+F11)"
+                  onClick={() => void stepDebug(active, "out")}
+                >
+                  <ArrowUpFromDot size={14} strokeWidth={1.85} aria-hidden="true" />
+                  <kbd aria-hidden="true">⇧F11</kbd>
+                </button>
+              </div>
+            </>
           ) : (
             <button
               type="button"
@@ -1932,35 +2110,48 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className="editor">
-              <CodeEditor
-                key={`${active.id}:${language}`}
-                id={active.id}
-                language={language}
-                path={active.path}
-                compileDiagnostics={compileDiagnostics}
-                breakpoints={active.breakpoints}
-                pausedLine={active.debug?.pausedLine ?? null}
-                toolchainVersion={toolchainVersion}
-                sqlSchema={schemaState.schema}
-                dataRevision={schemaRevision}
-                source={active.source}
-                onDiagnostics={setIntelligence}
-                onCursor={(line, column) => setCursor({ line, column })}
-                onChange={(source) =>
-                  update(active.id, (script) => ({
-                    ...script,
-                    source,
-                    dirty: true,
-                  }))
-                }
-                onRun={() => runActive.current()}
-                onDebug={() => debugOrContinueActive.current()}
-                onToggleBreakpoint={(line) => toggleBreakpoint(active.id, line)}
-                onMount={(instance) => {
-                  editor.current = instance;
-                }}
-              />
+            <div className={`editor-body ${active.debug ? "has-debug-panel" : ""}`}>
+              <div className="editor">
+                <CodeEditor
+                  key={`${active.id}:${language}`}
+                  id={active.id}
+                  language={language}
+                  path={active.path}
+                  compileDiagnostics={compileDiagnostics}
+                  breakpoints={active.breakpoints}
+                  pausedLine={active.debug?.pausedLine ?? null}
+                  inspectedLine={inspectedLine}
+                  toolchainVersion={toolchainVersion}
+                  sqlSchema={schemaState.schema}
+                  dataRevision={schemaRevision}
+                  source={active.source}
+                  onDiagnostics={setIntelligence}
+                  onCursor={(line, column) => setCursor({ line, column })}
+                  onChange={(source) =>
+                    update(active.id, (script) => ({
+                      ...script,
+                      source,
+                      dirty: true,
+                    }))
+                  }
+                  onRun={() => runActive.current()}
+                  onDebug={() => debugOrContinueActive.current()}
+                  onToggleBreakpoint={(line) => toggleBreakpoint(active.id, line)}
+                  onMount={(instance) => {
+                    editor.current = instance;
+                  }}
+                />
+              </div>
+              {active.debug && (
+                <DebugSidePanel
+                  state={active.debug.state}
+                  pausedLine={active.debug.pausedLine}
+                  frames={active.debug.frames}
+                  allFrames={active.debug.allFrames}
+                  selectedFrameId={active.debug.selectedFrameId}
+                  onSelectFrame={(frame) => selectDebugFrame(active.id, frame)}
+                />
+              )}
             </div>
           </section>
           <div

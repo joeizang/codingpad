@@ -756,6 +756,43 @@ test("C# editor enables the glyph margin, toggles breakpoints on margin click, a
   f5Call![1]();
   expect(onDebug).toHaveBeenCalledOnce();
 
+  // Inspecting a different call-stack frame highlights and reveals that line without removing the paused line.
+  editor.revealLineInCenter.mockClear();
+  view.rerender(
+    <CodeEditor
+      id="cs-debug"
+      language="csharp"
+      source={"var a = 1;\nvar b = 2;\nvar c = 3;\n"}
+      breakpoints={[2, 4]}
+      pausedLine={2}
+      inspectedLine={3}
+      onChange={vi.fn()}
+      onRun={vi.fn()}
+      onDebug={onDebug}
+      onToggleBreakpoint={onToggleBreakpoint}
+    />,
+  );
+  expect(editor.revealLineInCenter).toHaveBeenCalledWith(3);
+  expect(getDecorations()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        range: expect.objectContaining({ startLineNumber: 2 }),
+        options: expect.objectContaining({
+          isWholeLine: true,
+          className: "debug-paused-line",
+        }),
+      }),
+      expect.objectContaining({
+        range: expect.objectContaining({ startLineNumber: 3 }),
+        options: expect.objectContaining({
+          isWholeLine: true,
+          className: "debug-frame-line",
+          glyphMarginClassName: "debug-frame-glyph",
+        }),
+      }),
+    ]),
+  );
+
   view.unmount();
 });
 

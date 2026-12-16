@@ -90,6 +90,15 @@ export type KernelEvent =
     }
   | { method: "run_finished"; params: { runId: number; ok: boolean } };
 
+export type DebugStackFrame = {
+  id: number;
+  name: string;
+  line: number | null;
+  column: number | null;
+  source: string | null;
+  script: boolean;
+};
+
 export type DebugEvent =
   | { kind: "kernel"; event: KernelEvent }
   | {
@@ -98,6 +107,8 @@ export type DebugEvent =
       line: number | null;
       source: string | null;
       reason: string;
+      frames?: DebugStackFrame[];
+      allFrames?: DebugStackFrame[];
     }
   | { kind: "continued"; threadId: number | null }
   | { kind: "dap"; event: string; body: unknown };

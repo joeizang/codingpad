@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 
-export const MAX_TEXT = 10_000;
+import { MAX_TEXT } from "./dumpString.ts";
 
 export function inspectValue(value: unknown) {
   return inspect(value, {

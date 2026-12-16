@@ -159,7 +159,7 @@ function pausedPanel(generation = INITIAL_GENERATION, selectedFrameId = 10) {
   );
 }
 
-test("renders locals in the dump tree and loads only the selected range of a large list", async () => {
+test("shows the list total and reaches the last item in two range expansions", async () => {
   invoke.mockImplementation(async (command, args) => {
     if (command === "debug_scopes") return [localsScope];
     if (args.reference === 1) return [
@@ -173,12 +173,13 @@ test("renders locals in the dump tree and loads only the selected range of a lar
       },
     ];
     if (args.reference === 2) return [
-      { name: "_size", value: "100023", variablesReference: 0 },
+      { name: "_size", value: "100000", variablesReference: 0 },
       { name: "_items", value: "{int[131072]}", variablesReference: 3, namedVariables: 131072 },
     ];
-    if (args.reference === 3) return [
-      { name: "[100022]", value: "100022", type: "int", variablesReference: 0 },
-    ];
+    if (args.reference === 3) return Array.from({ length: args.count }, (_, offset) => {
+      const index = args.start + offset;
+      return { name: `[${index}]`, value: String(index), type: "int", variablesReference: 0 };
+    });
     throw new Error(`Unexpected request ${command}`);
   });
   render(pausedPanel());
@@ -186,17 +187,137 @@ test("renders locals in the dump tree and loads only the selected range of a lar
   expect(invoke).toHaveBeenCalledTimes(2);
 
   fireEvent.click(variableRow("big").getByRole("button", { name: "Expand" }));
-  await variablesPanel().findByText("[100000..100022]");
+  expect(await variablesPanel().findByText("(100 of 100000)")).toBeInTheDocument();
+  fireEvent.click(variableRow("[99000..99999]").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("(10 of 1000)")).toBeInTheDocument();
+  await variablesPanel().findByText("[99900..99999]");
   expect(invoke).toHaveBeenCalledTimes(3);
-  fireEvent.click(variableRow("[100000..100022]").getByRole("button", { name: "Expand" }));
-  expect(await variablesPanel().findByText("100022")).toHaveClass("value-primitive");
+  fireEvent.click(variableRow("[99900..99999]").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("99999")).toHaveClass("value-primitive");
   expect(invoke).toHaveBeenLastCalledWith("debug_variables", {
     scriptId: SCRIPT_ID,
     generation: INITIAL_GENERATION,
     reference: 3,
-    start: 100000,
-    count: 23,
+    start: 99900,
+    count: 100,
   });
+});
+
+test("caps long strings at the dump limit and displays the original length", async () => {
+  const text = "x".repeat(1_000_000);
+  invoke.mockImplementation(async (command) => command === "debug_scopes" ? [localsScope] : [
+    { name: "message", value: JSON.stringify(text), type: "string", variablesReference: 0 },
+    { name: "escaped", value: '"\\0"', type: "string", variablesReference: 0 },
+  ]);
+  render(pausedPanel());
+  const marker = await variablesPanel().findByText("(truncated, 1000000 chars)");
+  expect(marker.parentElement?.firstChild?.textContent).toBe(JSON.stringify(text.slice(0, 10_000)));
+  expect(variableRow("escaped").getByText(JSON.stringify("\0"))).toHaveClass("value-string");
+});
+
+test("renders null List and class instances as leaves despite their static members reference", async () => {
+  invoke.mockImplementation(async (command) => command === "debug_scopes" ? [localsScope] : [
+    { name: "list", value: "null", type: "System.Collections.Generic.List<int>", variablesReference: 2, namedVariables: 1 },
+    { name: "instance", value: "null", type: "DemoWithStaticField", variablesReference: 3, namedVariables: 1 },
+  ]);
+  render(pausedPanel());
+  await variablesPanel().findByText("list");
+  for (const name of ["list", "instance"]) {
+    expect(variableRow(name).getByText("None")).toHaveClass("value-null");
+    expect(variableRow(name).queryByRole("button")).not.toBeInTheDocument();
+  }
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+test("pages the backing array of a 2,000-entry Dictionary in bounded requests", async () => {
+  const dictionary = "System.Collections.Generic.Dictionary<string, int>";
+  // netcoredbg 3.2.0 reports the backing capacity as namedVariables.
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "debug_scopes") return [{ ...localsScope, namedVariables: 1 }];
+    if (args.reference === 1) return [
+      { name: "dict", value: `{${dictionary}}`, type: dictionary, variablesReference: 2, namedVariables: 28 },
+    ];
+    if (args.reference === 2) return [
+      { name: "_count", value: "2000", type: "int", variablesReference: 0 },
+      { name: "_entries", value: `{${dictionary}.Entry[2333]}`, type: `${dictionary}.Entry[]`, variablesReference: 3, namedVariables: 2333 },
+    ];
+    if (args.reference === 3 && args.start === 2300 && args.count === 33) {
+      return Array.from({ length: 33 }, (_, offset) => ({
+        name: `[${2300 + offset}]`, value: `{${dictionary}.Entry}`, variablesReference: 4 + offset,
+      }));
+    }
+    throw new Error(`Unexpected variables request ${JSON.stringify(args)}`);
+  });
+  render(pausedPanel());
+  await variablesPanel().findByText("dict");
+  fireEvent.click(variableRow("dict").getByRole("button", { name: "Expand" }));
+  await variablesPanel().findByText("_entries");
+  fireEvent.click(variableRow("_entries").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("(24 of 2333)")).toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledTimes(3);
+
+  fireEvent.click(variableRow("[2300..2332]").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("[2332]")).toBeInTheDocument();
+  expect(invoke.mock.calls.filter(([command]) => command === "debug_variables").map(([, args]) => [
+    args.reference, args.start, args.count,
+  ])).toEqual([[1, 0, 1], [2, 0, 28], [3, 2300, 33]]);
+});
+
+test.each(["_size", "_items"])("uses the generic bounded path when a List lacks %s", async (missing) => {
+  const list = "System.Collections.Generic.List<int>";
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "debug_scopes") return [{ ...localsScope, namedVariables: 1 }];
+    if (args.reference === 1) return [
+      { name: "list", value: `{${list}}`, type: list, variablesReference: 2 },
+    ];
+    if (args.reference === 2 && args.start === 0 && args.count === 100) return [
+      { name: "Count", value: "2000", type: "int", variablesReference: 0 },
+      ...[
+        { name: "_size", value: "2000", variablesReference: 0 },
+        { name: "_items", value: "{int[2048]}", variablesReference: 3, namedVariables: 2048 },
+      ].filter(({ name }) => name !== missing),
+    ];
+    throw new Error(`Unexpected variables request ${JSON.stringify(args)}`);
+  });
+  render(pausedPanel());
+  await variablesPanel().findByText("list");
+  fireEvent.click(variableRow("list").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("Count")).toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledTimes(3);
+});
+
+test("filters debugger artifacts and keeps captured fields and the collapsed static group", async () => {
+  const exception = "{System.Reflection.TargetParameterCountException}";
+  const rows = [
+    { name: "<temporary>", value: "1", variablesReference: 0 },
+    { name: "closure__DisplayClass0_0", value: "{}", variablesReference: 2 },
+    { name: "frame.<>8__locals1", value: "{}", variablesReference: 3 },
+    { name: "captured", value: "42", variablesReference: 0 },
+    { name: "Item", value: exception, variablesReference: 4 },
+    { name: "System.Collections.IList.Item", value: exception, variablesReference: 5 },
+    { name: "Item", value: "12", variablesReference: 0 },
+    { name: "Static members", type: "", value: "", variablesReference: 6, namedVariables: 2 },
+  ];
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "debug_scopes") return [{ ...localsScope, namedVariables: rows.length }];
+    if (args.reference === 1) return rows;
+    if (args.reference === 6) return [
+      { name: "Shared", value: "7", variablesReference: 0 },
+      { name: "<Shared>k__BackingField", value: "7", variablesReference: 0 },
+    ];
+    throw new Error(`Unexpected variables request ${JSON.stringify(args)}`);
+  });
+  render(pausedPanel());
+  await variablesPanel().findByText("captured");
+  expect(variableRow("captured").getByText("42")).toBeInTheDocument();
+  expect(variableRow("Item").getByText("12")).toBeInTheDocument();
+  for (const name of ["<temporary>", "closure__DisplayClass0_0", "frame.<>8__locals1", "System.Collections.IList.Item", "Shared"]) {
+    expect(variablesPanel().queryByText(name)).not.toBeInTheDocument();
+  }
+  expect(invoke).toHaveBeenCalledTimes(2);
+  fireEvent.click(variableRow("Static members").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("Shared")).toBeInTheDocument();
+  expect(variablesPanel().queryByText("<Shared>k__BackingField")).not.toBeInTheDocument();
 });
 
 test("discards a pending expansion when execution resumes and the frame id is reused", async () => {

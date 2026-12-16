@@ -437,8 +437,20 @@ and discards the previous tree and any pending replies.
 The adapter request uses `variablesReference`, a zero-based `start`, and a
 positive `count` of at most 100. netcoredbg 3.2.0 honors unfiltered paging and
 reports array elements as `namedVariables`. The Variables view groups large
-collections into lazy ranges. For `List<T>`, it pages the backing array up
-to the list's logical size, excluding spare capacity.
+collections into lazy ranges and shows their logical totals where known. A
+100,000-item collection has 1,000-item groups containing 100-item pages, and
+only opening a page requests its entries. For `List<T>`, the view uses `_size`
+and `_items` to page the backing array up to the list's logical size when both
+members are usable. Otherwise it pages the adapter's members. Dictionary,
+HashSet and LINQ iterator views show the adapter's CLR members, with the same
+bounded paging for arrays such as a Dictionary's `_entries`.
+
+A DAP value of `null` is a leaf even when the adapter supplies a reference.
+String previews use the dump tree's 10,000-character cap and truncation marker.
+When showing CLR members, the view keeps `Static members` collapsed until
+expanded, hides compiler-generated names and indexers that return
+`TargetParameterCountException`, and displays captures exposed under their
+source names.
 
 Directives are parsed before restore/compile, using a shared model intended for
 M2.4's shadow project. Invalid directives send line-based `diagnostics` and an

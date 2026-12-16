@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useLayoutEffect, useState } from "react";
+import { dumpString } from "../../../kernels/typescript/dumpString";
 import { DumpTree, type Expand } from "./DumpTree";
 import type { DumpNode } from "./protocol";
 
@@ -21,8 +22,42 @@ type Fields = Extract<DumpNode, { kind: "object" }>["fields"];
 
 const PAGE_SIZE = 100;
 
-function object(type: string, fields: Fields): Extract<DumpNode, { kind: "object" }> {
-  return { kind: "object", type, fields, truncated: false };
+function object(type: string, fields: Fields, total?: number): Extract<DumpNode, { kind: "object" }> {
+  return { kind: "object", type, fields, total, truncated: total !== undefined && fields.length < total };
+}
+
+function isVisibleVariable({ name, value }: DapVariable): boolean {
+  // netcoredbg also returns captured locals under their source names.
+  if (name.startsWith("<") || name.includes("__DisplayClass") || name.includes("<>8__locals")) {
+    return false;
+  }
+  const indexer = name === "Item" || name.endsWith(".Item");
+  return !indexer || value !== "{System.Reflection.TargetParameterCountException}";
+}
+
+const CSHARP_ESCAPES: Record<string, string> = {
+  "\\0": "\\u0000",
+  "\\a": "\\u0007",
+  "\\e": "\\u001b",
+  "\\v": "\\u000b",
+  "\\'": "'",
+};
+
+function stringNode(value: string): DumpNode {
+  if (value.startsWith('"') && value.endsWith('"')) {
+    try {
+      return dumpString(JSON.parse(value) as string);
+    } catch {
+      try {
+        // netcoredbg can use C# escapes that JSON does not recognize.
+        const escaped = value.replace(/\\./gs, (token) => CSHARP_ESCAPES[token] ?? token);
+        return dumpString(JSON.parse(escaped) as string);
+      } catch {
+        return dumpString(value.slice(1, -1));
+      }
+    }
+  }
+  return dumpString(value);
 }
 
 function variableTree(inspection: VariableInspection, signal: AbortSignal) {
@@ -47,16 +82,14 @@ function variableTree(inspection: VariableInspection, signal: AbortSignal) {
   }
 
   function variableNode(variable: DapVariable): DumpNode {
-    const { type = variable.name, value, variablesReference } = variable;
+    const { name, value, variablesReference } = variable;
+    const type = variable.type || name;
+    if (value === "null") return { kind: "null" };
+    if (type === "string") return stringNode(value);
     if (variablesReference > 0) {
-      return lazy(value, () => loadChildren(variable, type, 0, childCount(variable)));
-    }
-    if (type === "string" && value.startsWith('"')) {
-      try {
-        return { kind: "string", v: JSON.parse(value) as string };
-      } catch {
-        // C# displays escapes such as \0 that JSON does not parse.
-      }
+      return lazy(value, () => loadChildren(
+        variable, type, 0, childCount(variable), type.startsWith("System.Collections.Generic.List<"),
+      ));
     }
     return { kind: "primitive", v: value };
   }
@@ -70,7 +103,7 @@ function variableTree(inspection: VariableInspection, signal: AbortSignal) {
   function ranges(container: DapContainer, start: number, count: number): Fields {
     // Keep both the number of sibling ranges and the size of a fetched page bounded.
     let span = PAGE_SIZE;
-    while (span * PAGE_SIZE < count) span *= PAGE_SIZE;
+    while (span * PAGE_SIZE < count) span *= 10;
     const fields: Fields = [];
     const end = start + count;
     for (let offset = start; offset < end; offset += span) {
@@ -89,10 +122,11 @@ function variableTree(inspection: VariableInspection, signal: AbortSignal) {
     type: string,
     start: number,
     count: number | undefined,
+    inspectList = false,
   ): Promise<DumpNode> {
     if (count === 0 || container.variablesReference <= 0) return object(type, []);
     if (count !== undefined && count > PAGE_SIZE) {
-      return object(type, ranges(container, start, count));
+      return object(type, ranges(container, start, count), count);
     }
     const variables = await request<DapVariable[]>("debug_variables", {
       reference: container.variablesReference,
@@ -101,14 +135,16 @@ function variableTree(inspection: VariableInspection, signal: AbortSignal) {
     });
     // netcoredbg exposes List<T> as CLR members. Its backing array can have
     // spare capacity, so inspect only the logical items identified by _size.
-    if (start === 0 && type.startsWith("System.Collections.Generic.List<")) {
+    if (inspectList) {
       const items = variables.find((variable) => variable.name === "_items");
-      const sizeText = variables.find((variable) => variable.name === "_size")?.value;
-      if (items && sizeText && /^\d+$/.test(sizeText)) {
-        return loadChildren(items, type, 0, Number(sizeText));
+      const sizeText = variables.find((variable) => variable.name === "_size")?.value ?? "";
+      const size = Number(sizeText);
+      if (items && items.variablesReference > 0 && items.variablesReference !== container.variablesReference &&
+          /^\d+$/.test(sizeText) && Number.isSafeInteger(size) && size <= (childCount(items) ?? size)) {
+        return loadChildren(items, type, 0, size);
       }
     }
-    const node = object(type, variables.map((variable) => ({
+    const node = object(type, variables.filter(isVisibleVariable).map((variable) => ({
       name: variable.name,
       value: variableNode(variable),
     })));

@@ -341,7 +341,23 @@ async fn debug_script(
     on_event: Channel<DebugEvent>,
 ) -> Result<RunResult, String> {
     let language = language.unwrap_or_default();
-    let (data, data_error) = attached_data_context(sql.inner().as_ref(), &source, language).await;
+    let reservation = supervisor
+        .reserve_debug_session(&script_id, language, &breakpoints)
+        .await?;
+    let Some((data, data_error)) = reservation
+        .prepare(attached_data_context(
+            sql.inner().as_ref(),
+            &source,
+            language,
+        ))
+        .await
+    else {
+        return Ok(RunResult {
+            ok: false,
+            stopped: true,
+            cache_cleared: false,
+        });
+    };
     if let Some(error) = data_error {
         let _ = on_event.send(DebugEvent::Kernel {
             event: KernelEvent {
@@ -355,12 +371,10 @@ async fn debug_script(
         });
     }
     supervisor
-        .debug_language_at_with_data(
-            &script_id,
+        .debug_reserved_language_at_with_data(
+            reservation,
             &source,
-            language,
             path.as_deref(),
-            &breakpoints,
             data,
             |event| {
                 let _ = on_event.send(event);

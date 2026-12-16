@@ -114,7 +114,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard},
 };
 use tempfile::TempDir;
 use tokio::{
@@ -124,7 +124,7 @@ use tokio::{
         TcpListener, TcpStream,
     },
     process::{Child, ChildStdin, Command},
-    sync::{watch, Mutex, OnceCell},
+    sync::{watch, Mutex, OnceCell, OwnedMutexGuard},
 };
 
 /// Canonicalize a script path into one consistent string shared by the host,
@@ -432,7 +432,7 @@ type SharedSlot = Arc<Slot>;
 
 struct ActiveDebug {
     stop: watch::Sender<bool>,
-    done: Mutex<()>,
+    done: Arc<Mutex<()>>,
     breakpoints: Arc<dap::BreakpointState>,
 }
 
@@ -440,8 +440,70 @@ impl ActiveDebug {
     fn new(initial_breakpoints: &[u32]) -> Self {
         Self {
             stop: watch::channel(false).0,
-            done: Mutex::new(()),
+            done: Arc::new(Mutex::new(())),
             breakpoints: Arc::new(dap::BreakpointState::new(initial_breakpoints)),
+        }
+    }
+}
+
+/// Reservation for an in-flight debug session.
+///
+/// Registering the reservation before slow pre-launch work (such as data-context
+/// schema discovery) ensures breakpoint toggles arriving during preparation are
+/// queued into the session's `BreakpointState` and duplicate launches are
+/// rejected. Dropping the reservation automatically removes it from the
+/// supervisor and unblocks any waiting `stop`/`reset`/`close`/`shutdown`.
+pub struct DebugReservation {
+    sessions: Arc<StdMutex<HashMap<String, Arc<ActiveDebug>>>>,
+    script_id: String,
+    active: Arc<ActiveDebug>,
+    netcoredbg: PathBuf,
+    // Dropped after `Drop::drop` removes the map entry so waiters on `done`
+    // observe the slot as already free.
+    _done: OwnedMutexGuard<()>,
+}
+
+impl DebugReservation {
+    /// Wait until `stop`, `reset`, `close`, or `shutdown` cancels this
+    /// reserved debug session.
+    pub async fn cancelled(&self) {
+        let mut rx = self.active.stop.subscribe();
+        let _ = rx.wait_for(|&stopped| stopped).await;
+    }
+
+    /// Whether cancellation has already been requested for this reservation.
+    pub fn is_stopped(&self) -> bool {
+        *self.active.stop.borrow()
+    }
+
+    /// Run an async pre-launch step while holding this reservation, returning
+    /// `None` immediately if the session is stopped, reset, closed, or shut down.
+    pub async fn prepare<F, T>(&self, future: F) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        if self.is_stopped() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => None,
+            output = future => Some(output),
+        }
+    }
+}
+
+impl Drop for DebugReservation {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if sessions
+            .get(&self.script_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.active))
+        {
+            sessions.remove(&self.script_id);
         }
     }
 }
@@ -528,7 +590,7 @@ pub struct Supervisor {
     bun: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     kernels: Mutex<HashMap<String, SharedSlot>>,
-    debug_sessions: Mutex<HashMap<String, Arc<ActiveDebug>>>,
+    debug_sessions: Arc<StdMutex<HashMap<String, Arc<ActiveDebug>>>>,
     shadow_projects: Arc<shadow::ShadowProjects>,
     csharp: OnceCell<csharp::Installation>,
     rust_cache: OnceCell<TempDir>,
@@ -586,7 +648,7 @@ impl Supervisor {
             bun: None,
             data_dir: None,
             kernels: Mutex::new(HashMap::new()),
-            debug_sessions: Mutex::new(HashMap::new()),
+            debug_sessions: Arc::default(),
             shadow_projects: Arc::default(),
             csharp: OnceCell::new(),
             rust_cache: OnceCell::new(),
@@ -606,7 +668,7 @@ impl Supervisor {
             bun: None,
             data_dir: None,
             kernels: Mutex::new(HashMap::new()),
-            debug_sessions: Mutex::new(HashMap::new()),
+            debug_sessions: Arc::default(),
             shadow_projects: Arc::default(),
             csharp: OnceCell::new(),
             rust_cache: OnceCell::new(),
@@ -1139,6 +1201,85 @@ impl Supervisor {
         result
     }
 
+    fn lock_debug_sessions(&self) -> StdMutexGuard<'_, HashMap<String, Arc<ActiveDebug>>> {
+        self.debug_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reserve a debug session before pre-launch preparation (such as data-context
+    /// discovery) so breakpoint toggles arriving during preparation are queued
+    /// and duplicate launches are rejected immediately. Dropping the returned
+    /// guard releases the reservation on any early return, error, or cancellation.
+    pub async fn reserve_debug_session(
+        &self,
+        script_id: &str,
+        language: Language,
+        breakpoints: &[u32],
+    ) -> Result<DebugReservation, String> {
+        if script_id.is_empty() {
+            return Err("A script id is required".into());
+        }
+        if language != Language::Csharp {
+            return Err("Debugging is currently available for C# scripts.".into());
+        }
+        let netcoredbg = csharp::resolve_netcoredbg(self.data_dir.as_deref())?;
+
+        let active = Arc::new(ActiveDebug::new(breakpoints));
+        let done = Arc::clone(&active.done).lock_owned().await;
+        {
+            let mut sessions = self.lock_debug_sessions();
+            if sessions.contains_key(script_id) {
+                return Err("A debug session is already running for this script.".into());
+            }
+            sessions.insert(script_id.to_owned(), Arc::clone(&active));
+        }
+
+        Ok(DebugReservation {
+            sessions: Arc::clone(&self.debug_sessions),
+            script_id: script_id.to_owned(),
+            active,
+            netcoredbg,
+            _done: done,
+        })
+    }
+
+    /// Launch a previously reserved debug session (desktop only; C# in M9.1).
+    /// Consumes `reservation` so it is always removed when the session ends.
+    pub async fn debug_reserved_language_at_with_data(
+        &self,
+        reservation: DebugReservation,
+        source: &str,
+        path: Option<&str>,
+        data: Option<DataContextRun>,
+        mut emit: impl FnMut(DebugEvent) + Send,
+    ) -> Result<RunResult, String> {
+        if !Arc::ptr_eq(&self.debug_sessions, &reservation.sessions) {
+            return Err("Debug reservation belongs to another supervisor.".into());
+        }
+        if reservation.is_stopped() {
+            return Ok(RunResult {
+                ok: false,
+                stopped: true,
+                cache_cleared: false,
+            });
+        }
+        let slot = self.slot_for(&reservation.script_id).await;
+        let outcome = self
+            .run_csharp_debug_session(
+                &slot,
+                &reservation.active,
+                reservation.netcoredbg.clone(),
+                source,
+                path,
+                data,
+                &mut emit,
+            )
+            .await;
+        drop(reservation);
+        outcome
+    }
+
     /// Run a script under a DAP debug adapter (desktop only; C# in M9.1).
     /// Starts a fresh, disposable kernel process under the debug adapter so the
     /// warm kernel used by Run stays untouched. After the run finishes, the
@@ -1153,41 +1294,13 @@ impl Supervisor {
         path: Option<&str>,
         breakpoints: &[u32],
         data: Option<DataContextRun>,
-        mut emit: impl FnMut(DebugEvent) + Send,
+        emit: impl FnMut(DebugEvent) + Send,
     ) -> Result<RunResult, String> {
-        if script_id.is_empty() {
-            return Err("A script id is required".into());
-        }
-        if language != Language::Csharp {
-            return Err("Debugging is currently available for C# scripts.".into());
-        }
-        let netcoredbg = csharp::resolve_netcoredbg(self.data_dir.as_deref())?;
-
-        let active = Arc::new(ActiveDebug::new(breakpoints));
-        let _done = active.done.lock().await;
-        {
-            let mut sessions = self.debug_sessions.lock().await;
-            if sessions.contains_key(script_id) {
-                return Err("A debug session is already running for this script.".into());
-            }
-            sessions.insert(script_id.to_owned(), Arc::clone(&active));
-        }
-
-        let slot = self.slot_for(script_id).await;
-        let outcome = self
-            .run_csharp_debug_session(&slot, &active, netcoredbg, source, path, data, &mut emit)
-            .await;
-
-        let mut sessions = self.debug_sessions.lock().await;
-        if sessions
-            .get(script_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &active))
-        {
-            sessions.remove(script_id);
-        }
-        drop(sessions);
-
-        outcome
+        let reservation = self
+            .reserve_debug_session(script_id, language, breakpoints)
+            .await?;
+        self.debug_reserved_language_at_with_data(reservation, source, path, data, emit)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1205,6 +1318,13 @@ impl Supervisor {
         let mut stop_rx = active.stop.subscribe();
         if *closed.borrow() {
             return Err("Script was closed".into());
+        }
+        if *stop_rx.borrow() {
+            return Ok(RunResult {
+                ok: false,
+                stopped: true,
+                cache_cleared: false,
+            });
         }
 
         let prepared_inputs = {
@@ -1556,7 +1676,7 @@ impl Supervisor {
         script_id: &str,
         lines: &[u32],
     ) -> Result<(), String> {
-        let active = self.debug_sessions.lock().await.get(script_id).cloned();
+        let active = self.lock_debug_sessions().get(script_id).cloned();
         let Some(active) = active else {
             return Ok(());
         };
@@ -1576,9 +1696,7 @@ impl Supervisor {
 
     async fn active_debug_session(&self, script_id: &str) -> Result<Arc<dap::DapSession>, String> {
         let active = self
-            .debug_sessions
-            .lock()
-            .await
+            .lock_debug_sessions()
             .get(script_id)
             .cloned()
             .ok_or_else(|| "No active debug session for this script.".to_owned())?;
@@ -1590,7 +1708,7 @@ impl Supervisor {
     }
 
     pub async fn stop(&self, script_id: &str) {
-        let active_debug = self.debug_sessions.lock().await.get(script_id).cloned();
+        let active_debug = self.lock_debug_sessions().get(script_id).cloned();
         if let Some(debug) = active_debug {
             debug.stop.send_replace(true);
             drop(debug.done.lock().await);
@@ -1605,7 +1723,7 @@ impl Supervisor {
     }
 
     pub async fn reset(&self, script_id: &str) -> Result<(), String> {
-        let active_debug = self.debug_sessions.lock().await.get(script_id).cloned();
+        let active_debug = self.lock_debug_sessions().get(script_id).cloned();
         if let Some(debug) = active_debug {
             debug.stop.send_replace(true);
             drop(debug.done.lock().await);
@@ -1639,7 +1757,7 @@ impl Supervisor {
     }
 
     pub async fn close(&self, script_id: &str) {
-        let active_debug = self.debug_sessions.lock().await.get(script_id).cloned();
+        let active_debug = self.lock_debug_sessions().get(script_id).cloned();
         if let Some(debug) = active_debug {
             debug.stop.send_replace(true);
             drop(debug.done.lock().await);
@@ -1815,9 +1933,7 @@ impl Supervisor {
 
     pub async fn shutdown(&self) {
         let debug_sessions: Vec<_> = self
-            .debug_sessions
-            .lock()
-            .await
+            .lock_debug_sessions()
             .drain()
             .map(|(_, session)| session)
             .collect();

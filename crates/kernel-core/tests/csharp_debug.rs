@@ -802,3 +802,193 @@ async fn csharp_debug_matches_run_working_directory_and_script_nuget_discovery()
 
     supervisor.shutdown().await;
 }
+
+#[tokio::test]
+async fn csharp_debug_applies_breakpoints_toggled_during_reserved_preparation() {
+    if skip_without_netcoredbg(
+        "csharp_debug_applies_breakpoints_toggled_during_reserved_preparation",
+    ) {
+        return;
+    }
+
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!("var x = 20;\n", "var y = x + 22;\n", "y.Dump();\n",);
+
+    let (prep_started_tx, prep_started_rx) = tokio::sync::oneshot::channel();
+    let (prep_release_tx, prep_release_rx) = tokio::sync::oneshot::channel();
+    let (tx, mut rx) = mpsc::unbounded_channel::<DebugEvent>();
+
+    let sup = Arc::clone(&supervisor);
+    let handle = tokio::spawn(async move {
+        let reservation = sup
+            .reserve_debug_session("dbg-prelaunch", Language::Csharp, &[])
+            .await?;
+        let Some(()) = reservation
+            .prepare(async {
+                let _ = prep_started_tx.send(());
+                let _ = prep_release_rx.await;
+            })
+            .await
+        else {
+            return Ok(codingpad_kernel_core::RunResult {
+                ok: false,
+                stopped: true,
+                cache_cleared: false,
+            });
+        };
+        sup.debug_reserved_language_at_with_data(reservation, source, None, None, move |event| {
+            let _ = tx.send(event);
+        })
+        .await
+    });
+
+    // Wait until the reservation is held inside the simulated slow data-context phase.
+    timeout(Duration::from_secs(5), prep_started_rx)
+        .await
+        .expect("timed out waiting for preparation phase")
+        .unwrap();
+
+    // A duplicate launch during preparation must be refused immediately.
+    let duplicate = supervisor
+        .reserve_debug_session("dbg-prelaunch", Language::Csharp, &[])
+        .await
+        .err()
+        .expect("duplicate reservation during preparation should fail");
+    assert!(
+        duplicate.contains("already running"),
+        "unexpected duplicate error: {duplicate:?}"
+    );
+
+    // Toggle line 2 BEFORE debug_reserved_language_at_with_data is called.
+    supervisor
+        .debug_set_breakpoints("dbg-prelaunch", &[2])
+        .await
+        .expect("debug_set_breakpoints during reserved preparation should succeed");
+
+    // Let preparation finish and launch the debug session.
+    let _ = prep_release_tx.send(());
+
+    let paused_line = timeout(Duration::from_secs(30), async {
+        while let Some(event) = rx.recv().await {
+            if let DebugEvent::Paused { line, .. } = event {
+                return line;
+            }
+        }
+        None
+    })
+    .await
+    .expect("timed out waiting for breakpoint toggled during reserved preparation");
+    assert_eq!(paused_line, Some(2));
+
+    supervisor
+        .debug_continue("dbg-prelaunch", None)
+        .await
+        .expect("continue after pre-launch breakpoint failed");
+
+    let result = timeout(Duration::from_secs(30), handle)
+        .await
+        .expect("debug task timed out")
+        .expect("debug task panicked")
+        .expect("debug run returned error");
+    assert!(result.ok);
+    assert!(!result.stopped);
+
+    let mut dumps = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let DebugEvent::Kernel {
+            event: KernelEvent { method, params },
+        } = event
+        {
+            if method == "dump" {
+                dumps.push(params["node"]["v"].clone());
+            }
+        }
+    }
+    assert_eq!(dumps, vec![serde_json::json!(42)]);
+
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_reservation_clears_on_drop_and_stop_during_preparation() {
+    if skip_without_netcoredbg(
+        "csharp_debug_reservation_clears_on_drop_and_stop_during_preparation",
+    ) {
+        return;
+    }
+
+    let supervisor = Arc::new(Supervisor::default());
+
+    // 1. Early return / preparation error drops the reservation and frees the slot.
+    {
+        let _reservation = supervisor
+            .reserve_debug_session("dbg-cleanup", Language::Csharp, &[])
+            .await
+            .expect("initial reservation should succeed");
+        let duplicate = supervisor
+            .reserve_debug_session("dbg-cleanup", Language::Csharp, &[])
+            .await
+            .err()
+            .expect("duplicate reservation while guard is held should fail");
+        assert!(duplicate.contains("already running"));
+    }
+
+    // 2. Stop during a slow preparation phase cancels promptly and frees the slot.
+    let (prep_started_tx, prep_started_rx) = tokio::sync::oneshot::channel();
+    let sup = Arc::clone(&supervisor);
+    let stopped_task = tokio::spawn(async move {
+        let reservation = sup
+            .reserve_debug_session("dbg-cleanup", Language::Csharp, &[])
+            .await?;
+        let prepared = reservation
+            .prepare(async {
+                let _ = prep_started_tx.send(());
+                std::future::pending::<()>().await;
+            })
+            .await;
+        Ok::<_, String>(prepared.is_none())
+    });
+
+    timeout(Duration::from_secs(5), prep_started_rx)
+        .await
+        .expect("timed out waiting for preparation")
+        .unwrap();
+
+    timeout(Duration::from_secs(5), supervisor.stop("dbg-cleanup"))
+        .await
+        .expect("Stop during reserved preparation hung");
+
+    let cancelled = timeout(Duration::from_secs(5), stopped_task)
+        .await
+        .expect("stopped preparation task did not finish")
+        .expect("stopped preparation task panicked")
+        .expect("reservation returned error");
+    assert!(cancelled, "prepare should return None when stopped");
+
+    // 3. A subsequent Debug run on the same script_id must not be refused.
+    let mut events = Vec::new();
+    let next = timeout(
+        Duration::from_secs(30),
+        supervisor.debug_language_at_with_data(
+            "dbg-cleanup",
+            "99.Dump();\n",
+            Language::Csharp,
+            None,
+            &[],
+            None,
+            |event| events.push(event),
+        ),
+    )
+    .await
+    .expect("subsequent debug run timed out")
+    .expect("subsequent debug run should not be refused");
+    assert!(next.ok);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        DebugEvent::Kernel {
+            event: KernelEvent { method, params },
+        } if method == "dump" && params["node"]["v"] == 99
+    )));
+
+    supervisor.shutdown().await;
+}

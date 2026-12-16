@@ -268,8 +268,11 @@ async fn handle_dap_event(
         }
         "continued" => {
             let thread_id = body.get("threadId").and_then(Value::as_i64);
-            session.set_paused_thread(None).await;
+            session.handle_continued().await;
             emit(DebugEvent::Continued { thread_id });
+        }
+        "terminated" | "exited" => {
+            session.handle_terminated().await;
         }
         _ => {}
     }

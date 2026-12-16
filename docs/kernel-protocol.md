@@ -405,10 +405,15 @@ Just My Code is enforced across three layers:
    script frames remain, the supervisor pauses at the topmost script frame
    (reporting its line and source), emits a short stderr run-output note
    (`Stepped over code outside your script`), and starts the next user step
-   from that state with a `stepOut` from the actual top frame. The supervisor
-   automatically issues DAP `continue` only when `stackTrace` succeeds and no
-   script frames remain on the stack (for example stepping out of top-level
-   statements or stepping over the last line into kernel cleanup).
+   from that state with a `stepOut` from the actual top frame; if that returns
+   to the original script line and script stack depth, it completes the user's
+   requested action with one follow-up request (`next` for step over, `stepOut`
+   for step out, or `stepIn` for step into, counted against the 64-step bound)
+   and pauses wherever it lands (applying the same Just My Code handling if it
+   lands outside the script). The supervisor automatically issues DAP `continue`
+   only when `stackTrace` succeeds and no script frames remain on the stack (for
+   example stepping out of top-level statements or stepping over the last line
+   into kernel cleanup).
 
 Each `Paused` debug event includes `frames` (script-only frames for the default
 call stack view, with Roslyn compiler-generated names such as `<Main>$`,
@@ -416,6 +421,7 @@ call stack view, with Roslyn compiler-generated names such as `<Main>$`,
 for display) and `allFrames` (the full call stack including external .NET,
 package, runtime, and kernel frames, each with `id`, `name`, `line`, `column`,
 `source`, and `script`).
+
 Directives are parsed before restore/compile, using a shared model intended for
 M2.4's shadow project. Invalid directives send line-based `diagnostics` and an
 error node without executing source. NuGet restore uses the bundled client

@@ -249,8 +249,20 @@ async fn handle_dap_event(
                     _ = stop.changed() => return true,
                     outcome = session.handle_stopped(thread_id, reason) => outcome,
                 };
-                if let dap::StoppedOutcome::Paused(paused) = outcome {
-                    emit(paused);
+                if let dap::StoppedOutcome::Paused { event, note } = outcome {
+                    if let Some(text) = note {
+                        emit(DebugEvent::Kernel {
+                            event: KernelEvent {
+                                method: "stream".into(),
+                                params: json!({
+                                    "runId": 1,
+                                    "stream": "stderr",
+                                    "text": format!("{text}\n"),
+                                }),
+                            },
+                        });
+                    }
+                    emit(event);
                 }
             }
         }

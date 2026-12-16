@@ -185,8 +185,8 @@ pub(crate) fn format_csharp_frame_name(raw: &str) -> String {
     // `Program.<<Main>$>g__Add|0_0()` -> `Add()`
     // `Program.<<<Main>$>g__ComputeAsync|0_1>d.MoveNext()` -> `ComputeAsync()`
     // `Helper.<Outer>g__Inner|1_0()` -> `Helper.Inner()`
-    if let Some(local_pos) = raw.find("g__") {
-        let after = &raw[local_pos + 3..];
+    if let Some(local_pos) = raw.find(">g__") {
+        let after = &raw[local_pos + 4..];
         let local_end = after.find(['|', '>', '(']).unwrap_or(after.len());
         let local_name = &after[..local_end];
         if !local_name.is_empty() {
@@ -390,6 +390,14 @@ mod tests {
         assert_eq!(
             super::format_csharp_frame_name("Helper.Add()"),
             "Helper.Add()"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("Helper.Log__Add()"),
+            "Helper.Log__Add()"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("debug__log()"),
+            "debug__log()"
         );
     }
 }

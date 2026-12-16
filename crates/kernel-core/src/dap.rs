@@ -35,6 +35,7 @@ const DAP_DISCONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const DAP_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(800);
 const STACK_TRACE_MAX_LEVELS: u32 = 64;
 const MAX_JMC_AUTO_STEPS: u32 = 64;
+const JMC_EXTERNAL_PAUSE_NOTE: &str = "Stepped over code outside your script";
 
 /// Language-agnostic launch description for starting a DAP debug adapter.
 #[derive(Clone, Debug)]
@@ -70,8 +71,12 @@ pub(crate) enum StepAction {
 
 /// Outcome of processing a DAP `stopped` event with Just My Code filtering.
 pub(crate) enum StoppedOutcome {
-    /// Pause the UI at a frame inside the user's script.
-    Paused(DebugEvent),
+    /// Pause the UI at a frame inside the user's script (with an optional
+    /// short diagnostic note for run output).
+    Paused {
+        event: DebugEvent,
+        note: Option<&'static str>,
+    },
     /// The stop landed outside the user's script and was automatically resumed
     /// (`stepOut` back into the script, or `continue` when leaving the script).
     AutoResumed,
@@ -633,13 +638,17 @@ impl BreakpointState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct JmcState {
     auto_steps: u32,
     origin: Option<StepOrigin>,
     stepped_out_of_external: bool,
     last_external_stop: Option<ExternalStopSignature>,
     last_paused_location: Option<PausedLocation>,
+    /// Set when JMC falls back to pausing at the topmost script frame while the
+    /// actual top frame is outside the script; the next user step starts with
+    /// `stepOut` from that external top frame.
+    paused_in_external: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -819,12 +828,35 @@ impl DapSession {
         jmc.origin = None;
         jmc.stepped_out_of_external = false;
         jmc.last_external_stop = None;
+        jmc.paused_in_external = false;
         if !keep_last_location {
             jmc.last_paused_location = None;
         }
     }
 
+    async fn record_pause_location(
+        &self,
+        frame: &DebugStackFrame,
+        script_depth: usize,
+        paused_in_external: bool,
+    ) {
+        let mut jmc = self.jmc.lock().await;
+        jmc.auto_steps = 0;
+        jmc.origin = None;
+        jmc.stepped_out_of_external = false;
+        jmc.last_external_stop = None;
+        jmc.paused_in_external = paused_in_external;
+        jmc.last_paused_location = Some(PausedLocation {
+            line: frame.line,
+            column: frame.column,
+            script_depth,
+        });
+    }
+
     /// Resolve a DAP `stopped` event with Just My Code enforcement:
+    /// - If `stackTrace` fails (after one retry), pause with an unknown
+    ///   location and empty frames rather than treating it as "no script
+    ///   frames" and continuing.
     /// - If the top stack frame is in the user's script:
     ///   - If we just stepped back out of external code during a user `StepAction::Into`
     ///     and landed on the exact same line at the same script stack depth, issue one
@@ -834,18 +866,43 @@ impl DapSession {
     /// - If the top frame is outside the script while a script frame is still
     ///   on the stack (e.g., stepped into `.Dump()`, a NuGet package with PDBs, or
     ///   a generated data context), issue `stepOut` up to `MAX_JMC_AUTO_STEPS`.
+    ///   If the bound is hit, a stuck external frame repeats, or `stepOut` fails
+    ///   while script frames remain, pause at the topmost script frame with a
+    ///   short run-output note instead of silently continuing.
     /// - If no script frame remains on the stack (e.g., stepped out of top
     ///   level or over the last line into kernel code), issue `continue` so the
     ///   run finishes normally without pausing outside the script.
     pub(crate) async fn handle_stopped(&self, thread_id: i64, reason: String) -> StoppedOutcome {
-        let all_frames = match self
+        let stack_body = match self
             .client
             .stack_trace(thread_id, 0, STACK_TRACE_MAX_LEVELS)
             .await
         {
-            Ok(body) => parse_stack_frames(&body, &self.source_path, self.format_script_frame_name),
-            Err(_) => Vec::new(),
+            Ok(body) => Ok(body),
+            Err(_) => {
+                self.client
+                    .stack_trace(thread_id, 0, STACK_TRACE_MAX_LEVELS)
+                    .await
+            }
         };
+        let Ok(body) = stack_body else {
+            self.reset_jmc(false).await;
+            self.set_paused_thread(Some(thread_id)).await;
+            return StoppedOutcome::Paused {
+                event: DebugEvent::Paused {
+                    thread_id,
+                    line: None,
+                    source: None,
+                    reason,
+                    frames: Vec::new(),
+                    all_frames: Vec::new(),
+                },
+                note: None,
+            };
+        };
+
+        let all_frames =
+            parse_stack_frames(&body, &self.source_path, self.format_script_frame_name);
         let script_frames: Vec<DebugStackFrame> = all_frames
             .iter()
             .filter(|frame| frame.script)
@@ -866,17 +923,9 @@ impl DapSession {
                     jmc.auto_steps += 1;
                     jmc.stepped_out_of_external = false;
                     jmc.last_external_stop = None;
+                    jmc.paused_in_external = false;
                     true
                 } else {
-                    jmc.auto_steps = 0;
-                    jmc.origin = None;
-                    jmc.stepped_out_of_external = false;
-                    jmc.last_external_stop = None;
-                    jmc.last_paused_location = Some(PausedLocation {
-                        line: top.line,
-                        column: top.column,
-                        script_depth: script_frames.len(),
-                    });
                     false
                 }
             };
@@ -884,30 +933,23 @@ impl DapSession {
                 self.set_paused_thread(None).await;
                 return StoppedOutcome::AutoResumed;
             }
-            if should_advance_step_in {
-                let mut jmc = self.jmc.lock().await;
-                jmc.auto_steps = 0;
-                jmc.origin = None;
-                jmc.stepped_out_of_external = false;
-                jmc.last_external_stop = None;
-                jmc.last_paused_location = Some(PausedLocation {
-                    line: top.line,
-                    column: top.column,
-                    script_depth: script_frames.len(),
-                });
-            }
+            self.record_pause_location(top, script_frames.len(), false)
+                .await;
             self.set_paused_thread(Some(thread_id)).await;
-            return StoppedOutcome::Paused(DebugEvent::Paused {
-                thread_id,
-                line: top.line,
-                source: top.source.clone(),
-                reason,
-                frames: script_frames,
-                all_frames,
-            });
+            return StoppedOutcome::Paused {
+                event: DebugEvent::Paused {
+                    thread_id,
+                    line: top.line,
+                    source: top.source.clone(),
+                    reason,
+                    frames: script_frames,
+                    all_frames,
+                },
+                note: None,
+            };
         }
 
-        if !script_frames.is_empty() {
+        if let Some(top_script) = script_frames.first().cloned() {
             let signature = all_frames.first().map(|top| ExternalStopSignature {
                 source: top.source.clone(),
                 line: top.line,
@@ -921,12 +963,9 @@ impl DapSession {
                     jmc.auto_steps += 1;
                     jmc.stepped_out_of_external = true;
                     jmc.last_external_stop = signature;
+                    jmc.paused_in_external = false;
                     true
                 } else {
-                    jmc.auto_steps = 0;
-                    jmc.origin = None;
-                    jmc.stepped_out_of_external = false;
-                    jmc.last_external_stop = None;
                     false
                 }
             };
@@ -934,11 +973,24 @@ impl DapSession {
                 self.set_paused_thread(None).await;
                 return StoppedOutcome::AutoResumed;
             }
+            self.record_pause_location(&top_script, script_frames.len(), true)
+                .await;
+            self.set_paused_thread(Some(thread_id)).await;
+            return StoppedOutcome::Paused {
+                event: DebugEvent::Paused {
+                    thread_id,
+                    line: top_script.line,
+                    source: top_script.source,
+                    reason,
+                    frames: script_frames,
+                    all_frames,
+                },
+                note: Some(JMC_EXTERNAL_PAUSE_NOTE),
+            };
         }
 
-        // Either execution has left the user's script completely (no script
-        // frames on the stack) or auto-stepping hit its bound/failed. Resume
-        // so the run finishes normally or reaches the next user breakpoint.
+        // Execution has left the user's script completely (no script frames
+        // remain on the stack). Resume so the run finishes normally.
         self.reset_jmc(false).await;
         self.set_paused_thread(None).await;
         let _ = self.client.continue_execution(thread_id).await;
@@ -946,21 +998,38 @@ impl DapSession {
     }
 
     async fn resolve_target_thread(&self, thread_id: Option<i64>) -> Result<i64, String> {
-        match thread_id {
-            Some(id) => Ok(id),
-            None => self
-                .paused_thread
-                .lock()
-                .await
-                .ok_or_else(|| "The debugger is not currently paused.".to_owned()),
+        let mut paused = self.paused_thread.lock().await;
+        match (*paused, thread_id) {
+            (Some(paused_id), None) => {
+                *paused = None;
+                Ok(paused_id)
+            }
+            (Some(paused_id), Some(requested_id)) if paused_id == requested_id => {
+                *paused = None;
+                Ok(paused_id)
+            }
+            _ => Err("The debugger is not currently paused.".to_owned()),
+        }
+    }
+
+    async fn restore_paused_thread_if_empty(&self, thread_id: i64) {
+        let mut paused = self.paused_thread.lock().await;
+        if paused.is_none() {
+            *paused = Some(thread_id);
         }
     }
 
     pub(crate) async fn continue_execution(&self, thread_id: Option<i64>) -> Result<(), String> {
         let target = self.resolve_target_thread(thread_id).await?;
-        self.reset_jmc(false).await;
-        self.client.continue_execution(target).await?;
-        self.set_paused_thread(None).await;
+        let prev_jmc = {
+            let mut jmc = self.jmc.lock().await;
+            std::mem::take(&mut *jmc)
+        };
+        if let Err(error) = self.client.continue_execution(target).await {
+            *self.jmc.lock().await = prev_jmc;
+            self.restore_paused_thread_if_empty(target).await;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -970,23 +1039,35 @@ impl DapSession {
         thread_id: Option<i64>,
     ) -> Result<(), String> {
         let target = self.resolve_target_thread(thread_id).await?;
-        {
+        let prev_jmc = {
             let mut jmc = self.jmc.lock().await;
+            let prev = jmc.clone();
+            let external = jmc.paused_in_external;
             jmc.auto_steps = 0;
-            jmc.stepped_out_of_external = false;
+            jmc.stepped_out_of_external = external;
             jmc.last_external_stop = None;
+            jmc.paused_in_external = false;
             jmc.origin = jmc.last_paused_location.as_ref().map(|loc| StepOrigin {
                 action,
                 line: loc.line,
                 script_depth: loc.script_depth,
             });
-        }
-        match action {
-            StepAction::Over => self.client.next(target).await?,
-            StepAction::Into => self.client.step_in(target).await?,
-            StepAction::Out => self.client.step_out(target).await?,
+            prev
         };
-        self.set_paused_thread(None).await;
+        let result = if prev_jmc.paused_in_external {
+            self.client.step_out(target).await
+        } else {
+            match action {
+                StepAction::Over => self.client.next(target).await,
+                StepAction::Into => self.client.step_in(target).await,
+                StepAction::Out => self.client.step_out(target).await,
+            }
+        };
+        if let Err(error) = result {
+            *self.jmc.lock().await = prev_jmc;
+            self.restore_paused_thread_if_empty(target).await;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1265,13 +1346,18 @@ mod tests {
 
         let outcome = session.handle_stopped(thread_id, "breakpoint".into()).await;
         match outcome {
-            StoppedOutcome::Paused(DebugEvent::Paused {
-                line,
-                source,
-                frames,
-                all_frames,
-                ..
-            }) => {
+            StoppedOutcome::Paused {
+                event:
+                    DebugEvent::Paused {
+                        line,
+                        source,
+                        frames,
+                        all_frames,
+                        ..
+                    },
+                note,
+            } => {
+                assert_eq!(note, None);
                 assert_eq!(line, Some(4));
                 assert_eq!(source.as_deref(), Some("/work/demo.cs"));
                 assert_eq!(frames.len(), 1);
@@ -1553,7 +1639,10 @@ mod tests {
         // 1. Initial breakpoint pause at line 3.
         assert!(matches!(
             session.handle_stopped(7, "breakpoint".into()).await,
-            StoppedOutcome::Paused(DebugEvent::Paused { line: Some(3), .. })
+            StoppedOutcome::Paused {
+                event: DebugEvent::Paused { line: Some(3), .. },
+                note: None,
+            }
         ));
         // 2. User issues Step Into -> lands in external frame -> JMC auto-issues stepOut.
         session.step(StepAction::Into, None).await.unwrap();
@@ -1568,12 +1657,17 @@ mod tests {
         ));
         // 4. Follow-up stepIn lands on line 4 -> pauses for the user!
         match session.handle_stopped(7, "step".into()).await {
-            StoppedOutcome::Paused(DebugEvent::Paused {
-                line,
-                frames,
-                all_frames,
-                ..
-            }) => {
+            StoppedOutcome::Paused {
+                event:
+                    DebugEvent::Paused {
+                        line,
+                        frames,
+                        all_frames,
+                        ..
+                    },
+                note,
+            } => {
+                assert_eq!(note, None);
                 assert_eq!(line, Some(4));
                 assert_eq!(frames.len(), 1);
                 assert!(frames[0].script);
@@ -1592,8 +1686,72 @@ mod tests {
         assert_eq!(step_ops, vec!["stepIn", "stepOut", "stepIn"]);
     }
 
+    /// Helper that handles the standard DAP handshake (`initialize`, `launch`,
+    /// `setBreakpoints`, `configurationDone`) in mock-adapter unit tests.
+    async fn handle_mock_handshake_command<W: AsyncWrite + Unpin>(
+        server_write: &mut W,
+        seq: &mut u64,
+        cmd: &str,
+        req_seq: u64,
+    ) -> bool {
+        if !matches!(
+            cmd,
+            "initialize" | "setBreakpoints" | "configurationDone" | "launch"
+        ) {
+            return false;
+        }
+        if cmd == "launch" {
+            write_dap_message(
+                server_write,
+                &json!({"seq": *seq, "type": "event", "event": "initialized", "body": {}}),
+            )
+            .await
+            .unwrap();
+            *seq += 1;
+        }
+        write_dap_message(
+            server_write,
+            &json!({
+                "seq": *seq, "type": "response", "request_seq": req_seq,
+                "success": true, "command": cmd, "body": {}
+            }),
+        )
+        .await
+        .unwrap();
+        *seq += 1;
+        true
+    }
+
+    async fn start_mock_session<R, W>(
+        client_read: R,
+        client_write: W,
+        source_path: &str,
+    ) -> DapSession
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (client, events) = DapClient::from_streams(client_read, client_write, None);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let breakpoints = BreakpointState::new(&[]);
+        let (session, _, _) = DapSession::handshake(
+            client,
+            events,
+            "mock",
+            json!({}),
+            source_path.into(),
+            None,
+            &breakpoints,
+            &mut stop_rx,
+        )
+        .await
+        .unwrap();
+        session
+    }
+
     #[tokio::test]
-    async fn jmc_continues_when_no_script_frames_remain_or_stuck_in_external_code() {
+    async fn jmc_continues_only_when_no_script_frames_remain_and_pauses_when_stuck_in_external_code(
+    ) {
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
         let (client_read, client_write) = tokio::io::split(client_io);
         let (server_read, mut server_write) = tokio::io::split(server_io);
@@ -1606,28 +1764,10 @@ mod tests {
             while let Ok(Some(msg)) = read_dap_message(&mut reader).await {
                 let cmd = msg["command"].as_str().unwrap_or("").to_owned();
                 let req_seq = msg["seq"].as_u64().unwrap();
+                if handle_mock_handshake_command(&mut server_write, &mut seq, &cmd, req_seq).await {
+                    continue;
+                }
                 match cmd.as_str() {
-                    "initialize" | "setBreakpoints" | "configurationDone" | "launch" => {
-                        if cmd == "launch" {
-                            write_dap_message(
-                                &mut server_write,
-                                &json!({"seq": seq, "type": "event", "event": "initialized", "body": {}}),
-                            )
-                            .await
-                            .unwrap();
-                            seq += 1;
-                        }
-                        write_dap_message(
-                            &mut server_write,
-                            &json!({
-                                "seq": seq, "type": "response", "request_seq": req_seq,
-                                "success": true, "command": cmd, "body": {}
-                            }),
-                        )
-                        .await
-                        .unwrap();
-                        seq += 1;
-                    }
                     "stackTrace" => {
                         stack_calls += 1;
                         let frames = match stack_calls {
@@ -1636,9 +1776,13 @@ mod tests {
                                 {"id": 1, "name": "Program.Execute", "line": 293, "source": {"path": "/kernel/Program.cs"}}
                             ]),
                             // Same external frame twice in a row (stuck stepOut).
-                            _ => json!([
+                            2 | 3 => json!([
                                 {"id": 2, "name": "External.Loop", "line": 10, "source": {"path": "/ext/Loop.cs"}},
                                 {"id": 3, "name": "<top-level>", "line": 5, "source": {"path": "/work/script.cs"}}
+                            ]),
+                            // Next user step from the fallback pause returns to script line 6.
+                            _ => json!([
+                                {"id": 4, "name": "<top-level>", "line": 6, "source": {"path": "/work/script.cs"}}
                             ]),
                         };
                         write_dap_message(
@@ -1652,8 +1796,11 @@ mod tests {
                         .await
                         .unwrap();
                         seq += 1;
+                        if stack_calls >= 4 {
+                            break;
+                        }
                     }
-                    "stepOut" | "continue" => {
+                    "stepOut" | "next" | "stepIn" | "continue" => {
                         resume_commands.push(cmd.clone());
                         write_dap_message(
                             &mut server_write,
@@ -1665,9 +1812,6 @@ mod tests {
                         .await
                         .unwrap();
                         seq += 1;
-                        if resume_commands.len() >= 3 {
-                            break;
-                        }
                     }
                     _ => break,
                 }
@@ -1675,21 +1819,7 @@ mod tests {
             resume_commands
         });
 
-        let (client, events) = DapClient::from_streams(client_read, client_write, None);
-        let (_stop_tx, mut stop_rx) = watch::channel(false);
-        let breakpoints = BreakpointState::new(&[]);
-        let (session, _, _) = DapSession::handshake(
-            client,
-            events,
-            "mock",
-            json!({}),
-            "/work/script.cs".into(),
-            None,
-            &breakpoints,
-            &mut stop_rx,
-        )
-        .await
-        .unwrap();
+        let session = start_mock_session(client_read, client_write, "/work/script.cs").await;
 
         // 1. Zero script frames -> immediately issues `continue`.
         assert!(matches!(
@@ -1701,14 +1831,366 @@ mod tests {
             session.handle_stopped(9, "step".into()).await,
             StoppedOutcome::AutoResumed
         ));
-        // 3. Exact same external frame again (stuck) -> breaks out with `continue`.
-        assert!(matches!(
-            session.handle_stopped(9, "step".into()).await,
-            StoppedOutcome::AutoResumed
-        ));
+        // 3. Exact same external frame again (stuck) -> pauses at the topmost
+        //    script frame with a short note instead of silently continuing.
+        match session.handle_stopped(9, "step".into()).await {
+            StoppedOutcome::Paused {
+                event:
+                    DebugEvent::Paused {
+                        thread_id,
+                        line,
+                        source,
+                        frames,
+                        all_frames,
+                        ..
+                    },
+                note,
+            } => {
+                assert_eq!(thread_id, 9);
+                assert_eq!(line, Some(5));
+                assert_eq!(source.as_deref(), Some("/work/script.cs"));
+                assert_eq!(frames.len(), 1);
+                assert!(frames[0].script);
+                assert_eq!(all_frames.len(), 2);
+                assert_eq!(note, Some(JMC_EXTERNAL_PAUSE_NOTE));
+            }
+            _ => panic!("expected fallback pause at topmost script frame"),
+        }
+        // 4. Next user step starts with `stepOut` from the real external top frame
+        //    and lands back in script code cleanly.
+        session.step(StepAction::Over, Some(9)).await.unwrap();
+        match session.handle_stopped(9, "step".into()).await {
+            StoppedOutcome::Paused {
+                event: DebugEvent::Paused { line, frames, .. },
+                note,
+            } => {
+                assert_eq!(line, Some(6));
+                assert_eq!(frames.len(), 1);
+                assert_eq!(note, None);
+            }
+            _ => panic!("expected pause on script line 6"),
+        }
 
         drop(session);
         let resume_commands = server_task.await.unwrap();
-        assert_eq!(resume_commands, vec!["continue", "stepOut", "continue"]);
+        assert_eq!(resume_commands, vec!["continue", "stepOut", "stepOut"]);
+    }
+
+    #[tokio::test]
+    async fn stack_trace_failure_pauses_instead_of_continuing() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let mut seq = 1u64;
+            let mut commands = Vec::new();
+            while let Ok(Some(msg)) = read_dap_message(&mut reader).await {
+                let cmd = msg["command"].as_str().unwrap_or("").to_owned();
+                let req_seq = msg["seq"].as_u64().unwrap();
+                if handle_mock_handshake_command(&mut server_write, &mut seq, &cmd, req_seq).await {
+                    continue;
+                }
+                commands.push(cmd.clone());
+                match cmd.as_str() {
+                    "stackTrace" => {
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": false, "command": "stackTrace",
+                                "message": "Unable to read stack frames"
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        seq += 1;
+                    }
+                    "continue" => {
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": true, "command": "continue", "body": {}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            commands
+        });
+
+        let session = start_mock_session(client_read, client_write, "/work/script.cs").await;
+
+        match session.handle_stopped(12, "breakpoint".into()).await {
+            StoppedOutcome::Paused {
+                event:
+                    DebugEvent::Paused {
+                        thread_id,
+                        line,
+                        source,
+                        reason,
+                        frames,
+                        all_frames,
+                    },
+                note,
+            } => {
+                assert_eq!(thread_id, 12);
+                assert_eq!(line, None);
+                assert_eq!(source, None);
+                assert_eq!(reason, "breakpoint");
+                assert!(frames.is_empty());
+                assert!(all_frames.is_empty());
+                assert_eq!(note, None);
+            }
+            _ => {
+                panic!("stackTrace error must pause rather than auto-continue");
+            }
+        }
+
+        // User still owns the paused thread and can resume explicitly.
+        session.continue_execution(Some(12)).await.unwrap();
+        drop(session);
+        let commands = server_task.await.unwrap();
+        assert_eq!(commands, vec!["stackTrace", "stackTrace", "continue"]);
+    }
+
+    #[tokio::test]
+    async fn jmc_pauses_at_top_script_frame_when_step_out_fails_or_cap_reached() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let mut seq = 1u64;
+            let mut stack_calls = 0u32;
+            let mut step_out_calls = 0u32;
+            let mut saw_continue = false;
+            while let Ok(Some(msg)) = read_dap_message(&mut reader).await {
+                let cmd = msg["command"].as_str().unwrap_or("").to_owned();
+                let req_seq = msg["seq"].as_u64().unwrap();
+                if handle_mock_handshake_command(&mut server_write, &mut seq, &cmd, req_seq).await {
+                    continue;
+                }
+                match cmd.as_str() {
+                    "stackTrace" => {
+                        stack_calls += 1;
+                        let ext_line = 100 + stack_calls;
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": true, "command": "stackTrace",
+                                "body": {
+                                    "stackFrames": [
+                                        {"id": 1, "name": "External.Deep", "line": ext_line, "source": {"path": "/ext/Deep.cs"}},
+                                        {"id": 2, "name": "Helper()", "line": 14, "source": {"path": "/work/script.cs"}},
+                                        {"id": 3, "name": "<top-level>", "line": 3, "source": {"path": "/work/script.cs"}}
+                                    ]
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        seq += 1;
+                    }
+                    "stepOut" => {
+                        step_out_calls += 1;
+                        // First stepOut fails; subsequent ones succeed so we can hit MAX_JMC_AUTO_STEPS.
+                        let ok = step_out_calls > 1;
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": ok, "command": "stepOut",
+                                "message": if ok { "" } else { "stepOut failed" },
+                                "body": {}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        seq += 1;
+                    }
+                    "continue" => {
+                        saw_continue = true;
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": true, "command": "continue", "body": {}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        seq += 1;
+                    }
+                    _ => break,
+                }
+            }
+            (step_out_calls, saw_continue)
+        });
+
+        let session = start_mock_session(client_read, client_write, "/work/script.cs").await;
+
+        // 1. stepOut fails while script frames remain -> pauses at topmost script frame (line 14).
+        match session.handle_stopped(5, "step".into()).await {
+            StoppedOutcome::Paused {
+                event:
+                    DebugEvent::Paused {
+                        line,
+                        source,
+                        frames,
+                        all_frames,
+                        ..
+                    },
+                note,
+            } => {
+                assert_eq!(line, Some(14));
+                assert_eq!(source.as_deref(), Some("/work/script.cs"));
+                assert_eq!(frames.len(), 2);
+                assert_eq!(all_frames.len(), 3);
+                assert_eq!(note, Some(JMC_EXTERNAL_PAUSE_NOTE));
+            }
+            _ => panic!("expected fallback pause when stepOut fails"),
+        }
+
+        // 2. Hit MAX_JMC_AUTO_STEPS distinct external stops -> the next stop hits the cap and pauses.
+        for _ in 0..MAX_JMC_AUTO_STEPS {
+            assert!(matches!(
+                session.handle_stopped(5, "step".into()).await,
+                StoppedOutcome::AutoResumed
+            ));
+        }
+        match session.handle_stopped(5, "step".into()).await {
+            StoppedOutcome::Paused {
+                event:
+                    DebugEvent::Paused {
+                        line,
+                        source,
+                        frames,
+                        ..
+                    },
+                note,
+            } => {
+                assert_eq!(line, Some(14));
+                assert_eq!(source.as_deref(), Some("/work/script.cs"));
+                assert_eq!(frames.len(), 2);
+                assert_eq!(note, Some(JMC_EXTERNAL_PAUSE_NOTE));
+            }
+            _ => panic!("expected fallback pause when MAX_JMC_AUTO_STEPS is reached"),
+        }
+
+        session.terminate().await;
+        let (step_out_calls, saw_continue) = server_task.await.unwrap();
+        assert_eq!(step_out_calls, 1 + MAX_JMC_AUTO_STEPS);
+        assert!(!saw_continue);
+    }
+
+    #[tokio::test]
+    async fn step_and_continue_reject_when_not_paused_or_wrong_thread() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let mut seq = 1u64;
+            let mut control_commands = Vec::new();
+            while let Ok(Some(msg)) = read_dap_message(&mut reader).await {
+                let cmd = msg["command"].as_str().unwrap_or("").to_owned();
+                let req_seq = msg["seq"].as_u64().unwrap();
+                if handle_mock_handshake_command(&mut server_write, &mut seq, &cmd, req_seq).await {
+                    continue;
+                }
+                match cmd.as_str() {
+                    "stackTrace" => {
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": true, "command": "stackTrace",
+                                "body": {
+                                    "stackFrames": [
+                                        {"id": 1, "name": "<top-level>", "line": 2, "source": {"path": "/work/script.cs"}}
+                                    ]
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        seq += 1;
+                    }
+                    "next" | "stepIn" | "stepOut" | "continue" => {
+                        control_commands.push(cmd.clone());
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": true, "command": cmd, "body": {}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        seq += 1;
+                    }
+                    _ => break,
+                }
+            }
+            control_commands
+        });
+
+        let session = start_mock_session(client_read, client_write, "/work/script.cs").await;
+
+        // Before pausing: both explicit thread_id and None are rejected.
+        assert_eq!(
+            session.step(StepAction::Over, Some(7)).await.unwrap_err(),
+            "The debugger is not currently paused."
+        );
+        assert_eq!(
+            session.step(StepAction::Into, None).await.unwrap_err(),
+            "The debugger is not currently paused."
+        );
+
+        // Pause on thread 7: wrong thread_id is rejected.
+        assert!(matches!(
+            session.handle_stopped(7, "breakpoint".into()).await,
+            StoppedOutcome::Paused { .. }
+        ));
+        assert_eq!(
+            session.step(StepAction::Over, Some(99)).await.unwrap_err(),
+            "The debugger is not currently paused."
+        );
+
+        // Resume via continue, then verify stepping with the stale thread_id is rejected.
+        session.continue_execution(Some(7)).await.unwrap();
+        assert_eq!(
+            session.step(StepAction::Over, Some(7)).await.unwrap_err(),
+            "The debugger is not currently paused."
+        );
+        assert_eq!(
+            session.continue_execution(Some(7)).await.unwrap_err(),
+            "The debugger is not currently paused."
+        );
+
+        // Pause again, step once, then verify a second step before the next stop is rejected.
+        assert!(matches!(
+            session.handle_stopped(7, "step".into()).await,
+            StoppedOutcome::Paused { .. }
+        ));
+        session.step(StepAction::Over, Some(7)).await.unwrap();
+        assert_eq!(
+            session.step(StepAction::Out, Some(7)).await.unwrap_err(),
+            "The debugger is not currently paused."
+        );
+
+        session.terminate().await;
+        let control_commands = server_task.await.unwrap();
+        assert_eq!(control_commands, vec!["continue", "next"]);
     }
 }

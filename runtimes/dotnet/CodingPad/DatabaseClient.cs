@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
@@ -7,9 +8,11 @@ using Npgsql;
 namespace CodingPad;
 
 /// <summary>Rows returned by a database query.</summary>
+[DebuggerNonUserCode]
 public sealed record DatabaseRows(IReadOnlyList<string> Columns, IReadOnlyList<object?[]> Rows, bool Truncated = false);
 
 /// <summary>A database client bound to the current script run.</summary>
+[DebuggerNonUserCode]
 public sealed class DatabaseClient : IDisposable
 {
     private JsonElement? config;

@@ -6,6 +6,7 @@ using CodingPad;
 
 // One registry per run. Retains script objects (and their collectible assembly)
 // only while the result can still be expanded.
+[DebuggerNonUserCode]
 internal sealed class DumpSession(long runId, bool eager, string scriptPath = "script.cs") : IDisposable
 {
     private const int DefaultDepth = 6;

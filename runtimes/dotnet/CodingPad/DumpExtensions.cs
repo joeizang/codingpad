@@ -1,5 +1,8 @@
+using System.Diagnostics;
+
 namespace CodingPad;
 
+[DebuggerNonUserCode]
 public static class DumpExtensions
 {
     // AsyncLocal keeps late background writes tied to their original run.

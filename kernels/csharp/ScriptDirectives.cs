@@ -1,9 +1,11 @@
+using System.Diagnostics;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using NuGet.Versioning;
 
 // One model for execution and the future shadow project (M2.4).
+[DebuggerNonUserCode]
 internal sealed class ScriptDirectives
 {
     internal sealed class Invalid(string message, int line) : Exception(message)

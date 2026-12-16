@@ -795,7 +795,10 @@ fn csharp_models(tables: &[TableShape], kind: crate::databases::DatabaseKind) ->
             ));
             continue;
         }
-        out.push_str(&format!("public sealed class {}\n{{\n", table.class_name));
+        out.push_str(&format!(
+            "[global::System.Diagnostics.DebuggerNonUserCode]\npublic sealed class {}\n{{\n",
+            table.class_name
+        ));
         for column in &table.columns {
             if csharp_ignored(column, kind) && !column_used(table, &column.name) {
                 out.push_str(&format!(
@@ -839,7 +842,9 @@ fn csharp_models(tables: &[TableShape], kind: crate::databases::DatabaseKind) ->
         out.push_str("}\n\n");
     }
 
-    out.push_str("public sealed class DataContext : DbContext\n{\n");
+    out.push_str(
+        "[global::System.Diagnostics.DebuggerNonUserCode]\npublic sealed class DataContext : DbContext\n{\n",
+    );
     for table in tables.iter().filter(|table| csharp_mapped(table, kind)) {
         out.push_str(&format!(
             "    public DbSet<{}> {} => Set<{}>();\n",

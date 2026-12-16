@@ -1,9 +1,11 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.Loader;
 
 namespace CodingPad;
 
 /// <summary>Helpers shared by hosted scripts and ordinary .NET programs.</summary>
+[DebuggerNonUserCode]
 public static class ScriptHelpers
 {
     private sealed class Entry(object? value, long generation)

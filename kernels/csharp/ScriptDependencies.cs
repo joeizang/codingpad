@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
@@ -16,6 +17,7 @@ using NuGet.Protocol.Core.Types;
 using NuGet.RuntimeModel;
 using NuGet.Versioning;
 
+[DebuggerNonUserCode]
 internal sealed class ScriptDependencies : AssemblyLoadContext
 {
     private static readonly Dictionary<string, ScriptDependencies> Contexts = new();

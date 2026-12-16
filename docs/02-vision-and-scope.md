@@ -17,21 +17,21 @@ Decision numbers (D#) refer to [04-open-questions.md](04-open-questions.md). Ter
 5. **Local-first and private.** No telemetry. Secrets stay in the OS vault (D23, D31).
 6. **Free and open.** MIT OR Apache-2.0, with every feature included (D2).
 
-## MVP (1.0) feature set
+## MVP feature set
 - **Languages:** Python (uv), C# (in-memory Roslyn), Rust (shadow cargo projects), TypeScript (Bun), plus SQL scripts (D4, D18, D19, D5, D35).
 - **Editor:** Monaco with language servers: basedpyright, Roslyn LSP, rust-analyzer and TypeScript 7 (D24, D26). TS/Python run despite type errors (D20).
 - **Dump:** object trees with lazy nodes, virtualised tables, live updates, images, HTML, and CSV/Excel export. The last expression is auto-dumped (D22, D27).
 - **Databases:** SQLite, PostgreSQL and SQL Server (D8). A database client in every language. Data contexts for C# (EF Core) and Python (SQLAlchemy 2.0) (D9).
 - **Library:** a default library folder plus pinned folders (D21).
 - **Secrets:** OS vault, with `secret("name")` (D23).
-- **CLI:** `cpad run <script>` (D28), and `cpad mcp`, a local MCP server for the user's own agents, from 0.4 (D64, D74).
+- **CLI:** `cpad run <script>` (D28), and `cpad mcp`, a local MCP server for the user's own agents, from 0.8 (D64, D76).
 - **Learners:** built-in samples plus a bundled SQLite sample database (D14).
 - **Platforms:** Development and milestone acceptance target Linux and Windows
   (D13, D62). macOS release installers and Homebrew distribution resume in M5.8
   (D71).
 - **Distribution:** GitHub Releases, unsigned at first, with an update notice instead of an auto-updater (D29, D30).
 
-## Milestones (D33, D34, D64, D74)
+## Milestones (D33, D34, D64, D74, D76)
 Builds and tests run with `just`, locally and in GitHub Actions on Linux and Windows (D39, D43, D63).
 
 | Milestone | Scope | Release |
@@ -42,14 +42,30 @@ Builds and tests run with `just`, locally and in GitHub Actions on Linux and Win
 | M4 | Polish: samples + sample DB, `cpad run`, update notice, "Report on GitHub", first-launch docs | **0.1 preview** |
 | M5 | TypeScript (Bun) kernel | 0.2 |
 | M6 | Rust kernel, shared build cache | 0.3 |
-| MCP | MCP server: `cpad mcp` over stdio for the user's own agents, dump previews with paging, agent-gated connections, `Agent` library folder (D64–D70) | 0.4 |
+| M9 | C# debugger: Debug button, breakpoints, stepping, variables, call stack, conditional breakpoints, hover values, evaluate box, bundled netcoredbg (D78–D82) | 0.4 |
+| M10 | Python debugger, same feature set | 0.5 |
+| M11 | Rust debugger, same feature set | 0.6 |
+| M12 | TypeScript debugger, same feature set | 0.7 |
+| M7 | MCP server: `cpad mcp` over stdio for the user's own agents, dump previews with paging, agent-gated connections, `Agent` library folder (D64–D70) | 0.8 |
+| M8 | Scratchpad tools: clone, command palette, snippets, generated SQL, API samples, `bench()`, `chart()`, OAuth helper, regex tester | not assigned |
 
-## After 1.0
-- Debugger via DAP for all four languages (D32).
+1.0 is not assigned to a milestone yet; it is reserved for a weighty milestone (D76).
+
+## Debugger (D76–D82)
+Every language except SQL gets a debugger, one per release: C#, then Python, Rust and TypeScript.
+- A separate **Debug** button (F5); Run ignores breakpoints. Desktop app only.
+- Margin breakpoints (conditional too), step over/into/out, continue, hover values, an evaluate box.
+- Variables (built from the dump tree) and the call stack in a side panel on the right, shown only while debugging.
+- Stepping stays inside your script. Breakpoints last while the tab is open.
+- Adapters are bundled in the installer. Stop while paused restarts the kernel.
+- Later: break on exceptions, a watch list.
+
+## Later, not yet scheduled
 - `chart()` (D27).
-- Data contexts for TypeScript (Drizzle) and Rust (D9). MySQL/MariaDB (D8).
+- Data contexts for TypeScript (Drizzle) and Rust (D9). MySQL/MariaDB (D8). Drizzle and MySQL/MariaDB are on hold (D77).
+- Speed work on the D38 targets, pushed to much later (D77).
 - AI: bring-your-own-key, multi-provider including local models, with an MCP client for tools (D15, D64).
-- Switch Python's language server to ty at 1.0 (D26). Bundled Chromium (CEF) once stable (D7).
+- Switch Python's language server to ty (D26). Bundled Chromium (CEF) once stable (D7).
 - Code signing and auto-updates when budget allows (D30).
 
 ## Not planned

@@ -335,7 +335,8 @@ nodes and remains pageable; a table can contain up to 100 × 32 bounded cell
 nodes. Scalars and null remain visible even when the depth/node budget is
 exhausted; the cut-off applies only to expandable values. Error messages and each
 of five inner-exception summaries are capped at 10,000 characters; tracebacks
-retain up to 100 script frames, using `script.cs` and one-based line numbers.
+retain up to 100 script frames, using the script's path (or `script.cs` when
+unsaved) and one-based line numbers.
 Internal kernel/runtime frames and their build paths are omitted.
 
 The `CodingPad` library also provides `HtmlValue(markup)`,
@@ -352,7 +353,20 @@ itself trigger an update; only the newest replacement is emitted. Remaining
 subscriptions and views are released with the session. Background writes/updates are discarded after run completion.
 C# `run.params.path` is an optional absolute saved-file path. The host forwards
 it on each run, including after Save As; the kernel uses its parent for standard
-NuGet configuration discovery. An absent/null path uses the host working directory.
+NuGet configuration discovery and compiles the syntax tree with that path so
+Portable PDB symbols (embedded in each in-memory script assembly) match
+debugger breakpoints. An absent/null path uses the host working directory and
+compiles as `script.cs`. An optional `run.params.source_path` overrides the
+compilation document path without changing NuGet discovery (used when debugging
+an unsaved scratch tab).
+
+When launched under a debug adapter (M9.1), the C# kernel supports an
+authenticated loopback TCP channel instead of stdio: the supervisor passes a
+`127.0.0.1` port and a one-time 32-byte hex token in `CODINGPAD_KERNEL_PORT`
+and `CODINGPAD_KERNEL_TOKEN`, which the kernel reads and clears before user
+code runs, then sends the raw 32-byte token on connect and speaks the same
+line-delimited JSON-RPC 2.0 protocol over that socket. This keeps the debug
+adapter's DAP stdio traffic completely separate from kernel protocol messages.
 Directives are parsed before restore/compile, using a shared model intended for
 M2.4's shadow project. Invalid directives send line-based `diagnostics` and an
 error node without executing source. NuGet restore uses the bundled client

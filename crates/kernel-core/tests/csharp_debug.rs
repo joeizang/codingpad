@@ -1,7 +1,7 @@
 use codingpad_kernel_core::{
     canonical_script_path, resolve_netcoredbg,
     secrets::{SecretStore, Vault},
-    DebugEvent, KernelEvent, Language, Supervisor,
+    DebugEvent, DebugStackFrame, KernelEvent, Language, Supervisor,
 };
 use std::{
     sync::{Arc, Mutex as StdMutex},
@@ -989,6 +989,582 @@ async fn csharp_debug_reservation_clears_on_drop_and_stop_during_preparation() {
             event: KernelEvent { method, params },
         } if method == "dump" && params["node"]["v"] == 99
     )));
+
+    supervisor.shutdown().await;
+}
+
+struct PausedSnapshot {
+    thread_id: i64,
+    line: Option<u32>,
+    source: Option<String>,
+    reason: String,
+    frames: Vec<DebugStackFrame>,
+    all_frames: Vec<DebugStackFrame>,
+}
+
+async fn next_pause(
+    rx: &mut mpsc::UnboundedReceiver<DebugEvent>,
+    dumps: &mut Vec<serde_json::Value>,
+    raw_stopped_count: &mut usize,
+) -> PausedSnapshot {
+    timeout(Duration::from_secs(30), async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                DebugEvent::Kernel {
+                    event: KernelEvent { method, params },
+                } if method == "dump" => {
+                    dumps.push(params["node"]["v"].clone());
+                }
+                DebugEvent::Dap { event, .. } if event == "stopped" => {
+                    *raw_stopped_count += 1;
+                }
+                DebugEvent::Paused {
+                    thread_id,
+                    line,
+                    source,
+                    reason,
+                    frames,
+                    all_frames,
+                } => {
+                    return PausedSnapshot {
+                        thread_id,
+                        line,
+                        source,
+                        reason,
+                        frames,
+                        all_frames,
+                    };
+                }
+                _ => {}
+            }
+        }
+        panic!("Debug event channel closed before next pause");
+    })
+    .await
+    .expect("Timed out waiting for next pause")
+}
+
+#[tokio::test]
+async fn csharp_debug_step_over_into_out_jmc_dump_bcl_and_top_level_finish() {
+    if skip_without_netcoredbg("csharp_debug_step_over_into_out_jmc_dump_bcl_and_top_level_finish")
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("stepping.cs");
+    let source = concat!(
+        "var a = 10;\n",               // 1
+        "var b = Add(a, 5);\n",        // 2  <- breakpoint
+        "var c = int.Parse(\"7\");\n", // 3  <- step into BCL must stay in script
+        "b.Dump();\n",                 // 4  <- step into Dump() must stay in script
+        "var total = b + c;\n",        // 5
+        "total.Dump();\n",             // 6  <- step out at top level finishes run
+        "int Add(int x, int y)\n",     // 7
+        "{\n",                         // 8
+        "    var sum = x + y;\n",      // 9
+        "    return sum;\n",           // 10
+        "}\n",                         // 11
+    );
+    std::fs::write(&script_path, source).unwrap();
+    let script_path_str = script_path.to_string_lossy().into_owned();
+    let expected_source = canonical_script_path(&script_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let supervisor = Arc::new(Supervisor::default());
+    let (tx, mut rx) = mpsc::unbounded_channel::<DebugEvent>();
+    let sup = Arc::clone(&supervisor);
+    let path_clone = script_path_str.clone();
+    let handle = tokio::spawn(async move {
+        sup.debug_language_at_with_data(
+            "dbg-step",
+            source,
+            Language::Csharp,
+            Some(&path_clone),
+            &[2],
+            None,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .await
+    });
+
+    let mut dumps = Vec::new();
+    let mut raw_stops = 0usize;
+
+    // 1. Breakpoint at line 2 (`var b = Add(a, 5);`).
+    let p1 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert_eq!(p1.line, Some(2));
+    assert_eq!(p1.source.as_deref(), Some(expected_source.as_str()));
+    assert_eq!(p1.reason, "breakpoint");
+    assert_eq!(
+        p1.frames
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["<top-level>"]
+    );
+    assert!(p1.frames.iter().all(|f| f.script));
+    assert!(
+        p1.all_frames.iter().any(|f| !f.script),
+        "expected external kernel/runtime frames in all_frames"
+    );
+
+    // 2. Step Into `Add(a, 5)` -> lands inside `Add` (lines 8..=10) with 2 script frames on stack.
+    supervisor
+        .debug_step_into("dbg-step", Some(p1.thread_id))
+        .await
+        .expect("step into Add failed");
+    let p2 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert!(
+        matches!(p2.line, Some(8..=10)),
+        "expected step into Add (lines 8-10), got {:?}",
+        p2.line
+    );
+    assert!(p2.frames.iter().all(|f| f.script));
+    assert_eq!(
+        p2.frames
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Add()", "<top-level>"]
+    );
+    assert!(p2.all_frames.len() > p2.frames.len());
+
+    // 3. Step Over inside `Add` -> advances to next line inside `Add`.
+    supervisor
+        .debug_step_over("dbg-step", Some(p2.thread_id))
+        .await
+        .expect("step over inside Add failed");
+    let p3 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert!(
+        matches!(p3.line, Some(9..=11)) && p3.line > p2.line,
+        "expected step over to advance inside Add from {:?}, got {:?}",
+        p2.line,
+        p3.line
+    );
+
+    // 4. Step Out of `Add` -> returns to top-level (line 2 or 3).
+    supervisor
+        .debug_step_out("dbg-step", Some(p3.thread_id))
+        .await
+        .expect("step out of Add failed");
+    let mut current = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert!(
+        matches!(current.line, Some(2 | 3)),
+        "expected return to top-level line 2 or 3, got {:?}",
+        current.line
+    );
+    assert_eq!(current.frames.len(), 1);
+    if current.line == Some(2) {
+        supervisor
+            .debug_step_over("dbg-step", Some(current.thread_id))
+            .await
+            .expect("step over line 2 failed");
+        current = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    }
+    assert_eq!(current.line, Some(3), "expected line 3 (int.Parse)");
+
+    // 5. Step Into `.NET BCL` (`int.Parse("7")`) -> steps over to line 4 without leaving the script.
+    supervisor
+        .debug_step_into("dbg-step", Some(current.thread_id))
+        .await
+        .expect("step into int.Parse failed");
+    let after_bcl = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert_eq!(after_bcl.source.as_deref(), Some(expected_source.as_str()));
+    assert_eq!(
+        after_bcl.line,
+        Some(4),
+        "step into BCL should step over to line 4"
+    );
+
+    // 6. Step Into `b.Dump()` -> steps over to line 5 without leaving the script.
+    supervisor
+        .debug_step_into("dbg-step", Some(after_bcl.thread_id))
+        .await
+        .expect("step into Dump() failed");
+    let after_dump = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert_eq!(after_dump.source.as_deref(), Some(expected_source.as_str()));
+    assert_eq!(
+        after_dump.line,
+        Some(5),
+        "step into Dump() must step over to line 5"
+    );
+
+    // 7. Step Out at top-level -> must finish the run cleanly without pausing in kernel code.
+    supervisor
+        .debug_step_out("dbg-step", Some(after_dump.thread_id))
+        .await
+        .expect("step out at top-level failed");
+
+    let result = timeout(Duration::from_secs(30), handle)
+        .await
+        .expect("Timed out waiting for debug run to finish after top-level step out")
+        .expect("debug task panicked")
+        .expect("debug run returned error");
+    assert!(result.ok);
+    assert!(!result.stopped);
+
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            DebugEvent::Paused { line, source, .. } => {
+                panic!(
+                    "Unexpected pause after top-level step out: line={line:?}, source={source:?}"
+                );
+            }
+            DebugEvent::Kernel {
+                event: KernelEvent { method, params },
+            } if method == "dump" => {
+                dumps.push(params["node"]["v"].clone());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(dumps, vec![serde_json::json!(15), serde_json::json!(22)]);
+
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_step_into_nuget_package_with_pdb_stays_in_script() {
+    if skip_without_netcoredbg("csharp_debug_step_into_nuget_package_with_pdb_stays_in_script") {
+        return;
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let feed = workspace.path().join("feed");
+    let pkg_dir = workspace.path().join("pkg");
+    let scripts_dir = workspace.path().join("scripts");
+    std::fs::create_dir_all(&feed).unwrap();
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+
+    // Detect active SDK major version so `dotnet pack` works completely offline.
+    let sdk_ver = std::process::Command::new("dotnet")
+        .arg("--version")
+        .output()
+        .expect("dotnet --version failed");
+    assert!(sdk_ver.status.success());
+    let sdk_major = String::from_utf8_lossy(&sdk_ver.stdout)
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("10")
+        .to_owned();
+
+    std::fs::write(
+        pkg_dir.join("JmcPkg.csproj"),
+        format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\
+             <PropertyGroup>\
+             <TargetFramework>net{sdk_major}.0</TargetFramework>\
+             <PackageId>CodingPad.Test.JmcPkg</PackageId>\
+             <Version>1.0.0</Version>\
+             <DebugType>embedded</DebugType>\
+             </PropertyGroup>\
+             </Project>"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("MathHelper.cs"),
+        "namespace JmcPkg;\npublic static class MathHelper\n{\n    public static int DoubleIt(int x)\n    {\n        var result = x * 2;\n        return result;\n    }\n}\n",
+    )
+    .unwrap();
+
+    let pack = std::process::Command::new("dotnet")
+        .args([
+            "pack",
+            pkg_dir.to_str().unwrap(),
+            "-c",
+            "Debug",
+            "-o",
+            feed.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dotnet pack failed");
+    assert!(
+        pack.status.success(),
+        "dotnet pack failed:\n{}\n{}",
+        String::from_utf8_lossy(&pack.stdout),
+        String::from_utf8_lossy(&pack.stderr)
+    );
+
+    std::fs::write(
+        workspace.path().join("NuGet.Config"),
+        format!(
+            "<configuration><packageSources><clear /><add key=\"local\" value=\"{}\" /></packageSources></configuration>",
+            feed.display()
+        ),
+    )
+    .unwrap();
+
+    let script_path = scripts_dir.join("nuget_jmc.cs");
+    let source = concat!(
+        "#:package CodingPad.Test.JmcPkg@1.0.0\n",            // 1
+        "var input = 21;\n",                                  // 2
+        "var doubled = JmcPkg.MathHelper.DoubleIt(input);\n", // 3 <- breakpoint, step into NuGet!
+        "var bumped = Helpers.LocalBump(JmcPkg.MathHelper.DoubleIt(3));\n", // 4 <- skips NuGet, enters LocalBump!
+        "Math.Max(doubled, bumped);\n", // 5 <- auto-dumped final call; step over finishes run
+        "class Helpers\n",              // 6
+        "{\n",                          // 7
+        "    public static int LocalBump(int n)\n", // 8
+        "    {\n",                      // 9
+        "        return n + 1;\n",      // 10
+        "    }\n",                      // 11
+        "}\n",                          // 12
+    );
+    std::fs::write(&script_path, source).unwrap();
+    let script_path_str = script_path.to_string_lossy().into_owned();
+    let expected_source = canonical_script_path(&script_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let supervisor = Arc::new(Supervisor::default());
+    let (tx, mut rx) = mpsc::unbounded_channel::<DebugEvent>();
+    let sup = Arc::clone(&supervisor);
+    let path_clone = script_path_str.clone();
+    let handle = tokio::spawn(async move {
+        sup.debug_language_at_with_data(
+            "dbg-nuget",
+            source,
+            Language::Csharp,
+            Some(&path_clone),
+            &[3],
+            None,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .await
+    });
+
+    let mut dumps = Vec::new();
+    let mut raw_stops = 0usize;
+
+    let p1 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert_eq!(p1.line, Some(3));
+    assert_eq!(p1.source.as_deref(), Some(expected_source.as_str()));
+
+    // Step Into NuGet method (built in Debug with embedded PDB): must step over directly to line 4.
+    supervisor
+        .debug_step_into("dbg-nuget", Some(p1.thread_id))
+        .await
+        .expect("step into NuGet call failed");
+    let p2 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert_eq!(p2.source.as_deref(), Some(expected_source.as_str()));
+    assert_eq!(
+        p2.line,
+        Some(4),
+        "step into NuGet package must step over directly to line 4"
+    );
+
+    // Step Into `Helpers.LocalBump(DoubleIt(3))`: skips NuGet `DoubleIt` and enters user `Helpers.LocalBump`.
+    supervisor
+        .debug_step_into("dbg-nuget", Some(p2.thread_id))
+        .await
+        .expect("step into Helpers.LocalBump(DoubleIt(3)) failed");
+    let p3 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert_eq!(p3.source.as_deref(), Some(expected_source.as_str()));
+    assert!(
+        matches!(p3.line, Some(9 | 10)),
+        "expected step into to skip NuGet arg and enter Helpers.LocalBump (lines 9-10), got {:?}",
+        p3.line
+    );
+    assert_eq!(
+        p3.frames
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Helpers.LocalBump()", "<top-level>"]
+    );
+
+    // Step Out of LocalBump -> back to line 4 (or 5), then reach auto-dumped line 5.
+    supervisor
+        .debug_step_out("dbg-nuget", Some(p3.thread_id))
+        .await
+        .expect("step out of LocalBump failed");
+    let mut p4 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    if p4.line == Some(4) {
+        supervisor
+            .debug_step_over("dbg-nuget", Some(p4.thread_id))
+            .await
+            .unwrap();
+        p4 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    }
+    assert_eq!(p4.line, Some(5));
+
+    // Step over the auto-dumped last line -> finishes cleanly without pausing in Dump() or kernel code.
+    supervisor
+        .debug_step_over("dbg-nuget", Some(p4.thread_id))
+        .await
+        .expect("step over last line failed");
+
+    let result = timeout(Duration::from_secs(30), handle)
+        .await
+        .expect("Timed out waiting for NuGet debug run to finish")
+        .unwrap()
+        .unwrap();
+    assert!(result.ok);
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            DebugEvent::Paused { line, source, .. } => {
+                panic!(
+                    "Unexpected pause after last line step over: line={line:?}, source={source:?}"
+                );
+            }
+            DebugEvent::Kernel {
+                event: KernelEvent { method, params },
+            } if method == "dump" => {
+                dumps.push(params["node"]["v"].clone());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(dumps, vec![serde_json::json!(42)]);
+
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_async_await_and_lambda_stepping() {
+    if skip_without_netcoredbg("csharp_debug_async_await_and_lambda_stepping") {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("async_lambda.cs");
+    let source = concat!(
+        "var start = 5;\n",                                 // 1
+        "await Task.Delay(10);\n",                          // 2 <- breakpoint
+        "var computed = await ComputeAsync(start);\n",      // 3
+        "var doubled = new[] { computed }.Select(n => {\n", // 4
+        "    var result = n * 2;\n",                        // 5 <- breakpoint inside lambda
+        "    return result;\n",                             // 6
+        "}).First();\n",                                    // 7
+        "doubled.Dump();\n",                                // 8
+        "async Task<int> ComputeAsync(int n)\n",            // 9
+        "{\n",                                              // 10
+        "    await Task.Delay(10);\n",                      // 11
+        "    return n + 3;\n",                              // 12
+        "}\n",                                              // 13
+    );
+    std::fs::write(&script_path, source).unwrap();
+    let script_path_str = script_path.to_string_lossy().into_owned();
+    let expected_source = canonical_script_path(&script_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let supervisor = Arc::new(Supervisor::default());
+    let (tx, mut rx) = mpsc::unbounded_channel::<DebugEvent>();
+    let sup = Arc::clone(&supervisor);
+    let path_clone = script_path_str.clone();
+    let handle = tokio::spawn(async move {
+        sup.debug_language_at_with_data(
+            "dbg-async",
+            source,
+            Language::Csharp,
+            Some(&path_clone),
+            &[2, 5],
+            None,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .await
+    });
+
+    let mut dumps = Vec::new();
+    let mut raw_stops = 0usize;
+
+    let p1 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert_eq!(p1.line, Some(2));
+    assert_eq!(p1.source.as_deref(), Some(expected_source.as_str()));
+    assert_eq!(
+        p1.frames
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["<top-level>"]
+    );
+
+    // Step Over `await Task.Delay(10);` -> lands on line 3.
+    supervisor
+        .debug_step_over("dbg-async", Some(p1.thread_id))
+        .await
+        .expect("step over await failed");
+    let p2 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert_eq!(p2.line, Some(3));
+
+    // Step Into `ComputeAsync(start)` -> lands inside `ComputeAsync` (lines 10-12).
+    supervisor
+        .debug_step_into("dbg-async", Some(p2.thread_id))
+        .await
+        .expect("step into ComputeAsync failed");
+    let p3 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert!(
+        matches!(p3.line, Some(10..=12)),
+        "expected pause inside ComputeAsync (lines 10-12), got {:?}",
+        p3.line
+    );
+    assert!(p3.frames.iter().all(|f| f.script));
+    assert_eq!(p3.frames[0].name, "ComputeAsync()");
+
+    // Continue to breakpoint inside the LINQ lambda on line 5 -> shows `<lambda>` then `<top-level>`.
+    supervisor
+        .debug_continue("dbg-async", Some(p3.thread_id))
+        .await
+        .expect("continue to lambda failed");
+    let p4 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert_eq!(p4.line, Some(5));
+    assert!(p4.frames.iter().all(|f| f.script));
+    assert_eq!(p4.frames[0].name, "<lambda>");
+    assert_eq!(p4.frames[1].name, "<top-level>");
+
+    // Step Out of lambda (through Enumerable.Select/First external frames!) -> returns to `<top-level>`!
+    supervisor
+        .debug_step_out("dbg-async", Some(p4.thread_id))
+        .await
+        .expect("step out of lambda failed");
+    let p5 = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+    assert_eq!(p5.source.as_deref(), Some(expected_source.as_str()));
+    assert!(
+        matches!(p5.line, Some(4 | 7 | 8)),
+        "expected step out of lambda to return to top-level script (lines 4, 7, or 8), got {:?}",
+        p5.line
+    );
+    assert!(p5.frames.iter().all(|f| f.script));
+    assert_eq!(p5.frames[0].name, "<top-level>");
+
+    // Continue and finish cleanly.
+    supervisor
+        .debug_continue("dbg-async", Some(p5.thread_id))
+        .await
+        .expect("continue failed");
+
+    let result = timeout(Duration::from_secs(30), handle)
+        .await
+        .expect("Timed out waiting for async debug run to finish")
+        .unwrap()
+        .unwrap();
+    assert!(result.ok);
+
+    while let Ok(event) = rx.try_recv() {
+        if let DebugEvent::Kernel {
+            event: KernelEvent { method, params },
+        } = event
+        {
+            if method == "dump" {
+                dumps.push(params["node"]["v"].clone());
+            }
+        }
+    }
+    assert_eq!(dumps, vec![serde_json::json!(16)]);
 
     supervisor.shutdown().await;
 }

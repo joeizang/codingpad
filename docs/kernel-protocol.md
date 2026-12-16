@@ -375,6 +375,47 @@ applied before `configurationDone`. After a debug run finishes, the debug
 kernel stays alive for lazy preview expansion, table paging, and export until
 the next Run or Debug in that tab, Reset, tab close, or shutdown; debug-run
 handles are never routed to the warm kernel.
+
+Stepping and Just My Code (M9.2) build on the same DAP session. While paused on
+a thread, the host accepts `debug_step_over` (DAP `next`), `debug_step_into`
+(DAP `stepIn`), `debug_step_out` (DAP `stepOut`), and `debug_continue` (DAP
+`continue`). Each control request requires the session to be currently paused
+and any supplied `threadId` to match the paused thread, returning
+`"The debugger is not currently paused."` otherwise.
+
+Just My Code is enforced across three layers:
+1. `netcoredbg` is launched with `"justMyCode": true` (keeping its default
+   property/operator step filtering).
+2. The bundled `CodingPad` runtime (`CodingPad` assembly), `CodingPad.Kernel`,
+   and generated data-context models are annotated with
+   `[DebuggerNonUserCode]`, so steps skip over `.Dump()`, runtime helpers,
+   kernel dispatch, and generated EF Core context/model code.
+3. On every DAP `stopped` event, the supervisor fetches `stackTrace` (retrying
+   once on error; if `stackTrace` still fails, it pauses at an unknown location
+   with empty frames rather than continuing). When the top frame is outside the
+   user's script while at least one script frame remains on the stack (for
+   example stepping into a NuGet package with PDBs), the supervisor
+   automatically issues DAP `stepOut` up to a bound of 64 auto-steps, guarded
+   against repeating the same external stop signature (source, line, name, and
+   stack depth). When a user `stepIn` returns from external code to the exact
+   same script line and script stack depth, the supervisor issues one follow-up
+   `stepIn` so stepping over an external helper either enters a subsequent
+   script call on that line or advances to the next script line. If the 64-step
+   bound is reached, the stuck-frame check fires, or `stepOut` fails while
+   script frames remain, the supervisor pauses at the topmost script frame
+   (reporting its line and source), emits a short stderr run-output note
+   (`Stepped over code outside your script`), and starts the next user step
+   from that state with a `stepOut` from the actual top frame. The supervisor
+   automatically issues DAP `continue` only when `stackTrace` succeeds and no
+   script frames remain on the stack (for example stepping out of top-level
+   statements or stepping over the last line into kernel cleanup).
+
+Each `Paused` debug event includes `frames` (script-only frames for the default
+call stack view, with Roslyn compiler-generated names such as `<Main>$`,
+`>g__` local functions, `>b__` lambdas, and `>d__` async state machines cleaned
+for display) and `allFrames` (the full call stack including external .NET,
+package, runtime, and kernel frames, each with `id`, `name`, `line`, `column`,
+`source`, and `script`).
 Directives are parsed before restore/compile, using a shared model intended for
 M2.4's shadow project. Invalid directives send line-based `diagnostics` and an
 error node without executing source. NuGet restore uses the bundled client

@@ -17,7 +17,7 @@ export type TraceFrame = {
 
 export type DumpNode =
   | { id?: string; kind: "null" }
-  | { id?: string; kind: "primitive"; v: number | boolean }
+  | { id?: string; kind: "primitive"; v: number | boolean | string }
   | {
       id?: string;
       kind: "string";
@@ -103,6 +103,7 @@ export type DebugEvent =
   | { kind: "kernel"; event: KernelEvent }
   | {
       kind: "paused";
+      generation: number;
       threadId: number;
       line: number | null;
       source: string | null;

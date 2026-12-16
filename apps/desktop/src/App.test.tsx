@@ -2228,6 +2228,7 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
   let resolveDebug: ((value: { ok: boolean }) => void) | undefined;
 
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_scopes") return [];
     if (command === "debug_script") {
       debugChannel = args?.onEvent as { onmessage: (event: DebugEvent) => void };
       return await new Promise<{ ok: boolean }>((resolve) => {
@@ -2295,6 +2296,7 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
   act(() => {
     debugChannel?.onmessage({
       kind: "paused",
+      generation: 1,
       threadId: 7,
       line: 2,
       source: "script.cs",
@@ -2327,6 +2329,7 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
     });
     debugChannel?.onmessage({
       kind: "paused",
+      generation: 2,
       threadId: 7,
       line: 4,
       source: "script.cs",
@@ -2375,6 +2378,16 @@ test("debug stepping buttons, F10/F11/Shift+F11 shortcuts, side panel lifecycle,
   let resolveDebug: ((value: { ok: boolean }) => void) | undefined;
 
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_scopes") {
+      return [{ name: "Locals", namedVariables: 1, variablesReference: args?.frameId }];
+    }
+    if (command === "debug_variables") {
+      return [{
+        name: args?.reference === 1 ? "calleeLocal" : "callerLocal",
+        value: "42",
+        variablesReference: 0,
+      }];
+    }
     if (command === "debug_script") {
       debugChannel = args?.onEvent as { onmessage: (event: DebugEvent) => void };
       return await new Promise<{ ok: boolean }>((resolve) => {
@@ -2419,6 +2432,7 @@ test("debug stepping buttons, F10/F11/Shift+F11 shortcuts, side panel lifecycle,
   // Pause inside a local function called from top-level with external frames present.
   const pauseEvent: DebugEvent = {
     kind: "paused",
+    generation: 1,
     threadId: 11,
     line: 9,
     source: "script.cs",
@@ -2445,6 +2459,9 @@ test("debug stepping buttons, F10/F11/Shift+F11 shortcuts, side panel lifecycle,
   expect(within(debugPanel).getByRole("button", { name: /<top-level>/ })).toBeInTheDocument();
   expect(within(debugPanel).queryByText("Program.Execute()")).not.toBeInTheDocument();
 
+  const variables = within(within(debugPanel).getByRole("region", { name: "Variables" }));
+  expect(await variables.findByText("calleeLocal")).toBeInTheDocument();
+
   // Clicking a caller script frame highlights its line WITHOUT changing the paused line.
   expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("9");
   expect(screen.getByTestId("editor-inspected-line")).toHaveTextContent("");
@@ -2452,6 +2469,9 @@ test("debug stepping buttons, F10/F11/Shift+F11 shortcuts, side panel lifecycle,
   expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("9");
   expect(screen.getByTestId("editor-inspected-line")).toHaveTextContent("2");
   expect(screen.getByText("Paused on line 9")).toBeInTheDocument();
+
+  expect(await variables.findByText("callerLocal")).toBeInTheDocument();
+  expect(variables.queryByText("calleeLocal")).not.toBeInTheDocument();
 
   // Clicking the top frame clears the separate inspected highlight.
   fireEvent.click(within(debugPanel).getByRole("button", { name: /Add\(\)/ }));
@@ -2536,6 +2556,7 @@ test("F10 does nothing while the New Script menu is open", async () => {
   let resolveDebug: ((value: { ok: boolean }) => void) | undefined;
 
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_scopes") return [];
     if (command === "debug_script") {
       debugChannel = args?.onEvent as { onmessage: (event: DebugEvent) => void };
       return await new Promise<{ ok: boolean }>((resolve) => {
@@ -2556,6 +2577,7 @@ test("F10 does nothing while the New Script menu is open", async () => {
   act(() => {
     debugChannel?.onmessage({
       kind: "paused",
+      generation: 1,
       threadId: 11,
       line: 4,
       source: "script.cs",

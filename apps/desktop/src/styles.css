@@ -1314,6 +1314,24 @@ kbd {
 .debug-section-body {
   padding: 2px 8px 10px;
   min-width: 0;
+  overflow-y: auto;
+}
+.debug-variables {
+  max-height: 60%;
+}
+.debug-call-stack {
+  max-height: 40%;
+}
+.debug-variables-tree.dump {
+  margin: 0;
+  padding: 6px;
+  font: 12px var(--mono);
+}
+.debug-variables-tree .tree-fields {
+  padding-left: 8px;
+}
+.debug-variables-tree .tree-field > :not(.field-name) {
+  min-width: 0;
 }
 .debug-empty {
   margin: 0;

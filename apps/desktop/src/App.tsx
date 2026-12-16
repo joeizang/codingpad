@@ -162,6 +162,7 @@ type Script = {
     threadId: number | null;
     continuing?: boolean;
     pauseSeq: number;
+    pauseGeneration?: number;
     frames: DebugStackFrame[];
     allFrames: DebugStackFrame[];
     selectedFrameId: number | null;
@@ -843,6 +844,7 @@ export default function App() {
             threadId: event.threadId,
             continuing: false,
             pauseSeq: (item.debug?.pauseSeq ?? 0) + 1,
+            pauseGeneration: event.generation,
             frames,
             allFrames,
             selectedFrameId,
@@ -987,9 +989,10 @@ export default function App() {
   }
 
   function selectDebugFrame(scriptId: string, frame: DebugStackFrame) {
-    if (!frame.script) return;
+    const debug = scriptsRef.current.find((item) => item.id === scriptId)?.debug;
+    if (debug?.state !== "paused" || !debug.frames.includes(frame)) return;
     update(scriptId, (item) =>
-      item.debug && item.debug.state === "paused"
+      item.debug?.state === "paused" && item.debug.frames.includes(frame)
         ? { ...item, debug: { ...item.debug, selectedFrameId: frame.id } }
         : item,
     );
@@ -2149,6 +2152,12 @@ export default function App() {
                   frames={active.debug.frames}
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}
+                  inspection={
+                    !active.debug.continuing && !active.controlling &&
+                    active.debug.pauseGeneration !== undefined
+                      ? { scriptId: active.id, generation: active.debug.pauseGeneration }
+                      : undefined
+                  }
                   onSelectFrame={(frame) => selectDebugFrame(active.id, frame)}
                 />
               )}

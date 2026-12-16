@@ -1614,8 +1614,9 @@ export default function App() {
       unlisten?.();
     };
   }, []);
-  const modalOpen =
+  const blockingModalOpen =
     connectionsOpen || secretsOpen || rustBuildCacheOpen || Boolean(pendingCrash);
+  const modalOpen = blockingModalOpen || newScriptOpen;
   useEffect(() => {
     const onStepKeyDown = (event: KeyboardEvent) => {
       if (modalOpen || !isActivePaused.current) return;
@@ -1664,17 +1665,17 @@ export default function App() {
         newScriptAnchor.current = newScriptButton.current;
         setNewScriptSource("topbar");
         setNewScriptOpen(true);
-      } else if (key === "b" && !modalOpen) {
+      } else if (key === "b" && !blockingModalOpen) {
         event.preventDefault();
         if (!event.repeat) toggleSidebar();
       } else if (key === "p") {
         event.preventDefault();
-        if (!modalOpen && !event.repeat) openFindScripts();
+        if (!blockingModalOpen && !event.repeat) openFindScripts();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalOpen, openFindScripts, toggleSidebar]);
+  }, [blockingModalOpen, modalOpen, openFindScripts, toggleSidebar]);
 
   const packages = language === "python" ? scriptPackages(active.source) : [];
   const otherHeader = activeHeader

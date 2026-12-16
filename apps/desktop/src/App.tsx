@@ -36,6 +36,7 @@ import {
   open as openDialog,
   save as saveDialog,
 } from "@tauri-apps/plugin-dialog";
+import { BreakpointConditionEditor } from "./BreakpointConditionEditor";
 import CodeEditor, { type EditorHandle } from "./CodeEditor";
 import { ConnectionsDialog, type Connection } from "./ConnectionsDialog";
 import { CrashScreen } from "./CrashScreen";
@@ -54,6 +55,7 @@ import {
   type CompileDiagnostic,
   type DebugEvent,
   type DebugStackFrame,
+  type EditorBreakpoint,
   type DumpNode,
   type KernelEvent,
   type Output,
@@ -154,11 +156,12 @@ type Script = {
   /** How long the last finished run took, measured from the click. */
   elapsed?: number;
   compilation?: { source: string; diagnostics: CompileDiagnostic[] };
-  /** Breakpoint lines kept in memory only while the tab is open (D79). */
-  breakpoints: number[];
+  /** Breakpoints and conditions live only while the tab is open (D79). */
+  breakpoints: EditorBreakpoint[];
   debug?: {
     state: "starting" | "running" | "paused";
     pausedLine: number | null;
+    pauseReason?: string;
     threadId: number | null;
     continuing?: boolean;
     pauseSeq: number;
@@ -340,6 +343,9 @@ export default function App() {
   const scriptsRef = useRef(scripts);
   scriptsRef.current = scripts;
   const [activeId, setActiveId] = useState(() => scripts[0].id);
+  const [conditionTarget, setConditionTarget] = useState<{ scriptId: string; line: number } | null>(null);
+  const breakpointRevision = useRef(0);
+  const breakpointUpdates = useRef(new Map<string, Promise<void>>());
   const [intelligence, setIntelligence] = useState<DiagnosticsSummary>({
     errors: 0,
     warnings: 0,
@@ -728,20 +734,44 @@ export default function App() {
     }
   }
 
-  function toggleBreakpoint(scriptId: string, line: number) {
+  function updateBreakpoints(
+    scriptId: string,
+    change: (breakpoints: EditorBreakpoint[]) => EditorBreakpoint[],
+  ) {
     const target = scriptsRef.current.find((item) => item.id === scriptId);
     if (!target || scriptLanguage(target) !== "csharp") return;
-    const next = toggleBreakpointLine(target.breakpoints, line);
-    update(scriptId, (item) => ({
-      ...item,
-      breakpoints: next,
-    }));
-    if (target.debug) {
-      void invoke("debug_set_breakpoints", {
-        scriptId,
-        lines: next,
-      }).catch(() => {});
-    }
+    const breakpoints = change(target.breakpoints);
+    if (breakpoints === target.breakpoints) return;
+    const apply = (item: Script) => ({ ...item, breakpoints });
+    scriptsRef.current = scriptsRef.current.map((item) => item.id === scriptId ? apply(item) : item);
+    update(scriptId, apply);
+    if (!target.debug) return;
+
+    // Send tab snapshots in edit order, including while debug_script prepares.
+    const send = () => {
+      if (generation.current.get(scriptId) !== target.version || !running.current.has(scriptId)) return;
+      return invoke<void>("debug_set_breakpoints", { scriptId, breakpoints });
+    };
+    const previous = breakpointUpdates.current.get(scriptId);
+    const request = (previous ? previous.then(send) : send()) ?? Promise.resolve();
+    const settled = request.catch((error) => {
+      if (generation.current.get(scriptId) !== target.version) return;
+      update(scriptId, (item) =>
+        item.debug && item.breakpoints === breakpoints
+          ? { ...item, error: `Could not update breakpoints: ${String(error)}` }
+          : item,
+      );
+    }).finally(() => {
+      if (breakpointUpdates.current.get(scriptId) === settled) {
+        breakpointUpdates.current.delete(scriptId);
+      }
+    });
+    breakpointUpdates.current.set(scriptId, settled);
+  }
+
+  function closeConditionEditor() {
+    setConditionTarget(null);
+    editor.current?.focus();
   }
 
   async function debugScript(script: Script) {
@@ -762,6 +792,7 @@ export default function App() {
       output: [],
       running: true,
       status: "Debugging…",
+      breakpoints: item.breakpoints.map(({ error, ...breakpoint }) => breakpoint),
       missingToolchain: undefined,
       version,
       updates: {},
@@ -816,6 +847,19 @@ export default function App() {
         }
         return;
       }
+      if (event.kind === "breakpointError") {
+        const { line, condition, revision } = event.breakpoint;
+        update(script.id, (item) => ({
+          ...item,
+          breakpoints: item.breakpoints.map((breakpoint) =>
+            breakpoint.line === line && breakpoint.condition === condition &&
+            breakpoint.revision === revision
+              ? { ...breakpoint, error: event.message }
+              : breakpoint,
+          ),
+        }));
+        return;
+      }
       if (event.kind === "paused") {
         flush();
         const frames: DebugStackFrame[] =
@@ -836,10 +880,13 @@ export default function App() {
         const selectedFrameId = frames[0]?.id ?? null;
         update(script.id, (item) => ({
           ...item,
-          status: event.line ? `Paused · Line ${event.line}` : "Paused",
+          status: event.reason === "breakpointConditionError"
+            ? "Paused · Breakpoint condition error"
+            : event.line ? `Paused · Line ${event.line}` : "Paused",
           debug: {
             state: "paused",
             pausedLine: event.line,
+            pauseReason: event.reason,
             threadId: event.threadId,
             continuing: false,
             pauseSeq: (item.debug?.pauseSeq ?? 0) + 1,
@@ -933,6 +980,17 @@ export default function App() {
         : item,
     );
     try {
+      // A condition saved just before a step or Continue must be applied first.
+      let pending = breakpointUpdates.current.get(script.id);
+      if (pending) {
+        do {
+          await pending;
+          pending = breakpointUpdates.current.get(script.id);
+        } while (pending);
+        const latest = scriptsRef.current.find((item) => item.id === script.id);
+        if (latest?.debug?.state !== "paused" || latest.debug.pauseSeq !== pauseSeq) return;
+      }
+      if (generation.current.get(script.id) !== script.version || !running.current.has(script.id)) return;
       await invoke(command, {
         scriptId: script.id,
         threadId,
@@ -941,6 +999,7 @@ export default function App() {
       // stepping. Only transition to `running` if no newer `paused` event has
       // already arrived while awaiting the command response.
       update(script.id, (item) =>
+        item.version === script.version &&
         item.debug &&
         item.debug.pauseSeq === pauseSeq &&
         item.debug.state === "paused"
@@ -961,6 +1020,7 @@ export default function App() {
           : item,
       );
     } catch (error) {
+      if (generation.current.get(script.id) !== script.version) return;
       update(script.id, (item) => ({
         ...item,
         error: String(error),
@@ -1560,13 +1620,21 @@ export default function App() {
     });
   }
 
+  const blockingModalOpen =
+    connectionsOpen || secretsOpen || rustBuildCacheOpen || Boolean(pendingCrash);
+  const editingBreakpoint = conditionTarget?.scriptId === active.id
+    ? active.breakpoints.find((item) => item.line === conditionTarget.line)
+    : undefined;
+  const modalOpen = blockingModalOpen || newScriptOpen || Boolean(editingBreakpoint);
+
   // Editor commands read current state instead of their mount-time closure.
   const runActive = useRef(() => {});
   runActive.current = () => {
-    void runScript(active);
+    if (!modalOpen) void runScript(active);
   };
   const debugOrContinueActive = useRef(() => {});
   debugOrContinueActive.current = () => {
+    if (modalOpen) return;
     if (active.debug?.state === "paused") {
       void continueDebug(active);
     } else if (
@@ -1614,11 +1682,13 @@ export default function App() {
       unlisten?.();
     };
   }, []);
-  const blockingModalOpen =
-    connectionsOpen || secretsOpen || rustBuildCacheOpen || Boolean(pendingCrash);
-  const modalOpen = blockingModalOpen || newScriptOpen;
   useEffect(() => {
     const onStepKeyDown = (event: KeyboardEvent) => {
+      if (editingBreakpoint && ["F5", "F10", "F11"].includes(event.key)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (modalOpen || !isActivePaused.current) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.key === "F10" && !event.shiftKey) {
@@ -1637,9 +1707,10 @@ export default function App() {
     };
     window.addEventListener("keydown", onStepKeyDown, true);
     return () => window.removeEventListener("keydown", onStepKeyDown, true);
-  }, [modalOpen]);
+  }, [editingBreakpoint, modalOpen]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (editingBreakpoint) return;
       if (
         event.key === "F5" &&
         !event.metaKey &&
@@ -1675,7 +1746,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [blockingModalOpen, modalOpen, openFindScripts, toggleSidebar]);
+  }, [blockingModalOpen, editingBreakpoint, modalOpen, openFindScripts, toggleSidebar]);
 
   const packages = language === "python" ? scriptPackages(active.source) : [];
   const otherHeader = activeHeader
@@ -2071,9 +2142,11 @@ export default function App() {
                     <Bug size={13} strokeWidth={1.85} aria-hidden="true" />
                     <b>
                       {active.debug.state === "paused"
-                        ? active.debug.pausedLine
-                          ? `Paused on line ${active.debug.pausedLine}`
-                          : "Paused"
+                        ? active.debug.pauseReason === "breakpointConditionError"
+                          ? "Paused · Breakpoint condition error"
+                          : active.debug.pausedLine
+                            ? `Paused on line ${active.debug.pausedLine}`
+                            : "Paused"
                         : "Debugging…"}
                     </b>
                   </span>
@@ -2136,7 +2209,12 @@ export default function App() {
                   }
                   onRun={() => runActive.current()}
                   onDebug={() => debugOrContinueActive.current()}
-                  onToggleBreakpoint={(line) => toggleBreakpoint(active.id, line)}
+                  onToggleBreakpoint={(line) => {
+                    if (!modalOpen) updateBreakpoints(active.id, (list) => toggleBreakpointLine(list, line));
+                  }}
+                  onEditBreakpoint={(line) => {
+                    if (!modalOpen) setConditionTarget({ scriptId: active.id, line });
+                  }}
                   onMount={(instance) => {
                     editor.current = instance;
                   }}
@@ -2320,6 +2398,26 @@ export default function App() {
           </section>
         </div>
       </div>
+      {editingBreakpoint && (
+        <BreakpointConditionEditor
+          key={`${active.id}:${editingBreakpoint.line}`}
+          breakpoint={editingBreakpoint}
+          onClose={closeConditionEditor}
+          onSave={(expression) => {
+            const revision = ++breakpointRevision.current;
+            updateBreakpoints(active.id, (list) => list.map((breakpoint) =>
+              breakpoint.line === editingBreakpoint.line
+                ? { line: breakpoint.line, condition: expression.trim() || undefined, revision }
+                : breakpoint,
+            ));
+            closeConditionEditor();
+          }}
+          onRemove={() => {
+            updateBreakpoints(active.id, (list) => toggleBreakpointLine(list, editingBreakpoint.line));
+            closeConditionEditor();
+          }}
+        />
+      )}
       <ConnectionsDialog
         open={connectionsOpen}
         onClose={() => {

@@ -23,7 +23,7 @@ mod typescript;
 pub mod updates;
 
 pub use csharp::resolve_netcoredbg;
-pub use dap::{DebugEvent, DebugStackFrame};
+pub use dap::{DebugBreakpoint, DebugEvent, DebugStackFrame};
 
 use packages::Packages;
 use secrets::{SecretSnapshot, SecretStore};
@@ -223,6 +223,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 async fn handle_dap_event(
     session: &dap::DapSession,
     message: Value,
+    breakpoints: &dap::BreakpointState,
+    condition_failed: &mut bool,
     emit: &mut (impl FnMut(DebugEvent) + Send),
     stop: &mut watch::Receiver<bool>,
 ) -> bool {
@@ -237,13 +239,46 @@ async fn handle_dap_event(
         body: body.clone(),
     });
     match event.as_str() {
+        "breakpoint" => {
+            let error = tokio::select! {
+                biased;
+                _ = stop.changed() => return true,
+                error = breakpoints.condition_error(&body) => error,
+            };
+            if let Some(error) = error {
+                *condition_failed = true;
+                if let Some(error) = error {
+                    emit(error);
+                }
+            }
+        }
         "stopped" => {
+            let condition_failed = std::mem::take(condition_failed);
             if let Some(thread_id) = body.get("threadId").and_then(Value::as_i64) {
-                let reason = body
+                let mut reason = body
                     .get("reason")
                     .and_then(Value::as_str)
                     .unwrap_or("pause")
                     .to_owned();
+                if condition_failed && reason == "breakpoint" {
+                    let resumed = tokio::select! {
+                        biased;
+                        _ = stop.changed() => return true,
+                        resumed = breakpoints.resume_after_condition_error(session, thread_id) => resumed,
+                    };
+                    match resumed {
+                        Ok(true) => return false,
+                        Ok(false) => {}
+                        Err(error) => emit(DebugEvent::Kernel {
+                            event: KernelEvent {
+                                method: "stream".into(),
+                                params: json!({"runId": 1, "stream": "stderr",
+                                    "text": format!("Could not resume after breakpoint condition error: {error}\n")}),
+                            },
+                        }),
+                    }
+                    reason = "breakpointConditionError".into();
+                }
                 let outcome = tokio::select! {
                     biased;
                     _ = stop.changed() => return true,
@@ -448,7 +483,7 @@ struct ActiveDebug {
 }
 
 impl ActiveDebug {
-    fn new(initial_breakpoints: &[u32]) -> Self {
+    fn new(initial_breakpoints: &[DebugBreakpoint]) -> Self {
         Self {
             stop: watch::channel(false).0,
             done: Arc::new(Mutex::new(())),
@@ -1228,6 +1263,21 @@ impl Supervisor {
         language: Language,
         breakpoints: &[u32],
     ) -> Result<DebugReservation, String> {
+        let breakpoints: Vec<_> = breakpoints
+            .iter()
+            .copied()
+            .map(DebugBreakpoint::from)
+            .collect();
+        self.reserve_debug_session_with_breakpoints(script_id, language, &breakpoints)
+            .await
+    }
+
+    pub async fn reserve_debug_session_with_breakpoints(
+        &self,
+        script_id: &str,
+        language: Language,
+        breakpoints: &[DebugBreakpoint],
+    ) -> Result<DebugReservation, String> {
         if script_id.is_empty() {
             return Err("A script id is required".into());
         }
@@ -1542,9 +1592,10 @@ impl Supervisor {
         }
 
         let mut stopped = false;
+        let mut condition_failed = false;
         let run_outcome: Result<RunResult, String> = async {
             for message in extra_events {
-                if handle_dap_event(&session, message, emit, &mut stop_rx).await {
+                if handle_dap_event(&session, message, &active.breakpoints, &mut condition_failed, emit, &mut stop_rx).await {
                     stopped = true;
                     return Ok(RunResult {
                         ok: false,
@@ -1571,7 +1622,7 @@ impl Supervisor {
                     maybe_dap = dap_events.recv(), if dap_open => {
                         match maybe_dap {
                             Some(message) => {
-                                if handle_dap_event(&session, message, emit, &mut stop_rx).await {
+                                if handle_dap_event(&session, message, &active.breakpoints, &mut condition_failed, emit, &mut stop_rx).await {
                                     stopped = true;
                                     return Ok(RunResult {
                                         ok: false,
@@ -1655,7 +1706,7 @@ impl Supervisor {
         } else {
             // Clear breakpoints so post-run lazy property evaluation or table
             // paging on this retained kernel cannot pause inside a getter.
-            let _ = session.set_breakpoints(&[]).await;
+            let _ = session.clear_breakpoints().await;
             guard.debug_kernel = Some(DebugKernel {
                 transport: Some(DebugTransport {
                     input: tcp_write,
@@ -1715,13 +1766,13 @@ impl Supervisor {
     pub async fn debug_set_breakpoints(
         &self,
         script_id: &str,
-        lines: &[u32],
+        breakpoints: &[DebugBreakpoint],
     ) -> Result<(), String> {
         let active = self.lock_debug_sessions().get(script_id).cloned();
         let Some(active) = active else {
             return Ok(());
         };
-        active.breakpoints.update(lines).await
+        active.breakpoints.update(breakpoints).await
     }
 
     /// Forward an arbitrary DAP request to the active debug adapter for `script_id`.

@@ -19,6 +19,7 @@ const initialPosition = { lineNumber: 1, column: 5 };
 function mountEditor(model?: unknown) {
   let onEdit = () => {};
   let onMouseDown = (_event: unknown) => {};
+  let onContextMenu = (_event: unknown) => {};
   let version = 1;
   let position = initialPosition;
   let decorations: unknown[] = [];
@@ -51,6 +52,10 @@ function mountEditor(model?: unknown) {
       onMouseDown = listener;
       return disposable();
     },
+    onContextMenu: (listener: (event: unknown) => void) => {
+      onContextMenu = listener;
+      return disposable();
+    },
     onDidChangeModelContent: (listener: () => void) => {
       onEdit = listener;
       return disposable();
@@ -61,6 +66,7 @@ function mountEditor(model?: unknown) {
     editor,
     getDecorations: () => decorations,
     mouseDown: (event: unknown) => act(() => onMouseDown(event)),
+    contextMenu: (event: unknown) => act(() => onContextMenu(event)),
     edit: (source: string, cursor = position) => {
       version += 1;
       position = cursor;
@@ -92,7 +98,7 @@ vi.mock("monaco-editor/editor/editor.api.js", () => ({
     EditorOption: { readOnly: 1 },
     MouseTargetType: { GUTTER_GLYPH_MARGIN: 2, CONTENT_TEXT: 6 },
   },
-  KeyMod: { CtrlCmd: 2048 }, KeyCode: { Enter: 3, Period: 89, F5: 63 },
+  KeyMod: { CtrlCmd: 2048, Shift: 1024 }, KeyCode: { Enter: 3, Period: 89, F5: 63, F9: 67 },
   Range: class {
     constructor(
       readonly startLineNumber: number, readonly startColumn: number,
@@ -690,7 +696,7 @@ test("C# editor enables the glyph margin, toggles breakpoints on margin click, a
       id="cs-debug"
       language="csharp"
       source={"var a = 1;\nvar b = 2;\nvar c = 3;\n"}
-      breakpoints={[2, 4]}
+      breakpoints={[{ line: 2 }, { line: 4 }]}
       pausedLine={null}
       onChange={vi.fn()}
       onRun={vi.fn()}
@@ -702,12 +708,12 @@ test("C# editor enables the glyph margin, toggles breakpoints on margin click, a
   const { editor, getDecorations, mouseDown } = mountEditor();
 
   // Clicking the glyph margin toggles the breakpoint on that line.
-  mouseDown({ target: { type: 2, position: { lineNumber: 3 } } });
+  mouseDown({ event: { leftButton: true }, target: { type: 2, position: { lineNumber: 3 } } });
   expect(onToggleBreakpoint).toHaveBeenCalledWith(3);
 
   // Clicking the editor text body does not toggle breakpoints.
   onToggleBreakpoint.mockClear();
-  mouseDown({ target: { type: 6, position: { lineNumber: 3 } } });
+  mouseDown({ event: { leftButton: true }, target: { type: 6, position: { lineNumber: 3 } } });
   expect(onToggleBreakpoint).not.toHaveBeenCalled();
 
   // Breakpoints render glyph decorations.
@@ -728,7 +734,7 @@ test("C# editor enables the glyph margin, toggles breakpoints on margin click, a
       id="cs-debug"
       language="csharp"
       source={"var a = 1;\nvar b = 2;\nvar c = 3;\n"}
-      breakpoints={[2, 4]}
+      breakpoints={[{ line: 2 }, { line: 4 }]}
       pausedLine={2}
       onChange={vi.fn()}
       onRun={vi.fn()}
@@ -763,7 +769,7 @@ test("C# editor enables the glyph margin, toggles breakpoints on margin click, a
       id="cs-debug"
       language="csharp"
       source={"var a = 1;\nvar b = 2;\nvar c = 3;\n"}
-      breakpoints={[2, 4]}
+      breakpoints={[{ line: 2 }, { line: 4 }]}
       pausedLine={2}
       inspectedLine={3}
       onChange={vi.fn()}
@@ -803,7 +809,7 @@ test("non-C# editors disable the glyph margin and ignore margin clicks", () => {
       id="py-nodebug"
       language="python"
       source="print(1)\n"
-      breakpoints={[1]}
+      breakpoints={[{ line: 1 }]}
       pausedLine={1}
       onChange={vi.fn()}
       onRun={vi.fn()}
@@ -812,8 +818,57 @@ test("non-C# editors disable the glyph margin and ignore margin clicks", () => {
   );
   expect(mounted.options?.glyphMargin).toBe(false);
   const { getDecorations, mouseDown } = mountEditor();
-  mouseDown({ target: { type: 2, position: { lineNumber: 1 } } });
+  mouseDown({ event: { leftButton: true }, target: { type: 2, position: { lineNumber: 1 } } });
   expect(onToggleBreakpoint).not.toHaveBeenCalled();
   expect(getDecorations()).toEqual([]);
   view.unmount();
+});
+
+
+test("conditional and errored glyphs expose the expression and error while paused", () => {
+  const onEditBreakpoint = vi.fn();
+  const onToggleBreakpoint = vi.fn();
+  render(
+    <CodeEditor
+      id="cs-conditions"
+      language="csharp"
+      source={"var a = 1;\nvar b = 2;\n"}
+      breakpoints={[
+        { line: 1, condition: "a == 50" },
+        { line: 2, condition: "unknownName", error: "Unknown name" },
+      ]}
+      pausedLine={2}
+      onChange={vi.fn()}
+      onRun={vi.fn()}
+      onEditBreakpoint={onEditBreakpoint}
+      onToggleBreakpoint={onToggleBreakpoint}
+    />,
+  );
+  const { editor, getDecorations, contextMenu, mouseDown } = mountEditor();
+  expect(getDecorations()).toEqual([
+    expect.objectContaining({
+      options: expect.objectContaining({
+        glyphMarginClassName: "debug-breakpoint-glyph debug-conditional-glyph",
+        glyphMarginHoverMessage: { value: expect.stringContaining("a == 50") },
+      }),
+    }),
+    expect.objectContaining({
+      options: expect.objectContaining({
+        glyphMarginClassName: "debug-breakpoint-glyph debug-conditional-glyph debug-breakpoint-error-glyph debug-paused-glyph",
+        glyphMarginHoverMessage: { value: expect.stringContaining("Unknown name") },
+      }),
+    }),
+  ]);
+  const target = { type: 2, position: { lineNumber: 2 } };
+  mouseDown({ event: { leftButton: false }, target });
+  expect(onToggleBreakpoint).not.toHaveBeenCalled();
+  contextMenu({ event: { preventDefault: vi.fn() }, target });
+  expect(onEditBreakpoint).toHaveBeenLastCalledWith(2);
+
+  const action = editor.addAction.mock.calls
+    .map(([action]) => action)
+    .find((action) => action.id === "codingpad.editBreakpointCondition");
+  expect(action?.keybindings).toEqual([1024 | 67]);
+  action?.run(editor as unknown as monaco.editor.ICodeEditor);
+  expect(onEditBreakpoint).toHaveBeenLastCalledWith(1);
 });

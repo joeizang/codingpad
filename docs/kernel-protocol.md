@@ -376,6 +376,25 @@ kernel stays alive for lazy preview expansion, table paging, and export until
 the next Run or Debug in that tab, Reset, tab close, or shutdown; debug-run
 handles are never routed to the warm kernel.
 
+The desktop sends C# breakpoints as `{ line, condition?, revision? }` objects
+when starting Debug and when editing an active session. These edits use the
+same startup queue as plain breakpoints. The host sends `line` and optional
+`condition` in DAP `setBreakpoints.arguments.breakpoints[]`. An empty condition
+in the editor clears it. Breakpoints and their conditions live only while the
+tab is open (D79).
+
+Conditions must evaluate to a Boolean in netcoredbg's expression evaluator,
+which does not support lambdas or LINQ. netcoredbg 3.2.0 verifies the source
+location independently of the condition. If evaluation fails on a hit, it
+emits a `breakpoint` changed event with the evaluation error and then sends an
+ordinary `stopped` event. The host emits `{ kind: "breakpointError", breakpoint,
+message }` using the originally requested line, condition and editor revision.
+The editor marks the breakpoint and displays the error. The host disables that
+condition for the current run and resumes automatically. Editing the condition
+or starting another debug run retries it. If the error interrupts a step or
+automatic resume fails, the host reports a pause with reason
+`breakpointConditionError`.
+
 Stepping and Just My Code (M9.2) build on the same DAP session. While paused on
 a thread, the host accepts `debug_step_over` (DAP `next`), `debug_step_into`
 (DAP `stepIn`), `debug_step_out` (DAP `stepOut`), and `debug_continue` (DAP

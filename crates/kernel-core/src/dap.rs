@@ -9,7 +9,7 @@ use crate::{kill_process_tree, KernelEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -82,6 +82,27 @@ pub(crate) enum StoppedOutcome {
     AutoResumed,
 }
 
+/// A source breakpoint requested by the editor. The revision identifies an edit
+/// when the editor receives an asynchronous error for this breakpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DebugBreakpoint {
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+}
+
+impl From<u32> for DebugBreakpoint {
+    fn from(line: u32) -> Self {
+        Self {
+            line,
+            condition: None,
+            revision: None,
+        }
+    }
+}
+
 /// Events streamed from an active debug run to the desktop UI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -101,6 +122,11 @@ pub enum DebugEvent {
         /// Full call stack including external (.NET, package, kernel, helper) frames.
         #[serde(default, rename = "allFrames")]
         all_frames: Vec<DebugStackFrame>,
+    },
+    /// A condition failed in the adapter and this breakpoint is disabled for this run.
+    BreakpointError {
+        breakpoint: DebugBreakpoint,
+        message: String,
     },
     /// The debugger resumed execution.
     Continued {
@@ -380,9 +406,15 @@ impl DapClient {
     pub(crate) async fn set_breakpoints(
         &self,
         source_path: &str,
-        lines: &[u32],
+        breakpoints: &[DebugBreakpoint],
     ) -> Result<Value, String> {
-        let breakpoints: Vec<Value> = lines.iter().map(|line| json!({ "line": line })).collect();
+        let breakpoints: Vec<Value> = breakpoints
+            .iter()
+            .map(|breakpoint| match &breakpoint.condition {
+                Some(condition) => json!({ "line": breakpoint.line, "condition": condition }),
+                None => json!({ "line": breakpoint.line }),
+            })
+            .collect();
         self.request(
             "setBreakpoints",
             Some(json!({
@@ -543,17 +575,21 @@ pub(crate) struct BreakpointState {
 }
 
 struct BreakpointInner {
-    latest: Vec<u32>,
+    latest: Vec<DebugBreakpoint>,
+    applied: HashMap<i64, DebugBreakpoint>,
+    disabled: HashSet<DebugBreakpoint>,
     version: u64,
     applied_version: Option<u64>,
     session: Option<Arc<DapSession>>,
 }
 
 impl BreakpointState {
-    pub(crate) fn new(initial: &[u32]) -> Self {
+    pub(crate) fn new(initial: &[DebugBreakpoint]) -> Self {
         Self {
             inner: Mutex::new(BreakpointInner {
                 latest: initial.to_vec(),
+                applied: HashMap::new(),
+                disabled: Default::default(),
                 version: 0,
                 applied_version: None,
                 session: None,
@@ -563,78 +599,113 @@ impl BreakpointState {
     }
 
     /// Record the latest requested breakpoints and apply immediately if the
-    /// DAP session has finished startup; otherwise they remain queued until
-    /// `apply_before_configuration_done` / `attach_session`.
-    pub(crate) async fn update(&self, lines: &[u32]) -> Result<(), String> {
+    /// DAP session is ready. Startup applies queued edits before configurationDone
+    /// and flushes later edits when the session attaches.
+    pub(crate) async fn update(&self, breakpoints: &[DebugBreakpoint]) -> Result<(), String> {
         let session = {
             let mut inner = self.inner.lock().await;
-            inner.latest = lines.to_vec();
+            inner.latest = breakpoints.to_vec();
+            inner
+                .disabled
+                .retain(|breakpoint| breakpoints.contains(breakpoint));
             inner.version = inner.version.wrapping_add(1);
             inner.session.clone()
         };
         if let Some(session) = session {
-            self.flush(&session).await?;
+            self.apply(&session.client, &session.source_path).await?;
         }
         Ok(())
     }
 
-    /// Apply the latest queued breakpoints right after `initialized` and before
-    /// `configurationDone`, looping if newer toggles arrive while sending.
-    pub(crate) async fn apply_before_configuration_done(
-        &self,
-        client: &DapClient,
-        source_path: &str,
-    ) -> Result<(), String> {
-        let _apply = self.apply_lock.lock().await;
-        loop {
-            let (lines, version) = {
-                let inner = self.inner.lock().await;
-                (inner.latest.clone(), inner.version)
-            };
-            client.set_breakpoints(source_path, &lines).await?;
-            let mut inner = self.inner.lock().await;
-            inner.applied_version = Some(version);
-            if inner.version == version {
-                return Ok(());
-            }
-        }
-    }
-
-    /// Mark the DAP session as ready and flush any toggles that arrived while
-    /// `configurationDone` / `launch` was completing.
+    /// Mark the session ready and flush edits made during configurationDone.
     pub(crate) async fn attach_session(&self, session: Arc<DapSession>) -> Result<(), String> {
-        let needs_flush = {
-            let mut inner = self.inner.lock().await;
-            inner.session = Some(Arc::clone(&session));
-            inner.applied_version != Some(inner.version)
-        };
-        if needs_flush {
-            self.flush(&session).await?;
-        }
-        Ok(())
+        self.inner.lock().await.session = Some(Arc::clone(&session));
+        self.apply(&session.client, &session.source_path).await
     }
 
     pub(crate) async fn session(&self) -> Option<Arc<DapSession>> {
         self.inner.lock().await.session.clone()
     }
 
-    async fn flush(&self, session: &DapSession) -> Result<(), String> {
+    async fn apply(&self, client: &DapClient, source_path: &str) -> Result<(), String> {
         let _apply = self.apply_lock.lock().await;
         loop {
-            let (lines, version) = {
+            let (breakpoints, version) = {
                 let inner = self.inner.lock().await;
                 if inner.applied_version == Some(inner.version) {
                     return Ok(());
                 }
-                (inner.latest.clone(), inner.version)
+                let enabled = inner
+                    .latest
+                    .iter()
+                    .filter(|breakpoint| !inner.disabled.contains(*breakpoint))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (enabled, inner.version)
             };
-            session.set_breakpoints(&lines).await?;
+            let response = client.set_breakpoints(source_path, &breakpoints).await?;
             let mut inner = self.inner.lock().await;
-            inner.applied_version = Some(version);
-            if inner.version == version {
-                return Ok(());
+            inner.applied.clear();
+            if let Some(results) = response["breakpoints"].as_array() {
+                for (result, breakpoint) in results.iter().zip(breakpoints) {
+                    if let Some(id) = result["id"].as_i64() {
+                        inner.applied.insert(id, breakpoint);
+                    }
+                }
             }
+            inner.applied_version = Some(version);
         }
+    }
+
+    /// netcoredbg emits this changed event just before its ordinary breakpoint stop.
+    /// Match the adapter ID and the echoed expression to the actual requested line,
+    /// even when the adapter has moved the breakpoint to a different executable line.
+    pub(crate) async fn condition_error(&self, body: &Value) -> Option<Option<DebugEvent>> {
+        let failure = &body["breakpoint"];
+        let message = failure["message"].as_str()?;
+        let condition_and_error = message.strip_prefix(
+            "The condition for a breakpoint failed to execute. The condition was '",
+        )?;
+        let _apply = self.apply_lock.lock().await;
+        let mut inner = self.inner.lock().await;
+        let event = (|| {
+            let breakpoint = inner.applied.get(&failure["id"].as_i64()?)?.clone();
+            let error = condition_and_error
+                .strip_prefix(breakpoint.condition.as_deref()?)?
+                .strip_prefix("'. The error returned was '")?
+                .strip_suffix("'.")?;
+            if !inner.latest.contains(&breakpoint) || !inner.disabled.insert(breakpoint.clone()) {
+                return None;
+            }
+            inner.version = inner.version.wrapping_add(1);
+            Some(DebugEvent::BreakpointError {
+                breakpoint,
+                message: error.trim().to_owned(),
+            })
+        })();
+        // A stale error still accounts for the following adapter stop.
+        Some(event)
+    }
+
+    pub(crate) async fn resume_after_condition_error(
+        &self,
+        session: &DapSession,
+        thread_id: i64,
+    ) -> Result<bool, String> {
+        let interrupted_step = {
+            let mut state = session.pause_state.lock().await;
+            state.paused_thread = None;
+            state.generation = state.generation.wrapping_add(1);
+            state.jmc.origin.is_some()
+        };
+        self.apply(&session.client, &session.source_path).await?;
+        if interrupted_step {
+            // A condition error can interrupt a step. Surface the location so
+            // the user can finish stepping from there.
+            return Ok(false);
+        }
+        session.client.continue_execution(thread_id).await?;
+        Ok(true)
     }
 }
 
@@ -808,7 +879,7 @@ impl DapSession {
             _ = stop.changed() => Err("Debug session stopped".into()),
             result = async {
                 breakpoints
-                    .apply_before_configuration_done(&client, &source_path)
+                    .apply(&client, &source_path)
                     .await?;
                 client.configuration_done().await?;
                 if !launch_done {
@@ -1134,8 +1205,8 @@ impl DapSession {
         Ok(())
     }
 
-    pub(crate) async fn set_breakpoints(&self, lines: &[u32]) -> Result<Value, String> {
-        self.client.set_breakpoints(&self.source_path, lines).await
+    pub(crate) async fn clear_breakpoints(&self) -> Result<Value, String> {
+        self.client.set_breakpoints(&self.source_path, &[]).await
     }
 
     pub(crate) async fn request(
@@ -1384,7 +1455,7 @@ mod tests {
 
         let (client, events) = DapClient::from_streams(client_read, client_write, None);
         let (_stop_tx, mut stop_rx) = watch::channel(false);
-        let breakpoints = BreakpointState::new(&[4]);
+        let breakpoints = BreakpointState::new(&[4.into()]);
         let (session, buffered, mut events) = DapSession::handshake(
             client,
             events,
@@ -1567,8 +1638,8 @@ mod tests {
 
         let update_task = tokio::spawn(async move {
             launch_seen_rx.await.unwrap();
-            bp_updater.update(&[3]).await.unwrap();
-            bp_updater.update(&[7, 12]).await.unwrap();
+            bp_updater.update(&[3.into()]).await.unwrap();
+            bp_updater.update(&[7.into(), 12.into()]).await.unwrap();
             let _ = release_init_tx.send(());
         });
 
@@ -1684,7 +1755,7 @@ mod tests {
 
         let (client, events) = DapClient::from_streams(client_read, client_write, None);
         let (_stop_tx, mut stop_rx) = watch::channel(false);
-        let breakpoints = BreakpointState::new(&[3]);
+        let breakpoints = BreakpointState::new(&[3.into()]);
         let (session, _, _) = DapSession::handshake(
             client,
             events,

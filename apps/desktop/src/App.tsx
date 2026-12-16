@@ -2213,7 +2213,13 @@ export default function App() {
                     if (!modalOpen) updateBreakpoints(active.id, (list) => toggleBreakpointLine(list, line));
                   }}
                   onEditBreakpoint={(line) => {
-                    if (!modalOpen) setConditionTarget({ scriptId: active.id, line });
+                    if (modalOpen) return;
+                    updateBreakpoints(active.id, (list) =>
+                      list.some((breakpoint) => breakpoint.line === line)
+                        ? list
+                        : toggleBreakpointLine(list, line),
+                    );
+                    setConditionTarget({ scriptId: active.id, line });
                   }}
                   onMount={(instance) => {
                     editor.current = instance;

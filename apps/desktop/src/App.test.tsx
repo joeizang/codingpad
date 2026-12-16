@@ -82,8 +82,12 @@ vi.mock("./CodeEditor", () => ({
           />
         </>
       )}
-      {breakpoints?.some(({ line }) => line === 2) && (
-        <button type="button" onClick={() => onEditBreakpoint?.(2)}>Edit breakpoint line 2</button>
+      {onEditBreakpoint && (
+        <button type="button" onClick={() => onEditBreakpoint(2)}>
+          {breakpoints?.some(({ line }) => line === 2)
+            ? "Edit breakpoint line 2"
+            : "Add conditional breakpoint line 2"}
+        </button>
       )}
       <textarea
         aria-label="Code"
@@ -2598,7 +2602,7 @@ test("F10 does nothing while the New Script menu is open", async () => {
 });
 
 
-test("edits, clears and removes conditions and guards debugger shortcuts and stale errors", async () => {
+test("adds, edits, clears and removes conditions and guards debugger shortcuts and stale errors", async () => {
   let channel: { onmessage: (event: DebugEvent) => void } | undefined;
   let finish: (value: { ok: boolean }) => void = () => {};
   let finishBreakpointUpdate: () => void = () => {};
@@ -2615,9 +2619,9 @@ test("edits, clears and removes conditions and guards debugger shortcuts and sta
   });
   render(<App />);
   createScript("C#");
-  fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 2" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add conditional breakpoint line 2" }));
+  expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2");
   const edit = screen.getByRole("button", { name: "Edit breakpoint line 2" });
-  fireEvent.click(edit);
   const input = () => screen.getByRole("textbox", { name: "C# condition" });
   const dialog = () => screen.getByRole("dialog", { name: "Breakpoint on line 2" });
   expect(input()).toHaveFocus();

@@ -238,6 +238,7 @@ export default function CodeEditor({
   const inspectedLineRef = useRef(inspectedLine);
   inspectedLineRef.current = inspectedLine;
   const debugDecorations = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const refreshBreakpointContext = useRef<(() => void) | null>(null);
   const editorOptions = useMemo(() => editorOptionsForLanguage(language), [language]);
   const completeSql = useMemo(() => createSqlCompletions(sqlSchema), [sqlSchema]);
   const completeSqlRef = useRef(completeSql);
@@ -438,6 +439,7 @@ export default function CodeEditor({
 
   useEffect(() => {
     applyDebugDecorations();
+    refreshBreakpointContext.current?.();
   }, [language, breakpoints, pausedLine, inspectedLine]);
 
   useEffect(() => {
@@ -619,9 +621,19 @@ export default function CodeEditor({
         editorRef.current = editor;
         const position = editor.getPosition?.();
         if (position) onCursorRef.current?.(position.lineNumber, position.column);
-        editor.onDidChangeCursorPosition?.((event) =>
-          onCursorRef.current?.(event.position.lineNumber, event.position.column),
-        );
+        const breakpointContextKey = "codingpadBreakpointAtCursor";
+        const breakpointAtCursor = language === "csharp"
+          ? editor.createContextKey<boolean>(breakpointContextKey, false)
+          : undefined;
+        const hasBreakpoint = (line: number | undefined) =>
+          breakpointsRef.current.some((item) => item.line === line);
+        refreshBreakpointContext.current = () =>
+          breakpointAtCursor?.set(hasBreakpoint(editor.getPosition()?.lineNumber));
+        refreshBreakpointContext.current();
+        const cursorChange = editor.onDidChangeCursorPosition?.((event) => {
+          refreshBreakpointContext.current?.();
+          onCursorRef.current?.(event.position.lineNumber, event.position.column);
+        });
         const reportReady = () => {
           // Readiness means the mounted editor can receive input, with its run
           // command and completion/hover providers installed, after a paint.
@@ -653,16 +665,15 @@ export default function CodeEditor({
             onToggleBreakpointRef.current?.(line);
           }
         });
-        const editBreakpoint = (line: number) => {
-          if (breakpointsRef.current.some((item) => item.line === line)) {
-            onEditBreakpointRef.current?.(line);
-          }
+        const editBreakpoint = (editor: monaco.editor.ICodeEditor) => {
+          const position = editor.getPosition();
+          if (position) onEditBreakpointRef.current?.(position.lineNumber);
         };
         const contextMenu = editor.onContextMenu?.((event) => {
           const line = event.target.position?.lineNumber;
-          if (language === "csharp" && event.target.type === glyphTarget && line) {
+          if (language === "csharp" && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
             event.event.preventDefault();
-            editBreakpoint(line);
+            onEditBreakpointRef.current?.(line);
           }
         });
         const breakpointActions = language === "csharp" ? [
@@ -677,13 +688,19 @@ export default function CodeEditor({
           }),
           editor.addAction({
             id: "codingpad.editBreakpointCondition",
-            label: "Edit Breakpoint Condition",
+            label: "Edit Breakpoint Condition…",
+            precondition: breakpointContextKey,
             keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F9],
             contextMenuGroupId: "debug",
-            run: (editor) => {
-              const position = editor.getPosition();
-              if (position) editBreakpoint(position.lineNumber);
-            },
+            run: editBreakpoint,
+          }),
+          editor.addAction({
+            id: "codingpad.addConditionalBreakpoint",
+            label: "Add Conditional Breakpoint…",
+            precondition: `!${breakpointContextKey}`,
+            keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F9],
+            contextMenuGroupId: "debug",
+            run: editBreakpoint,
           }),
         ] : [];
         const suggest = editor.addAction({
@@ -697,6 +714,9 @@ export default function CodeEditor({
           suggest.dispose();
           mouseDown?.dispose();
           contextMenu?.dispose();
+          cursorChange?.dispose();
+          breakpointAtCursor?.reset();
+          refreshBreakpointContext.current = null;
           breakpointActions.forEach((action) => action.dispose());
           debugDecorations.current?.clear();
           debugDecorations.current = null;

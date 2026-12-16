@@ -224,7 +224,7 @@ async fn handle_dap_event(
     session: &dap::DapSession,
     message: Value,
     breakpoints: &dap::BreakpointState,
-    condition_failed: &mut bool,
+    condition_failure: &mut Option<dap::ConditionFailure>,
     emit: &mut (impl FnMut(DebugEvent) + Send),
     stop: &mut watch::Receiver<bool>,
 ) -> bool {
@@ -243,70 +243,63 @@ async fn handle_dap_event(
             let error = tokio::select! {
                 biased;
                 _ = stop.changed() => return true,
-                error = breakpoints.condition_error(&body) => error,
+                error = breakpoints.breakpoint_changed(&body) => error,
             };
-            if let Some(error) = error {
-                *condition_failed = true;
-                if let Some(error) = error {
-                    emit(error);
-                }
+            if let Some((failure, error)) = error {
+                *condition_failure = Some(failure);
+                emit(error);
             }
         }
         "stopped" => {
-            let condition_failed = std::mem::take(condition_failed);
+            let condition_stop = condition_failure.take().map(|failure| dap::ConditionStop {
+                breakpoints,
+                failure,
+                hit_ids: body.get("hitBreakpointIds"),
+            });
             if let Some(thread_id) = body.get("threadId").and_then(Value::as_i64) {
-                let mut reason = body
+                let reason = body
                     .get("reason")
                     .and_then(Value::as_str)
                     .unwrap_or("pause")
                     .to_owned();
-                if condition_failed && reason == "breakpoint" {
-                    let resumed = tokio::select! {
-                        biased;
-                        _ = stop.changed() => return true,
-                        resumed = breakpoints.resume_after_condition_error(session, thread_id) => resumed,
-                    };
-                    match resumed {
-                        Ok(true) => return false,
-                        Ok(false) => {}
-                        Err(error) => emit(DebugEvent::Kernel {
-                            event: KernelEvent {
-                                method: "stream".into(),
-                                params: json!({"runId": 1, "stream": "stderr",
-                                    "text": format!("Could not resume after breakpoint condition error: {error}\n")}),
-                            },
-                        }),
-                    }
-                    reason = "breakpointConditionError".into();
-                }
                 let outcome = tokio::select! {
                     biased;
                     _ = stop.changed() => return true,
-                    outcome = session.handle_stopped(thread_id, reason) => outcome,
+                    outcome = session.handle_stopped(thread_id, reason, condition_stop) => outcome,
                 };
-                if let dap::StoppedOutcome::Paused { event, note } = outcome {
-                    if let Some(text) = note {
-                        emit(DebugEvent::Kernel {
-                            event: KernelEvent {
-                                method: "stream".into(),
-                                params: json!({
-                                    "runId": 1,
-                                    "stream": "stderr",
-                                    "text": format!("{text}\n"),
-                                }),
-                            },
-                        });
-                    }
+                let (note, paused) = match outcome {
+                    dap::StoppedOutcome::Paused { event, note } => (note, Some(event)),
+                    dap::StoppedOutcome::ResumedAfterConditionError => (
+                        Some("Resumed after disabling a breakpoint with a condition error".into()),
+                        None,
+                    ),
+                    dap::StoppedOutcome::AutoResumed => (None, None),
+                };
+                if let Some(text) = note {
+                    emit(DebugEvent::Kernel {
+                        event: KernelEvent {
+                            method: "stream".into(),
+                            params: json!({
+                                "runId": 1,
+                                "stream": "stderr",
+                                "text": format!("{text}\n"),
+                            }),
+                        },
+                    });
+                }
+                if let Some(event) = paused {
                     emit(event);
                 }
             }
         }
         "continued" => {
+            *condition_failure = None;
             let thread_id = body.get("threadId").and_then(Value::as_i64);
             session.handle_continued().await;
             emit(DebugEvent::Continued { thread_id });
         }
         "terminated" | "exited" => {
+            *condition_failure = None;
             session.handle_terminated().await;
         }
         _ => {}
@@ -1592,10 +1585,10 @@ impl Supervisor {
         }
 
         let mut stopped = false;
-        let mut condition_failed = false;
+        let mut condition_failure = None;
         let run_outcome: Result<RunResult, String> = async {
             for message in extra_events {
-                if handle_dap_event(&session, message, &active.breakpoints, &mut condition_failed, emit, &mut stop_rx).await {
+                if handle_dap_event(&session, message, &active.breakpoints, &mut condition_failure, emit, &mut stop_rx).await {
                     stopped = true;
                     return Ok(RunResult {
                         ok: false,
@@ -1622,7 +1615,7 @@ impl Supervisor {
                     maybe_dap = dap_events.recv(), if dap_open => {
                         match maybe_dap {
                             Some(message) => {
-                                if handle_dap_event(&session, message, &active.breakpoints, &mut condition_failed, emit, &mut stop_rx).await {
+                                if handle_dap_event(&session, message, &active.breakpoints, &mut condition_failure, emit, &mut stop_rx).await {
                                     stopped = true;
                                     return Ok(RunResult {
                                         ok: false,

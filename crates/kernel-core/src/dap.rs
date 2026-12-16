@@ -75,11 +75,12 @@ pub(crate) enum StoppedOutcome {
     /// short diagnostic note for run output).
     Paused {
         event: DebugEvent,
-        note: Option<&'static str>,
+        note: Option<String>,
     },
     /// The stop landed outside the user's script and was automatically resumed
     /// (`stepOut` back into the script, or `continue` when leaving the script).
     AutoResumed,
+    ResumedAfterConditionError,
 }
 
 /// A source breakpoint requested by the editor. The revision identifies an edit
@@ -576,11 +577,68 @@ pub(crate) struct BreakpointState {
 
 struct BreakpointInner {
     latest: Vec<DebugBreakpoint>,
-    applied: HashMap<i64, DebugBreakpoint>,
+    applied: Vec<AppliedBreakpoint>,
     disabled: HashSet<DebugBreakpoint>,
     version: u64,
     applied_version: Option<u64>,
     session: Option<Arc<DapSession>>,
+}
+
+struct AppliedBreakpoint {
+    requested: DebugBreakpoint,
+    id: Option<i64>,
+    bound_line: Option<u32>,
+}
+
+pub(crate) struct ConditionFailure {
+    id: i64,
+    line: Option<u32>,
+    version: u64,
+    competing_breakpoint: bool,
+}
+
+pub(crate) struct ConditionStop<'a> {
+    pub(crate) breakpoints: &'a BreakpointState,
+    pub(crate) failure: ConditionFailure,
+    pub(crate) hit_ids: Option<&'a Value>,
+}
+
+enum ConditionResume {
+    Unrelated,
+    Interrupted,
+    Resumed,
+}
+
+fn bound_breakpoint_line(body: &Value) -> Option<u32> {
+    if body["verified"].as_bool() == Some(false) {
+        return None;
+    }
+    u32::try_from(body["line"].as_u64()?)
+        .ok()
+        .filter(|line| *line > 0)
+}
+
+fn condition_error_message(message: &str, condition: &str) -> Option<String> {
+    let message = message.trim();
+    let message = message
+        .strip_prefix("Breakpoint error: ")
+        .unwrap_or(message);
+    let details = message
+        .strip_prefix("The condition for a breakpoint failed to execute. The condition was '")
+        .or_else(|| {
+            message.strip_prefix(
+                "The condition for a breakpoint failed to evaluate and will be removed. The condition was '",
+            )
+        })?
+        .strip_prefix(condition)?;
+    if details == "'." {
+        return Some(message.to_owned());
+    }
+    let error = details.strip_prefix("'. The error returned was '")?;
+    let error = error
+        .strip_suffix("'.")
+        .or_else(|| error.rsplit_once("'. - ").map(|(error, _location)| error))?;
+    Some(error.trim().to_owned())
 }
 
 impl BreakpointState {
@@ -588,7 +646,7 @@ impl BreakpointState {
         Self {
             inner: Mutex::new(BreakpointInner {
                 latest: initial.to_vec(),
-                applied: HashMap::new(),
+                applied: Vec::new(),
                 disabled: Default::default(),
                 version: 0,
                 applied_version: None,
@@ -635,77 +693,155 @@ impl BreakpointState {
                 if inner.applied_version == Some(inner.version) {
                     return Ok(());
                 }
-                let enabled = inner
+                let mut enabled = inner
                     .latest
                     .iter()
                     .filter(|breakpoint| !inner.disabled.contains(*breakpoint))
                     .cloned()
                     .collect::<Vec<_>>();
-                (enabled, inner.version)
+                // netcoredbg may keep an old binding when duplicate requests
+                // on a line are replaced by one. Remove the line before
+                // reinstalling its surviving breakpoint.
+                let mut removed_line = false;
+                enabled.retain(|breakpoint| {
+                    let bindings = || {
+                        inner
+                            .applied
+                            .iter()
+                            .filter(|applied| applied.requested.line == breakpoint.line)
+                    };
+                    let reset = bindings().nth(1).is_some()
+                        && bindings().any(|applied| {
+                            inner.disabled.contains(&applied.requested)
+                                || !inner.latest.contains(&applied.requested)
+                        });
+                    removed_line |= reset;
+                    !reset
+                });
+                (enabled, (!removed_line).then_some(inner.version))
             };
             let response = client.set_breakpoints(source_path, &breakpoints).await?;
             let mut inner = self.inner.lock().await;
-            inner.applied.clear();
-            if let Some(results) = response["breakpoints"].as_array() {
-                for (result, breakpoint) in results.iter().zip(breakpoints) {
-                    if let Some(id) = result["id"].as_i64() {
-                        inner.applied.insert(id, breakpoint);
+            let results = response["breakpoints"]
+                .as_array()
+                .filter(|results| results.len() == breakpoints.len());
+            inner.applied = breakpoints
+                .into_iter()
+                .enumerate()
+                .map(|(index, requested)| {
+                    let result = results.map_or(&Value::Null, |results| &results[index]);
+                    AppliedBreakpoint {
+                        requested,
+                        id: result["id"].as_i64(),
+                        bound_line: bound_breakpoint_line(result),
                     }
-                }
-            }
-            inner.applied_version = Some(version);
+                })
+                .collect();
+            inner.applied_version = version;
         }
     }
 
-    /// netcoredbg emits this changed event just before its ordinary breakpoint stop.
-    /// Match the adapter ID and the echoed expression to the actual requested line,
-    /// even when the adapter has moved the breakpoint to a different executable line.
-    pub(crate) async fn condition_error(&self, body: &Value) -> Option<Option<DebugEvent>> {
+    /// Track the adapter's resolved line and match condition errors to the
+    /// requested breakpoint by ID and echoed expression.
+    pub(crate) async fn breakpoint_changed(
+        &self,
+        body: &Value,
+    ) -> Option<(ConditionFailure, DebugEvent)> {
         let failure = &body["breakpoint"];
-        let message = failure["message"].as_str()?;
-        let condition_and_error = message.strip_prefix(
-            "The condition for a breakpoint failed to execute. The condition was '",
-        )?;
+        let id = failure["id"].as_i64()?;
         let _apply = self.apply_lock.lock().await;
         let mut inner = self.inner.lock().await;
-        let event = (|| {
-            let breakpoint = inner.applied.get(&failure["id"].as_i64()?)?.clone();
-            let error = condition_and_error
-                .strip_prefix(breakpoint.condition.as_deref()?)?
-                .strip_prefix("'. The error returned was '")?
-                .strip_suffix("'.")?;
-            if !inner.latest.contains(&breakpoint) || !inner.disabled.insert(breakpoint.clone()) {
+        let Some(message) = failure["message"].as_str() else {
+            let bound_line = bound_breakpoint_line(failure);
+            for applied in inner
+                .applied
+                .iter_mut()
+                .filter(|applied| applied.id == Some(id))
+            {
+                applied.bound_line = bound_line;
+            }
+            return None;
+        };
+        let mut matches = inner.applied.iter().filter_map(|applied| {
+            let breakpoint = &applied.requested;
+            if applied.id != Some(id)
+                || !inner.latest.contains(breakpoint)
+                || inner.disabled.contains(breakpoint)
+            {
                 return None;
             }
-            inner.version = inner.version.wrapping_add(1);
-            Some(DebugEvent::BreakpointError {
+            let error = condition_error_message(message, breakpoint.condition.as_deref()?)?;
+            Some((applied, error))
+        });
+        let (applied, message) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let line = bound_breakpoint_line(failure).or(applied.bound_line);
+        let breakpoint = applied.requested.clone();
+        inner.disabled.insert(breakpoint.clone());
+        inner.version = inner.version.wrapping_add(1);
+        let failure = ConditionFailure {
+            id,
+            line,
+            version: inner.version,
+            competing_breakpoint: inner.has_enabled_breakpoint_at(line),
+        };
+        Some((
+            failure,
+            DebugEvent::BreakpointError {
                 breakpoint,
-                message: error.trim().to_owned(),
-            })
-        })();
-        // A stale error still accounts for the following adapter stop.
-        Some(event)
+                message,
+            },
+        ))
     }
 
-    pub(crate) async fn resume_after_condition_error(
+    async fn resume_after_condition_error(
         &self,
         session: &DapSession,
         thread_id: i64,
-    ) -> Result<bool, String> {
-        let interrupted_step = {
-            let mut state = session.pause_state.lock().await;
-            state.paused_thread = None;
-            state.generation = state.generation.wrapping_add(1);
-            state.jmc.origin.is_some()
-        };
+        failure: ConditionFailure,
+        hit_ids: Option<&Value>,
+        top_line: Option<u32>,
+    ) -> Result<ConditionResume, String> {
         self.apply(&session.client, &session.source_path).await?;
-        if interrupted_step {
-            // A condition error can interrupt a step. Surface the location so
-            // the user can finish stepping from there.
-            return Ok(false);
+        let inner = self.inner.lock().await;
+        if inner.version != failure.version
+            || failure.competing_breakpoint
+            || inner.has_enabled_breakpoint_at(top_line)
+            || !failure.matches_stop(top_line, hit_ids)
+        {
+            return Ok(ConditionResume::Unrelated);
         }
+        let mut state = session.pause_state.lock().await;
+        if state.jmc.origin.is_some() {
+            return Ok(ConditionResume::Interrupted);
+        }
+        state.paused_thread = None;
+        state.generation = state.generation.wrapping_add(1);
         session.client.continue_execution(thread_id).await?;
-        Ok(true)
+        Ok(ConditionResume::Resumed)
+    }
+}
+
+impl BreakpointInner {
+    fn has_enabled_breakpoint_at(&self, line: Option<u32>) -> bool {
+        self.applied.iter().any(|applied| {
+            Some(applied.bound_line.unwrap_or(applied.requested.line)) == line
+                && !self.disabled.contains(&applied.requested)
+        })
+    }
+}
+
+impl ConditionFailure {
+    fn matches_stop(&self, top_line: Option<u32>, hit_ids: Option<&Value>) -> bool {
+        self.line.is_some()
+            && self.line == top_line
+            && hit_ids.is_none_or(|ids| {
+                ids.as_array().is_some_and(|ids| {
+                    !ids.is_empty() && ids.iter().all(|id| id.as_i64() == Some(self.id))
+                })
+            })
     }
 }
 
@@ -967,9 +1103,15 @@ impl DapSession {
     /// - If no script frame remains on the stack (e.g., stepped out of top
     ///   level or over the last line into kernel code), issue `continue` so the
     ///   run finishes normally without pausing outside the script.
-    pub(crate) async fn handle_stopped(&self, thread_id: i64, reason: String) -> StoppedOutcome {
+    pub(crate) async fn handle_stopped(
+        &self,
+        thread_id: i64,
+        mut reason: String,
+        condition_stop: Option<ConditionStop<'_>>,
+    ) -> StoppedOutcome {
         {
             let mut state = self.pause_state.lock().await;
+            state.paused_thread = None;
             state.generation = state.generation.wrapping_add(1);
         }
         let stack_body = match self
@@ -984,7 +1126,51 @@ impl DapSession {
                     .await
             }
         };
-        let Ok(body) = stack_body else {
+        let all_frames = stack_body.as_ref().map_or_else(
+            |_| Vec::new(),
+            |body| parse_stack_frames(body, &self.source_path, self.format_script_frame_name),
+        );
+        let script_frames: Vec<DebugStackFrame> = all_frames
+            .iter()
+            .filter(|frame| frame.script)
+            .cloned()
+            .collect();
+
+        let mut note = None;
+        let condition_stop = if let Some(ConditionStop {
+            breakpoints,
+            failure,
+            hit_ids,
+        }) = condition_stop
+        {
+            let top_line = all_frames
+                .first()
+                .filter(|top| top.script && reason == "breakpoint")
+                .and_then(|top| top.line);
+            let matches_stop =
+                failure.matches_stop(top_line, hit_ids) && !failure.competing_breakpoint;
+            match breakpoints
+                .resume_after_condition_error(self, thread_id, failure, hit_ids, top_line)
+                .await
+            {
+                Ok(ConditionResume::Resumed) => return StoppedOutcome::ResumedAfterConditionError,
+                Ok(ConditionResume::Unrelated) => {}
+                Ok(ConditionResume::Interrupted) => reason = "breakpointConditionError".into(),
+                Err(error) => {
+                    if matches_stop {
+                        reason = "breakpointConditionError".into();
+                    }
+                    note = Some(format!(
+                        "Could not update breakpoints or resume after a condition error: {error}"
+                    ));
+                }
+            }
+            true
+        } else {
+            false
+        };
+
+        if stack_body.is_err() || (condition_stop && script_frames.is_empty()) {
             let mut state = self.pause_state.lock().await;
             state.jmc.reset(false);
             state.paused_thread = Some(thread_id);
@@ -998,22 +1184,15 @@ impl DapSession {
                     frames: Vec::new(),
                     all_frames: Vec::new(),
                 },
-                note: None,
+                note,
             };
-        };
-
-        let all_frames =
-            parse_stack_frames(&body, &self.source_path, self.format_script_frame_name);
-        let script_frames: Vec<DebugStackFrame> = all_frames
-            .iter()
-            .filter(|frame| frame.script)
-            .cloned()
-            .collect();
+        }
 
         if let Some(top) = all_frames.first().filter(|frame| frame.script) {
             let follow_up_action = {
                 let mut state = self.pause_state.lock().await;
-                let returned_to_origin_line = state.jmc.stepped_out_of_external
+                let returned_to_origin_line = !condition_stop
+                    && state.jmc.stepped_out_of_external
                     && state.jmc.auto_steps < MAX_JMC_AUTO_STEPS
                     && state.jmc.origin.as_ref().is_some_and(|origin| {
                         (origin.from_fallback_pause || origin.action == StepAction::Into)
@@ -1056,7 +1235,7 @@ impl DapSession {
                     frames: script_frames,
                     all_frames,
                 },
-                note: None,
+                note,
             };
         }
 
@@ -1070,7 +1249,7 @@ impl DapSession {
             let can_step_out = {
                 let mut state = self.pause_state.lock().await;
                 let stuck = signature.is_some() && state.jmc.last_external_stop == signature;
-                if state.jmc.auto_steps < MAX_JMC_AUTO_STEPS && !stuck {
+                if !condition_stop && state.jmc.auto_steps < MAX_JMC_AUTO_STEPS && !stuck {
                     state.jmc.auto_steps += 1;
                     state.jmc.stepped_out_of_external = true;
                     state.jmc.last_external_stop = signature;
@@ -1097,7 +1276,7 @@ impl DapSession {
                     frames: script_frames,
                     all_frames,
                 },
-                note: Some(JMC_EXTERNAL_PAUSE_NOTE),
+                note: note.or_else(|| (!condition_stop).then(|| JMC_EXTERNAL_PAUSE_NOTE.into())),
             };
         }
 
@@ -1296,6 +1475,65 @@ fn paths_match(left: &str, right: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn matches_netcoredbg_condition_errors() {
+        let message = "The condition for a breakpoint failed to execute. The condition was 'i =='. The error returned was 'Expected expression\n'.";
+        assert_eq!(
+            condition_error_message(message, "i ==").as_deref(),
+            Some("Expected expression"),
+        );
+        assert_eq!(condition_error_message(message, "i == 50"), None);
+    }
+
+    #[test]
+    fn matches_dncdbg_condition_errors() {
+        let plain = "The condition for a breakpoint failed to evaluate and will be removed. The condition was 'i =='.";
+        assert_eq!(
+            condition_error_message(plain, "i ==").as_deref(),
+            Some(plain)
+        );
+        let with_details = format!("Breakpoint error: {plain} The error returned was 'Malformed syntax.'. - /work/script.cs:4:5\n");
+        assert_eq!(
+            condition_error_message(&with_details, "i ==").as_deref(),
+            Some("Malformed syntax."),
+        );
+        assert_eq!(condition_error_message(&with_details, "i == 50"), None);
+    }
+
+    #[tokio::test]
+    async fn reused_id_with_stale_condition_cannot_match_a_stop() {
+        let current = DebugBreakpoint {
+            line: 3,
+            condition: Some("i == 50".into()),
+            revision: Some(2),
+        };
+        let state = BreakpointState::new(std::slice::from_ref(&current));
+        state.inner.lock().await.applied.push(AppliedBreakpoint {
+            requested: current,
+            id: Some(1),
+            bound_line: Some(4),
+        });
+        let mut body = json!({
+            "reason": "changed",
+            "breakpoint": {
+                "id": 1, "line": 4, "verified": true,
+                "message": "The condition for a breakpoint failed to execute. The condition was 'missingName'. The error returned was 'Unknown name'."
+            }
+        });
+        assert!(state.breakpoint_changed(&body).await.is_none());
+        body["breakpoint"]["message"] = json!(
+            "The condition for a breakpoint failed to execute. The condition was 'i == 50'. The error returned was 'Unknown name'."
+        );
+        let (failure, _) = state.breakpoint_changed(&body).await.unwrap();
+        assert!(failure.matches_stop(Some(4), None));
+        assert!(failure.matches_stop(Some(4), Some(&json!([1]))));
+        assert!(!failure.matches_stop(Some(3), Some(&json!([1]))));
+        assert!(!failure.matches_stop(Some(4), Some(&json!([2]))));
+        assert!(!failure.matches_stop(Some(4), Some(&json!([1, 2]))));
+        assert!(!failure.matches_stop(Some(4), Some(&json!([]))));
+        assert!(state.breakpoint_changed(&body).await.is_none());
+    }
+
     #[tokio::test]
     async fn dap_framing_round_trips_messages_and_handles_eof() {
         let (mut client, server) = tokio::io::duplex(4096);
@@ -1477,7 +1715,9 @@ mod tests {
         let thread_id = stopped["body"]["threadId"].as_i64().unwrap();
         assert_eq!(thread_id, 42);
 
-        let outcome = session.handle_stopped(thread_id, "breakpoint".into()).await;
+        let outcome = session
+            .handle_stopped(thread_id, "breakpoint".into(), None)
+            .await;
         match outcome {
             StoppedOutcome::Paused {
                 event:
@@ -1771,7 +2011,7 @@ mod tests {
 
         // 1. Initial breakpoint pause at line 3.
         assert!(matches!(
-            session.handle_stopped(7, "breakpoint".into()).await,
+            session.handle_stopped(7, "breakpoint".into(), None).await,
             StoppedOutcome::Paused {
                 event: DebugEvent::Paused { line: Some(3), .. },
                 note: None,
@@ -1780,16 +2020,16 @@ mod tests {
         // 2. User issues Step Into -> lands in external frame -> JMC auto-issues stepOut.
         session.step(StepAction::Into, None).await.unwrap();
         assert!(matches!(
-            session.handle_stopped(7, "step".into()).await,
+            session.handle_stopped(7, "step".into(), None).await,
             StoppedOutcome::AutoResumed
         ));
         // 3. stepOut returns to line 3 -> JMC auto-issues stepIn to finish the line.
         assert!(matches!(
-            session.handle_stopped(7, "step".into()).await,
+            session.handle_stopped(7, "step".into(), None).await,
             StoppedOutcome::AutoResumed
         ));
         // 4. Follow-up stepIn lands on line 4 -> pauses for the user!
-        match session.handle_stopped(7, "step".into()).await {
+        match session.handle_stopped(7, "step".into(), None).await {
             StoppedOutcome::Paused {
                 event:
                     DebugEvent::Paused {
@@ -1961,17 +2201,17 @@ mod tests {
 
         // 1. Zero script frames -> immediately issues `continue`.
         assert!(matches!(
-            session.handle_stopped(9, "step".into()).await,
+            session.handle_stopped(9, "step".into(), None).await,
             StoppedOutcome::AutoResumed
         ));
         // 2. First external frame with script below -> issues `stepOut`.
         assert!(matches!(
-            session.handle_stopped(9, "step".into()).await,
+            session.handle_stopped(9, "step".into(), None).await,
             StoppedOutcome::AutoResumed
         ));
         // 3. Exact same external frame again (stuck) -> pauses at the topmost
         //    script frame with a short note instead of silently continuing.
-        match session.handle_stopped(9, "step".into()).await {
+        match session.handle_stopped(9, "step".into(), None).await {
             StoppedOutcome::Paused {
                 event:
                     DebugEvent::Paused {
@@ -1990,7 +2230,7 @@ mod tests {
                 assert_eq!(frames.len(), 1);
                 assert!(frames[0].script);
                 assert_eq!(all_frames.len(), 2);
-                assert_eq!(note, Some(JMC_EXTERNAL_PAUSE_NOTE));
+                assert_eq!(note.as_deref(), Some(JMC_EXTERNAL_PAUSE_NOTE));
             }
             _ => panic!("expected fallback pause at topmost script frame"),
         }
@@ -1999,10 +2239,10 @@ mod tests {
         //    one follow-up `next` and pauses on script line 6.
         session.step(StepAction::Over, Some(9)).await.unwrap();
         assert!(matches!(
-            session.handle_stopped(9, "step".into()).await,
+            session.handle_stopped(9, "step".into(), None).await,
             StoppedOutcome::AutoResumed
         ));
-        match session.handle_stopped(9, "step".into()).await {
+        match session.handle_stopped(9, "step".into(), None).await {
             StoppedOutcome::Paused {
                 event: DebugEvent::Paused { line, frames, .. },
                 note,
@@ -2091,25 +2331,25 @@ mod tests {
 
         // First external stop auto-issues stepOut; second identical stop triggers fallback pause.
         assert!(matches!(
-            session.handle_stopped(9, "step".into()).await,
+            session.handle_stopped(9, "step".into(), None).await,
             StoppedOutcome::AutoResumed
         ));
         assert!(matches!(
-            session.handle_stopped(9, "step".into()).await,
+            session.handle_stopped(9, "step".into(), None).await,
             StoppedOutcome::Paused {
-                note: Some(JMC_EXTERNAL_PAUSE_NOTE),
+                note: Some(note),
                 ..
-            }
+            } if note == JMC_EXTERNAL_PAUSE_NOTE
         ));
 
         session.step(action, Some(9)).await.unwrap();
         for _ in 0..(total_stops - 3) {
             assert!(matches!(
-                session.handle_stopped(9, "step".into()).await,
+                session.handle_stopped(9, "step".into(), None).await,
                 StoppedOutcome::AutoResumed
             ));
         }
-        let final_outcome = session.handle_stopped(9, "step".into()).await;
+        let final_outcome = session.handle_stopped(9, "step".into(), None).await;
 
         drop(session);
         let all_commands = server_task.await.unwrap();
@@ -2318,7 +2558,7 @@ mod tests {
 
         let session = start_mock_session(client_read, client_write, "/work/script.cs").await;
 
-        match session.handle_stopped(12, "breakpoint".into()).await {
+        match session.handle_stopped(12, "breakpoint".into(), None).await {
             StoppedOutcome::Paused {
                 event:
                     DebugEvent::Paused {
@@ -2430,7 +2670,7 @@ mod tests {
         let session = start_mock_session(client_read, client_write, "/work/script.cs").await;
 
         // 1. stepOut fails while script frames remain -> pauses at topmost script frame (line 14).
-        match session.handle_stopped(5, "step".into()).await {
+        match session.handle_stopped(5, "step".into(), None).await {
             StoppedOutcome::Paused {
                 event:
                     DebugEvent::Paused {
@@ -2446,7 +2686,7 @@ mod tests {
                 assert_eq!(source.as_deref(), Some("/work/script.cs"));
                 assert_eq!(frames.len(), 2);
                 assert_eq!(all_frames.len(), 3);
-                assert_eq!(note, Some(JMC_EXTERNAL_PAUSE_NOTE));
+                assert_eq!(note.as_deref(), Some(JMC_EXTERNAL_PAUSE_NOTE));
             }
             _ => panic!("expected fallback pause when stepOut fails"),
         }
@@ -2454,11 +2694,11 @@ mod tests {
         // 2. Hit MAX_JMC_AUTO_STEPS distinct external stops -> the next stop hits the cap and pauses.
         for _ in 0..MAX_JMC_AUTO_STEPS {
             assert!(matches!(
-                session.handle_stopped(5, "step".into()).await,
+                session.handle_stopped(5, "step".into(), None).await,
                 StoppedOutcome::AutoResumed
             ));
         }
-        match session.handle_stopped(5, "step".into()).await {
+        match session.handle_stopped(5, "step".into(), None).await {
             StoppedOutcome::Paused {
                 event:
                     DebugEvent::Paused {
@@ -2472,7 +2712,7 @@ mod tests {
                 assert_eq!(line, Some(14));
                 assert_eq!(source.as_deref(), Some("/work/script.cs"));
                 assert_eq!(frames.len(), 2);
-                assert_eq!(note, Some(JMC_EXTERNAL_PAUSE_NOTE));
+                assert_eq!(note.as_deref(), Some(JMC_EXTERNAL_PAUSE_NOTE));
             }
             _ => panic!("expected fallback pause when MAX_JMC_AUTO_STEPS is reached"),
         }
@@ -2550,7 +2790,7 @@ mod tests {
 
         // Pause on thread 7: wrong thread_id is rejected.
         assert!(matches!(
-            session.handle_stopped(7, "breakpoint".into()).await,
+            session.handle_stopped(7, "breakpoint".into(), None).await,
             StoppedOutcome::Paused { .. }
         ));
         assert_eq!(
@@ -2571,7 +2811,7 @@ mod tests {
 
         // Pause again, step once, then verify a second step before the next stop is rejected.
         assert!(matches!(
-            session.handle_stopped(7, "step".into()).await,
+            session.handle_stopped(7, "step".into(), None).await,
             StoppedOutcome::Paused { .. }
         ));
         session.step(StepAction::Over, Some(7)).await.unwrap();
@@ -2688,7 +2928,7 @@ mod tests {
 
         // 1. Step fails AFTER a concurrent `continued` event -> must NOT restore paused_thread.
         assert!(matches!(
-            session.handle_stopped(7, "breakpoint".into()).await,
+            session.handle_stopped(7, "breakpoint".into(), None).await,
             StoppedOutcome::Paused { .. }
         ));
         let (step_result, _) = tokio::join!(session.step(StepAction::Over, Some(7)), async {
@@ -2704,7 +2944,7 @@ mod tests {
 
         // 2. Continue fails AFTER a concurrent `continued` event -> must NOT restore paused_thread.
         assert!(matches!(
-            session.handle_stopped(7, "breakpoint".into()).await,
+            session.handle_stopped(7, "breakpoint".into(), None).await,
             StoppedOutcome::Paused { .. }
         ));
         let (cont_result, _) = tokio::join!(session.continue_execution(Some(7)), async {
@@ -2725,7 +2965,7 @@ mod tests {
 
         // 3. Control case: step fails with NO intervening event -> paused_thread IS restored.
         assert!(matches!(
-            session.handle_stopped(7, "breakpoint".into()).await,
+            session.handle_stopped(7, "breakpoint".into(), None).await,
             StoppedOutcome::Paused { .. }
         ));
         assert_eq!(

@@ -38,6 +38,11 @@ function mountEditor(model?: unknown) {
   const editor = {
     addCommand: vi.fn(),
     addAction: vi.fn((_action: monaco.editor.IActionDescriptor) => disposable()),
+    createContextKey: vi.fn((_key: string, initial: boolean) => ({
+      value: initial,
+      set(value: boolean) { this.value = value; },
+      reset() { this.value = initial; },
+    })),
     trigger: vi.fn(),
     revealLineInCenter: vi.fn(),
     getModel: () => textModel,
@@ -844,7 +849,7 @@ test("conditional and errored glyphs expose the expression and error while pause
       onToggleBreakpoint={onToggleBreakpoint}
     />,
   );
-  const { editor, getDecorations, contextMenu, mouseDown } = mountEditor();
+  const { getDecorations, contextMenu, mouseDown } = mountEditor();
   expect(getDecorations()).toEqual([
     expect.objectContaining({
       options: expect.objectContaining({
@@ -864,11 +869,35 @@ test("conditional and errored glyphs expose the expression and error while pause
   expect(onToggleBreakpoint).not.toHaveBeenCalled();
   contextMenu({ event: { preventDefault: vi.fn() }, target });
   expect(onEditBreakpoint).toHaveBeenLastCalledWith(2);
+});
 
-  const action = editor.addAction.mock.calls
+test.each([
+  { breakpoints: [], label: "Add Conditional Breakpoint…" },
+  { breakpoints: [{ line: 1 }], label: "Edit Breakpoint Condition…" },
+])("offers $label in the context menu and via Shift+F9", ({ breakpoints, label }) => {
+  const onEditBreakpoint = vi.fn();
+  render(
+    <CodeEditor
+      id="cs-conditions"
+      language="csharp"
+      source="var a = 1;"
+      breakpoints={breakpoints}
+      onChange={vi.fn()}
+      onRun={vi.fn()}
+      onEditBreakpoint={onEditBreakpoint}
+    />,
+  );
+  const { editor } = mountEditor();
+  const [[key]] = editor.createContextKey.mock.calls;
+  const [{ value: hasBreakpoint }] = editor.createContextKey.mock.results.map((result) => result.value);
+  const precondition = hasBreakpoint ? key : `!${key}`;
+  const menuActions = editor.addAction.mock.calls
     .map(([action]) => action)
-    .find((action) => action.id === "codingpad.editBreakpointCondition");
-  expect(action?.keybindings).toEqual([1024 | 67]);
-  action?.run(editor as unknown as monaco.editor.ICodeEditor);
-  expect(onEditBreakpoint).toHaveBeenLastCalledWith(1);
+    .filter((action) => action.contextMenuGroupId === "debug" && action.precondition === precondition);
+  expect(menuActions).toHaveLength(1);
+  const [action] = menuActions;
+  expect(action.label).toBe(label);
+  expect(action.keybindings).toEqual([1024 | 67]);
+  action.run(editor as unknown as monaco.editor.ICodeEditor);
+  expect(onEditBreakpoint).toHaveBeenCalledWith(1);
 });

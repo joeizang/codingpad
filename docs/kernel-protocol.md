@@ -387,13 +387,21 @@ Conditions must evaluate to a Boolean in netcoredbg's expression evaluator,
 which does not support lambdas or LINQ. netcoredbg 3.2.0 verifies the source
 location independently of the condition. If evaluation fails on a hit, it
 emits a `breakpoint` changed event with the evaluation error and then sends an
-ordinary `stopped` event. The host emits `{ kind: "breakpointError", breakpoint,
-message }` using the originally requested line, condition and editor revision.
-The editor marks the breakpoint and displays the error. The host disables that
-condition for the current run and resumes automatically. Editing the condition
-or starting another debug run retries it. If the error interrupts a step or
-automatic resume fails, the host reports a pause with reason
-`breakpointConditionError`.
+ordinary `stopped` event. The host recognizes the condition-error messages
+from netcoredbg and dncdbg. It matches the adapter breakpoint ID and the
+echoed condition against the current request before emitting
+`{ kind: "breakpointError", breakpoint, message }` with the requested line,
+condition, and editor revision. The editor marks the breakpoint and displays
+the error. The host disables the failed condition for the current run.
+
+The following breakpoint stop can resume automatically when its top frame
+is in the script on the failed breakpoint's bound line and no other enabled
+breakpoint is bound there. If the stop includes `hitBreakpointIds`, they
+must identify only the failed breakpoint. An intervening breakpoint edit or
+an interrupted step keeps the stop visible. The host writes a one-line note
+to stderr when it resumes. A matched condition-error stop that interrupts a
+step or fails to resume can pause with reason `breakpointConditionError`.
+Editing the condition or starting another debug run retries it.
 
 Stepping and Just My Code (M9.2) build on the same DAP session. While paused on
 a thread, the host accepts `debug_step_over` (DAP `next`), `debug_step_into`

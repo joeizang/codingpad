@@ -102,10 +102,10 @@ internal static class Program
     {
         var cancel = cancellation.Token;
         var sourcePath = !string.IsNullOrWhiteSpace(explicitSourcePath)
-            ? Path.GetFullPath(explicitSourcePath)
+            ? explicitSourcePath
             : string.IsNullOrWhiteSpace(scriptPath)
                 ? "script.cs"
-                : Path.GetFullPath(scriptPath);
+                : scriptPath;
         Session?.Dispose();
         var session = Session = new DumpSession(id, eager, sourcePath);
         var context = new RunContext(id);
@@ -148,7 +148,10 @@ internal static class Program
             {
                 ScriptHelpers.DatabaseConnection = null;
             }
-            var directory = scriptPath is null ? Environment.CurrentDirectory : Path.GetDirectoryName(Path.GetFullPath(scriptPath))!;
+            var directory = string.IsNullOrWhiteSpace(scriptPath)
+                ? Environment.CurrentDirectory
+                : Path.GetDirectoryName(Path.IsPathFullyQualified(scriptPath) ? scriptPath : Path.GetFullPath(scriptPath))
+                  ?? Environment.CurrentDirectory;
             var dependencies = await ScriptDependencies.Restore(directives, directory,
                 text => Notify(context, "stream", new { runId = id, stream = "stderr", text }), cancel);
             var tree = CSharpSyntaxTree.ParseText(source, directives.ParseOptions, path: sourcePath, encoding: Encoding.UTF8, cancellationToken: cancel);

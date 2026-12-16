@@ -392,10 +392,16 @@ impl DapClient {
         let exited = {
             let mut guard = self.child.lock().await;
             if let Some(child) = guard.as_mut() {
-                timeout(DAP_GRACEFUL_EXIT_TIMEOUT, child.wait())
+                let done = timeout(DAP_GRACEFUL_EXIT_TIMEOUT, child.wait())
                     .await
-                    .is_ok()
+                    .is_ok();
+                if done {
+                    *guard = None;
+                    self.debuggee_pid.store(0, Ordering::SeqCst);
+                }
+                done
             } else {
+                self.debuggee_pid.store(0, Ordering::SeqCst);
                 true
             }
         };
@@ -416,6 +422,26 @@ impl DapClient {
             kill_process_tree(&mut child);
             let _ = timeout(Duration::from_millis(500), child.wait()).await;
         }
+    }
+
+    /// Synchronous best-effort teardown for `Drop` paths so neither the adapter
+    /// nor the debuggee can be orphaned if a session is dropped without awaiting.
+    pub(crate) fn terminate_sync(&self) {
+        let pid = self.debuggee_pid.swap(0, Ordering::SeqCst);
+        if pid != 0 {
+            kill_pid(pid);
+        }
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(mut child) = guard.take() {
+                kill_process_tree(&mut child);
+            }
+        }
+    }
+}
+
+impl Drop for DapClient {
+    fn drop(&mut self) {
+        self.terminate_sync();
     }
 }
 
@@ -448,6 +474,110 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// Shared breakpoint state between `Supervisor::debug_set_breakpoints` and an
+/// initializing or active `DapSession`. Queues toggles made during startup so
+/// the latest set is applied before `configurationDone` without losing edits.
+pub(crate) struct BreakpointState {
+    inner: Mutex<BreakpointInner>,
+    apply_lock: Mutex<()>,
+}
+
+struct BreakpointInner {
+    latest: Vec<u32>,
+    version: u64,
+    applied_version: Option<u64>,
+    session: Option<Arc<DapSession>>,
+}
+
+impl BreakpointState {
+    pub(crate) fn new(initial: &[u32]) -> Self {
+        Self {
+            inner: Mutex::new(BreakpointInner {
+                latest: initial.to_vec(),
+                version: 0,
+                applied_version: None,
+                session: None,
+            }),
+            apply_lock: Mutex::new(()),
+        }
+    }
+
+    /// Record the latest requested breakpoints and apply immediately if the
+    /// DAP session has finished startup; otherwise they remain queued until
+    /// `apply_before_configuration_done` / `attach_session`.
+    pub(crate) async fn update(&self, lines: &[u32]) -> Result<(), String> {
+        let session = {
+            let mut inner = self.inner.lock().await;
+            inner.latest = lines.to_vec();
+            inner.version = inner.version.wrapping_add(1);
+            inner.session.clone()
+        };
+        if let Some(session) = session {
+            self.flush(&session).await?;
+        }
+        Ok(())
+    }
+
+    /// Apply the latest queued breakpoints right after `initialized` and before
+    /// `configurationDone`, looping if newer toggles arrive while sending.
+    pub(crate) async fn apply_before_configuration_done(
+        &self,
+        client: &DapClient,
+        source_path: &str,
+    ) -> Result<(), String> {
+        let _apply = self.apply_lock.lock().await;
+        loop {
+            let (lines, version) = {
+                let inner = self.inner.lock().await;
+                (inner.latest.clone(), inner.version)
+            };
+            client.set_breakpoints(source_path, &lines).await?;
+            let mut inner = self.inner.lock().await;
+            inner.applied_version = Some(version);
+            if inner.version == version {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Mark the DAP session as ready and flush any toggles that arrived while
+    /// `configurationDone` / `launch` was completing.
+    pub(crate) async fn attach_session(&self, session: Arc<DapSession>) -> Result<(), String> {
+        let needs_flush = {
+            let mut inner = self.inner.lock().await;
+            inner.session = Some(Arc::clone(&session));
+            inner.applied_version != Some(inner.version)
+        };
+        if needs_flush {
+            self.flush(&session).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn session(&self) -> Option<Arc<DapSession>> {
+        self.inner.lock().await.session.clone()
+    }
+
+    async fn flush(&self, session: &DapSession) -> Result<(), String> {
+        let _apply = self.apply_lock.lock().await;
+        loop {
+            let (lines, version) = {
+                let inner = self.inner.lock().await;
+                if inner.applied_version == Some(inner.version) {
+                    return Ok(());
+                }
+                (inner.latest.clone(), inner.version)
+            };
+            session.set_breakpoints(&lines).await?;
+            let mut inner = self.inner.lock().await;
+            inner.applied_version = Some(version);
+            if inner.version == version {
+                return Ok(());
+            }
+        }
+    }
+}
+
 /// Active DAP session managing one debug run's adapter lifecycle and controls.
 pub(crate) struct DapSession {
     client: DapClient,
@@ -461,7 +591,7 @@ impl DapSession {
     pub(crate) async fn start(
         launch: DapAdapterLaunch,
         source_path: String,
-        initial_breakpoints: &[u32],
+        breakpoints: &BreakpointState,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(Self, Vec<Value>, mpsc::UnboundedReceiver<Value>), String> {
         let (client, events) = DapClient::spawn(&launch.program, &launch.args)?;
@@ -471,7 +601,7 @@ impl DapSession {
             &launch.adapter_id,
             launch.launch_arguments,
             source_path,
-            initial_breakpoints,
+            breakpoints,
             stop,
         )
         .await
@@ -483,7 +613,7 @@ impl DapSession {
         adapter_id: &str,
         launch_arguments: Value,
         source_path: String,
-        initial_breakpoints: &[u32],
+        breakpoints: &BreakpointState,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(Self, Vec<Value>, mpsc::UnboundedReceiver<Value>), String> {
         let init_result = tokio::select! {
@@ -555,7 +685,9 @@ impl DapSession {
             biased;
             _ = stop.changed() => Err("Debug session stopped".into()),
             result = async {
-                client.set_breakpoints(&source_path, initial_breakpoints).await?;
+                breakpoints
+                    .apply_before_configuration_done(&client, &source_path)
+                    .await?;
                 client.configuration_done().await?;
                 if !launch_done {
                     match timeout(DAP_REQUEST_TIMEOUT, launch_rx).await {
@@ -630,6 +762,10 @@ impl DapSession {
 
     pub(crate) async fn terminate(&self) {
         self.client.terminate().await;
+    }
+
+    pub(crate) fn terminate_sync(&self) {
+        self.client.terminate_sync();
     }
 }
 
@@ -841,13 +977,14 @@ mod tests {
 
         let (client, events) = DapClient::from_streams(client_read, client_write, None);
         let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let breakpoints = BreakpointState::new(&[4]);
         let (session, buffered, mut events) = DapSession::handshake(
             client,
             events,
             "mock",
             json!({"program": "test"}),
             "/work/demo.cs".into(),
-            &[4],
+            &breakpoints,
             &mut stop_rx,
         )
         .await
@@ -895,5 +1032,132 @@ mod tests {
         let (client, _events) = DapClient::from_streams(client_read, client_write, None);
         let error = client.request("launch", Some(json!({}))).await.unwrap_err();
         assert_eq!(error, "Unable to launch target");
+    }
+
+    #[tokio::test]
+    async fn handshake_applies_breakpoints_queued_during_startup_before_configuration_done() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+
+        let (launch_seen_tx, launch_seen_rx) = oneshot::channel::<()>();
+        let (release_init_tx, release_init_rx) = oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let mut seq = 1u64;
+            let mut seen_breakpoints: Vec<Vec<u64>> = Vec::new();
+            let mut launch_seen_tx = Some(launch_seen_tx);
+            let mut release_init_rx = Some(release_init_rx);
+            while let Ok(Some(msg)) = read_dap_message(&mut reader).await {
+                let cmd = msg["command"].as_str().unwrap_or("");
+                let req_seq = msg["seq"].as_u64().unwrap();
+                match cmd {
+                    "initialize" => {
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": true, "command": "initialize", "body": {}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        seq += 1;
+                    }
+                    "launch" => {
+                        if let Some(tx) = launch_seen_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_init_rx.take() {
+                            let _ = rx.await;
+                        }
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({"seq": seq, "type": "event", "event": "initialized", "body": {}}),
+                        )
+                        .await
+                        .unwrap();
+                        seq += 1;
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": true, "command": "launch", "body": {}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        seq += 1;
+                    }
+                    "setBreakpoints" => {
+                        let lines: Vec<u64> = msg["arguments"]["breakpoints"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|bp| bp["line"].as_u64().unwrap())
+                            .collect();
+                        seen_breakpoints.push(lines.clone());
+                        let bps: Vec<Value> = lines
+                            .iter()
+                            .map(|line| json!({"verified": true, "line": line}))
+                            .collect();
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": true, "command": "setBreakpoints",
+                                "body": {"breakpoints": bps}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        seq += 1;
+                    }
+                    "configurationDone" => {
+                        write_dap_message(
+                            &mut server_write,
+                            &json!({
+                                "seq": seq, "type": "response", "request_seq": req_seq,
+                                "success": true, "command": "configurationDone", "body": {}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            seen_breakpoints
+        });
+
+        let (client, events) = DapClient::from_streams(client_read, client_write, None);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let breakpoints = Arc::new(BreakpointState::new(&[]));
+        let bp_updater = Arc::clone(&breakpoints);
+
+        let update_task = tokio::spawn(async move {
+            launch_seen_rx.await.unwrap();
+            bp_updater.update(&[3]).await.unwrap();
+            bp_updater.update(&[7, 12]).await.unwrap();
+            let _ = release_init_tx.send(());
+        });
+
+        let (_session, _buffered, _events) = DapSession::handshake(
+            client,
+            events,
+            "mock",
+            json!({"program": "test"}),
+            "/work/demo.cs".into(),
+            &breakpoints,
+            &mut stop_rx,
+        )
+        .await
+        .unwrap();
+
+        update_task.await.unwrap();
+        let seen = server_task.await.unwrap();
+        assert_eq!(seen, vec![vec![7, 12]]);
     }
 }

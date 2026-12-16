@@ -39,3 +39,7 @@ bench:
 # For a headless Linux desktop, prefix the command with xvfb-run.
 smoke application="target/debug/codingpad-desktop":
     uv run --offline --no-project --no-config --no-python-downloads python tools/smoke-desktop.py {{quote(application)}}
+
+# Download and verify netcoredbg into target/tools/netcoredbg for local C# debugging.
+fetch-netcoredbg:
+    uv run --offline --no-project --no-config --no-python-downloads python tools/fetch-netcoredbg.py

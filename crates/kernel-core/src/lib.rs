@@ -1,6 +1,7 @@
 //! Desktop-independent supervisor for one warm kernel process per script.
 pub mod crash;
 mod csharp;
+pub mod dap;
 pub mod data_context;
 pub mod databases;
 mod dump;
@@ -20,6 +21,9 @@ pub mod toolchains;
 mod ts7;
 mod typescript;
 pub mod updates;
+
+pub use csharp::resolve_netcoredbg;
+pub use dap::DebugEvent;
 
 use packages::Packages;
 use secrets::{SecretSnapshot, SecretStore};
@@ -158,6 +162,65 @@ async fn accept_kernel(listener: &TcpListener, token: &[u8; 32]) -> std::io::Res
             return Ok(stream);
         }
     }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+/// Process one raw DAP event from the debug adapter. Returns `true` if Stop fired
+/// while resolving the paused stack frame.
+async fn handle_dap_event(
+    session: &dap::DapSession,
+    message: Value,
+    emit: &mut (impl FnMut(DebugEvent) + Send),
+    stop: &mut watch::Receiver<bool>,
+) -> bool {
+    let event = message
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let body = message.get("body").cloned().unwrap_or(Value::Null);
+    emit(DebugEvent::Dap {
+        event: event.clone(),
+        body: body.clone(),
+    });
+    match event.as_str() {
+        "stopped" => {
+            if let Some(thread_id) = body.get("threadId").and_then(Value::as_i64) {
+                let reason = body
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pause")
+                    .to_owned();
+                session.set_paused_thread(Some(thread_id)).await;
+                let location = tokio::select! {
+                    biased;
+                    _ = stop.changed() => return true,
+                    location = session.resolve_paused_location(thread_id) => location,
+                };
+                emit(DebugEvent::Paused {
+                    thread_id,
+                    line: location.0,
+                    source: location.1,
+                    reason,
+                });
+            }
+        }
+        "continued" => {
+            let thread_id = body.get("threadId").and_then(Value::as_i64);
+            session.set_paused_thread(None).await;
+            emit(DebugEvent::Continued { thread_id });
+        }
+        _ => {}
+    }
+    false
 }
 
 // Write bytes explicitly: Windows piped stdout may use an ANSI code page.
@@ -312,12 +375,29 @@ impl Slot {
 
 type SharedSlot = Arc<Slot>;
 
+struct ActiveDebug {
+    stop: watch::Sender<bool>,
+    done: Mutex<()>,
+    session: OnceCell<Arc<dap::DapSession>>,
+}
+
+impl ActiveDebug {
+    fn new() -> Self {
+        Self {
+            stop: watch::channel(false).0,
+            done: Mutex::new(()),
+            session: OnceCell::new(),
+        }
+    }
+}
+
 pub struct Supervisor {
     uv: PathBuf,
     dotnet: Option<PathBuf>,
     bun: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     kernels: Mutex<HashMap<String, SharedSlot>>,
+    debug_sessions: Mutex<HashMap<String, Arc<ActiveDebug>>>,
     shadow_projects: Arc<shadow::ShadowProjects>,
     csharp: OnceCell<csharp::Installation>,
     rust_cache: OnceCell<TempDir>,
@@ -375,6 +455,7 @@ impl Supervisor {
             bun: None,
             data_dir: None,
             kernels: Mutex::new(HashMap::new()),
+            debug_sessions: Mutex::new(HashMap::new()),
             shadow_projects: Arc::default(),
             csharp: OnceCell::new(),
             rust_cache: OnceCell::new(),
@@ -394,6 +475,7 @@ impl Supervisor {
             bun: None,
             data_dir: None,
             kernels: Mutex::new(HashMap::new()),
+            debug_sessions: Mutex::new(HashMap::new()),
             shadow_projects: Arc::default(),
             csharp: OnceCell::new(),
             rust_cache: OnceCell::new(),
@@ -845,7 +927,460 @@ impl Supervisor {
         result
     }
 
+    /// Run a script under a DAP debug adapter (desktop only; C# in M9.1).
+    /// Starts a fresh, disposable kernel process under the debug adapter so the
+    /// warm kernel used by Run stays untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn debug_language_at_with_data(
+        &self,
+        script_id: &str,
+        source: &str,
+        language: Language,
+        path: Option<&str>,
+        breakpoints: &[u32],
+        data: Option<DataContextRun>,
+        mut emit: impl FnMut(DebugEvent) + Send,
+    ) -> Result<RunResult, String> {
+        if script_id.is_empty() {
+            return Err("A script id is required".into());
+        }
+        if language != Language::Csharp {
+            return Err("Debugging is currently available for C# scripts.".into());
+        }
+        let netcoredbg = csharp::resolve_netcoredbg(self.data_dir.as_deref())?;
+
+        let active = Arc::new(ActiveDebug::new());
+        let _done = active.done.lock().await;
+        {
+            let mut sessions = self.debug_sessions.lock().await;
+            if sessions.contains_key(script_id) {
+                return Err("A debug session is already running for this script.".into());
+            }
+            sessions.insert(script_id.to_owned(), Arc::clone(&active));
+        }
+
+        let outcome = self
+            .run_csharp_debug_session(
+                &active,
+                netcoredbg,
+                source,
+                path,
+                breakpoints,
+                data,
+                &mut emit,
+            )
+            .await;
+
+        let mut sessions = self.debug_sessions.lock().await;
+        if sessions
+            .get(script_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &active))
+        {
+            sessions.remove(script_id);
+        }
+        drop(sessions);
+
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_csharp_debug_session(
+        &self,
+        active: &Arc<ActiveDebug>,
+        netcoredbg: PathBuf,
+        source: &str,
+        path: Option<&str>,
+        breakpoints: &[u32],
+        data: Option<DataContextRun>,
+        emit: &mut (impl FnMut(DebugEvent) + Send),
+    ) -> Result<RunResult, String> {
+        let mut stop_rx = active.stop.subscribe();
+
+        // Resolve vault secrets and attached database connection just like Run.
+        let secrets = match &self.secrets {
+            Some(store) => {
+                let store = Arc::clone(store);
+                let names = referenced_secret_names(source);
+                let snapshot =
+                    tokio::task::spawn_blocking(move || store.snapshot_named(names.as_deref()));
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
+                    }
+                    result = snapshot => result
+                        .map_err(|error| format!("Could not read secrets from the vault: {error}"))?,
+                }
+            }
+            None => SecretSnapshot::default(),
+        };
+
+        let connection = match attached_connection(source) {
+            Some(name) => {
+                let mut connection = self
+                    .connections
+                    .as_ref()
+                    .and_then(|store| store.by_name(&name))
+                    .ok_or_else(|| {
+                        format!("Connection \"{name}\" was not found. Add it in Connections…")
+                    })?;
+                if connection.kind == databases::DatabaseKind::Sqlite {
+                    if let Some(db_path) = connection
+                        .path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|db_path| !db_path.is_empty() && *db_path != ":memory:")
+                    {
+                        let db_path = std::path::absolute(db_path).map_err(|error| {
+                            format!("Could not resolve the SQLite database file: {error}")
+                        })?;
+                        connection.path = Some(db_path.to_string_lossy().into_owned());
+                    }
+                }
+                let secret = connection
+                    .secret
+                    .clone()
+                    .filter(|name| !name.trim().is_empty());
+                let password = if connection.kind != databases::DatabaseKind::Sqlite {
+                    if let Some(secret) = secret {
+                        let store = self
+                            .secrets
+                            .clone()
+                            .ok_or("The password vault is unavailable")?;
+                        let read = tokio::task::spawn_blocking(move || store.get(&secret));
+                        Some(tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => {
+                                return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
+                            }
+                            result = read => result.map_err(|error| format!("The password read failed: {error}"))??,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Some(RunConnection {
+                    settings: connection,
+                    password,
+                })
+            }
+            None => None,
+        };
+
+        let prepared = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
+            }
+            result = csharp::prepared_launch(&self.csharp, self.data_dir.as_deref(), self.dotnet.as_deref()) => result?,
+        };
+
+        // Keep an unsaved scratch tab's synthetic source path inside a temp dir
+        // without changing NuGet configuration discovery (which uses `path`).
+        let scratch_dir = if path.is_none() {
+            Some(tempfile::tempdir().map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        let (source_path, explicit_source_path, cwd) = match path {
+            Some(saved) => {
+                let absolute = std::path::absolute(saved)
+                    .map_err(|error| format!("Could not resolve script path {saved}: {error}"))?;
+                let cwd = absolute
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                (absolute, None, cwd)
+            }
+            None => {
+                let synthetic = scratch_dir.as_ref().unwrap().path().join("script.cs");
+                let cwd = std::env::current_dir()
+                    .unwrap_or_else(|_| scratch_dir.as_ref().unwrap().path().to_path_buf());
+                (synthetic.clone(), Some(synthetic), cwd)
+            }
+        };
+        let source_path_str = source_path.to_string_lossy().into_owned();
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|error| format!("Could not open debug kernel channel: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let mut token = [0u8; 32];
+        getrandom::fill(&mut token)
+            .map_err(|error| format!("Could not generate channel token: {error}"))?;
+        let token_hex = hex_encode(&token);
+
+        let launch = csharp::debug_launch(netcoredbg, &prepared, port, &token_hex, &cwd);
+        let (session, buffered_events, mut dap_events) = match dap::DapSession::start(
+            launch,
+            source_path_str,
+            breakpoints,
+            &mut stop_rx,
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err(_) if *stop_rx.borrow() => {
+                return Ok(RunResult {
+                    ok: false,
+                    stopped: true,
+                    cache_cleared: false,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let session = Arc::new(session);
+        let _ = active.session.set(Arc::clone(&session));
+
+        // Wait for the debugged C# kernel to authenticate on the loopback socket.
+        let mut extra_events = buffered_events;
+        let connect_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let stream = loop {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {
+                    session.terminate().await;
+                    emit(DebugEvent::Kernel {
+                        event: KernelEvent {
+                            method: "run_finished".into(),
+                            params: json!({"runId": 1, "ok": false}),
+                        },
+                    });
+                    return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
+                }
+                accepted = accept_kernel(&listener, &token) => {
+                    match accepted {
+                        Ok(stream) => break stream,
+                        Err(error) => {
+                            session.terminate().await;
+                            return Err(format!("Could not accept debug kernel connection: {error}"));
+                        }
+                    }
+                }
+                maybe_dap = dap_events.recv() => {
+                    match maybe_dap {
+                        Some(message) => {
+                            let name = message.get("event").and_then(Value::as_str);
+                            if matches!(name, Some("terminated" | "exited")) {
+                                session.terminate().await;
+                                return Err("C# debug kernel exited before connecting.".into());
+                            }
+                            extra_events.push(message);
+                        }
+                        None => {
+                            session.terminate().await;
+                            return Err("Debug adapter exited before the C# kernel connected.".into());
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(connect_deadline) => {
+                    session.terminate().await;
+                    return Err("Timed out waiting for the C# debug kernel to connect.".into());
+                }
+            }
+        };
+
+        let (tcp_read, mut tcp_write) = stream.into_split();
+        let mut kernel_lines = BufReader::new(tcp_read).lines();
+        let data_json =
+            data.map(|data| json!({"source": data.source, "connection": data.connection}));
+        let params = json!({
+            "source": source,
+            "path": path,
+            "source_path": explicit_source_path.as_deref().map(|p| p.to_string_lossy().into_owned()),
+            "secrets": secrets.values,
+            "secret_errors": secrets.errors,
+            "connection": connection,
+            "data": data_json,
+            "eager": self.eager_dumps,
+        });
+        let run_request = format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "run", "params": params})
+        );
+        if let Err(error) = tcp_write.write_all(run_request.as_bytes()).await {
+            session.terminate().await;
+            return Err(format!("Could not send script to debug kernel: {error}"));
+        }
+        if let Err(error) = tcp_write.flush().await {
+            session.terminate().await;
+            return Err(format!("Could not flush debug kernel request: {error}"));
+        }
+
+        let mut stopped = false;
+        let run_outcome: Result<RunResult, String> = async {
+            for message in extra_events {
+                if handle_dap_event(&session, message, emit, &mut stop_rx).await {
+                    stopped = true;
+                    return Ok(RunResult {
+                        ok: false,
+                        stopped: true,
+                        cache_cleared: false,
+                    });
+                }
+            }
+            let mut dap_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        stopped = true;
+                        return Ok(RunResult {
+                            ok: false,
+                            stopped: true,
+                            cache_cleared: false,
+                        });
+                    }
+                    maybe_dap = dap_events.recv(), if dap_open => {
+                        match maybe_dap {
+                            Some(message) => {
+                                if handle_dap_event(&session, message, emit, &mut stop_rx).await {
+                                    stopped = true;
+                                    return Ok(RunResult {
+                                        ok: false,
+                                        stopped: true,
+                                        cache_cleared: false,
+                                    });
+                                }
+                            }
+                            None => dap_open = false,
+                        }
+                    }
+                    line_result = kernel_lines.next_line() => {
+                        let line = match line_result {
+                            Ok(Some(line)) => line,
+                            Ok(None) => return Err("Debug kernel exited before finishing.".into()),
+                            Err(error) => return Err(format!("Could not read debug kernel output: {error}")),
+                        };
+                        let message: Value = serde_json::from_str(&line)
+                            .map_err(|error| format!("Invalid kernel message: {error}"))?;
+                        if message["jsonrpc"] != "2.0" {
+                            return Err("Invalid kernel protocol version".into());
+                        }
+                        if message.get("id").is_some() {
+                            if message["id"] != 1 {
+                                return Err("Unexpected kernel response id".into());
+                            }
+                            if message["error"]["code"] == -32603 {
+                                let text = message["error"]["message"]
+                                    .as_str()
+                                    .unwrap_or("Kernel run failed");
+                                emit(DebugEvent::Kernel {
+                                    event: KernelEvent {
+                                        method: "stream".into(),
+                                        params: json!({"runId": 1, "stream": "stderr", "text": format!("{text}\n")}),
+                                    },
+                                });
+                                emit(DebugEvent::Kernel {
+                                    event: KernelEvent {
+                                        method: "run_finished".into(),
+                                        params: json!({"runId": 1, "ok": false}),
+                                    },
+                                });
+                                return Ok(RunResult {
+                                    ok: false,
+                                    stopped: false,
+                                    cache_cleared: false,
+                                });
+                            }
+                            let value = response_result(&message, 1).map_err(CallError::message)?;
+                            let result: RunResult =
+                                serde_json::from_value(value).map_err(|error| error.to_string())?;
+                            return Ok(result);
+                        }
+                        if message["params"]["runId"] != 1 {
+                            return Err("Unexpected kernel notification run id".into());
+                        }
+                        let event: KernelEvent = serde_json::from_value(message)
+                            .map_err(|error| format!("Invalid kernel notification: {error}"))?;
+                        emit(DebugEvent::Kernel { event });
+                    }
+                }
+            }
+        }
+        .await;
+
+        drop(tcp_write);
+        drop(kernel_lines);
+        if stopped || run_outcome.is_err() {
+            session.terminate().await;
+            if stopped {
+                emit(DebugEvent::Kernel {
+                    event: KernelEvent {
+                        method: "run_finished".into(),
+                        params: json!({"runId": 1, "ok": false}),
+                    },
+                });
+            }
+        } else {
+            session.shutdown_graceful().await;
+        }
+        drop(prepared.files);
+        run_outcome
+    }
+
+    /// Resume a paused debug session for `script_id`.
+    pub async fn debug_continue(
+        &self,
+        script_id: &str,
+        thread_id: Option<i64>,
+    ) -> Result<(), String> {
+        let session = self.active_debug_session(script_id).await?;
+        session.continue_execution(thread_id).await
+    }
+
+    /// Update line breakpoints on an active debug session (no-op if not debugging).
+    pub async fn debug_set_breakpoints(
+        &self,
+        script_id: &str,
+        lines: &[u32],
+    ) -> Result<(), String> {
+        let active = self.debug_sessions.lock().await.get(script_id).cloned();
+        let Some(session) = active.and_then(|item| item.session.get().cloned()) else {
+            return Ok(());
+        };
+        session.set_breakpoints(lines).await?;
+        Ok(())
+    }
+
+    /// Forward an arbitrary DAP request to the active debug adapter for `script_id`.
+    pub async fn debug_dap_request(
+        &self,
+        script_id: &str,
+        command: &str,
+        arguments: Option<Value>,
+    ) -> Result<Value, String> {
+        let session = self.active_debug_session(script_id).await?;
+        session.request(command, arguments).await
+    }
+
+    async fn active_debug_session(&self, script_id: &str) -> Result<Arc<dap::DapSession>, String> {
+        let active = self
+            .debug_sessions
+            .lock()
+            .await
+            .get(script_id)
+            .cloned()
+            .ok_or_else(|| "No active debug session for this script.".to_owned())?;
+        active
+            .session
+            .get()
+            .cloned()
+            .ok_or_else(|| "The debug session is still starting.".to_owned())
+    }
+
     pub async fn stop(&self, script_id: &str) {
+        let active_debug = self.debug_sessions.lock().await.get(script_id).cloned();
+        if let Some(debug) = active_debug {
+            debug.stop.send_replace(true);
+            drop(debug.done.lock().await);
+        }
         let slot = self.kernels.lock().await.get(script_id).cloned();
         if let Some(slot) = slot {
             // New subscribers see the current version as already consumed.
@@ -881,6 +1416,11 @@ impl Supervisor {
     }
 
     pub async fn close(&self, script_id: &str) {
+        let active_debug = self.debug_sessions.lock().await.get(script_id).cloned();
+        if let Some(debug) = active_debug {
+            debug.stop.send_replace(true);
+            drop(debug.done.lock().await);
+        }
         let slot = self.kernels.lock().await.get(script_id).cloned();
         let mut retired = None;
         if let Some(slot) = slot {
@@ -1013,6 +1553,19 @@ impl Supervisor {
     }
 
     pub async fn shutdown(&self) {
+        let debug_sessions: Vec<_> = self
+            .debug_sessions
+            .lock()
+            .await
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
+        for session in &debug_sessions {
+            session.stop.send_replace(true);
+        }
+        for session in debug_sessions {
+            drop(session.done.lock().await);
+        }
         let slots: Vec<_> = self
             .kernels
             .lock()

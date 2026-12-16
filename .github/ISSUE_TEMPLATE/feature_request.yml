@@ -1,0 +1,41 @@
+name: Feature Request
+description: Propose a new feature or behavioral change
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Please wait for maintainer approval before implementing a feature.**
+        CodingPad has a focused scope; opening an issue first helps align on whether a change fits the project before anyone writes code. See [CONTRIBUTING.md](https://github.com/joeizang/codingpad/blob/master/CONTRIBUTING.md).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow or problem are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior or change you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you considered.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: acknowledgement
+    attributes:
+      label: Contribution acknowledgement
+      options:
+        - label: I understand that feature proposals require maintainer approval before a pull request will be considered.
+          required: true

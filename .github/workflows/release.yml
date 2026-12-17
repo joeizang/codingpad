@@ -96,7 +96,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config \
-            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm2cpio cpio
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libarchive-tools
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -138,17 +138,20 @@ jobs:
 
           check_resources() {
             local resources="$1/usr/lib/CodingPad"
-            test -x "$resources/tools/dncdbg/dncdbg"
-            test -f "$resources/tools/dncdbg/libdbgshim.so"
+            echo "Checking $1 resources"
+            ls -l "$resources/tools/dncdbg/dncdbg" "$resources/tools/dncdbg/libdbgshim.so"
+            if [ ! -x "$resources/tools/dncdbg/dncdbg" ]; then
+              echo "::error::dncdbg in $1 is not executable"
+              exit 1
+            fi
             cmp THIRD_PARTY_NOTICES.md "$resources/THIRD_PARTY_NOTICES.md"
-            ls -l "$resources/tools/dncdbg"
           }
 
           dpkg-deb -x "$bundle"/deb/*.deb "$unpacked/deb"
           check_resources "$unpacked/deb"
 
           mkdir "$unpacked/rpm"
-          rpm2cpio "$bundle"/rpm/*.rpm | (cd "$unpacked/rpm" && cpio -id --quiet)
+          bsdtar -xf "$bundle"/rpm/*.rpm -C "$unpacked/rpm"
           check_resources "$unpacked/rpm"
 
           (cd "$unpacked" && "$bundle"/appimage/*.AppImage --appimage-extract > /dev/null)

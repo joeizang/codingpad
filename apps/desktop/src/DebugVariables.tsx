@@ -17,7 +17,7 @@ type DapContainer = {
 };
 
 type DapScope = DapContainer & { name: string; expensive: boolean };
-type DapVariable = DapContainer & { name: string; type?: string; value: string };
+export type DapVariable = DapContainer & { name: string; type?: string; value: string };
 type Fields = Extract<DumpNode, { kind: "object" }>["fields"];
 
 const PAGE_SIZE = 100;
@@ -61,7 +61,8 @@ function stringNode(value: string): DumpNode {
   return dumpString(value);
 }
 
-function variableTree(inspection: VariableInspection, signal: AbortSignal) {
+/** netcoredbg values and containers as DumpTree nodes, for one paused frame. */
+export function variableTree(inspection: VariableInspection, signal: AbortSignal) {
   const loaders = new Map<string, () => Promise<DumpNode>>();
   const { scriptId, generation, frameId } = inspection;
 
@@ -179,7 +180,7 @@ function variableTree(inspection: VariableInspection, signal: AbortSignal) {
     ));
   }
 
-  return { expand, scopes };
+  return { expand, scopes, node: variableNode };
 }
 
 export function DebugVariables({ scriptId, generation, frameId }: VariableInspection) {

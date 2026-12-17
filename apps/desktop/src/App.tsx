@@ -40,7 +40,7 @@ import { BreakpointConditionEditor } from "./BreakpointConditionEditor";
 import CodeEditor, { type EditorHandle } from "./CodeEditor";
 import { ConnectionsDialog, type Connection } from "./ConnectionsDialog";
 import { CrashScreen } from "./CrashScreen";
-import { DebugSidePanel } from "./DebugSidePanel";
+import { DebugSidePanel, frameInspection } from "./DebugSidePanel";
 import { usePendingCrash } from "./crash";
 import {
   DumpTree,
@@ -172,6 +172,11 @@ type Script = {
     selectedFrameId: number | null;
   };
 };
+/** Step and Continue keys do nothing while an expression is being typed. */
+function typingInDebugger(event: KeyboardEvent): boolean {
+  return event.target instanceof Element && event.target.closest("[data-debug-input]") !== null;
+}
+
 function intelligenceLabel(summary: DiagnosticsSummary): string {
   if (summary.message) return summary.message;
   const parts: string[] = [];
@@ -1704,6 +1709,10 @@ export default function App() {
       }
       if (modalOpen || !isActivePaused.current) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if ((event.key === "F10" || event.key === "F11") && typingInDebugger(event)) {
+        event.preventDefault();
+        return;
+      }
       if (event.key === "F10" && !event.shiftKey) {
         event.preventDefault();
         event.stopPropagation();
@@ -1733,7 +1742,7 @@ export default function App() {
       ) {
         if (!modalOpen) {
           event.preventDefault();
-          if (!event.repeat) debugOrContinueActive.current();
+          if (!event.repeat && !typingInDebugger(event)) debugOrContinueActive.current();
         }
         return;
       }
@@ -1808,6 +1817,11 @@ export default function App() {
           (frame) => frame.id === active.debug?.selectedFrameId,
         ) ?? null
       : null;
+  const debugPause =
+    active.debug && !active.debug.continuing && !active.controlling &&
+    active.debug.pauseGeneration !== undefined
+      ? { scriptId: active.id, generation: active.debug.pauseGeneration }
+      : undefined;
   const inspectedLine =
     selectedDebugFrame?.line &&
     selectedDebugFrame.line !== active.debug?.pausedLine
@@ -2207,6 +2221,7 @@ export default function App() {
                   breakpoints={active.breakpoints}
                   pausedLine={active.debug?.pausedLine ?? null}
                   inspectedLine={inspectedLine}
+                  inspection={active.debug ? frameInspection(active.debug, debugPause) : undefined}
                   toolchainVersion={toolchainVersion}
                   sqlSchema={schemaState.schema}
                   dataRevision={schemaRevision}
@@ -2240,12 +2255,7 @@ export default function App() {
                   frames={active.debug.frames}
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}
-                  inspection={
-                    !active.debug.continuing && !active.controlling &&
-                    active.debug.pauseGeneration !== undefined
-                      ? { scriptId: active.id, generation: active.debug.pauseGeneration }
-                      : undefined
-                  }
+                  inspection={debugPause}
                   onSelectFrame={(frame) => selectDebugFrame(active, frame)}
                 />
               )}

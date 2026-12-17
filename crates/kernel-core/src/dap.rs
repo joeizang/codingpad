@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -386,14 +386,15 @@ impl DapClient {
         arguments: Option<Value>,
     ) -> Result<Value, String> {
         let rx = self.send_request(command, arguments).await?;
-        Self::wait_for_response(command, rx).await
+        Self::wait_for_response(command, rx, DAP_REQUEST_TIMEOUT).await
     }
 
     async fn wait_for_response(
         command: &str,
         rx: oneshot::Receiver<Result<Value, String>>,
+        wait: Duration,
     ) -> Result<Value, String> {
-        match timeout(DAP_REQUEST_TIMEOUT, rx).await {
+        match timeout(wait, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(format!("Debug adapter closed while handling '{command}'")),
             Err(_) => Err(format!("Debug adapter timed out handling '{command}'")),
@@ -936,6 +937,20 @@ pub(crate) struct DapSession {
     source_path: String,
     format_script_frame_name: Option<fn(&str) -> String>,
     pause_state: Mutex<PauseState>,
+    /// Held across each sequence of requests that evaluates an expression. A
+    /// resume command waits for it: netcoredbg aborts a running evaluation when
+    /// one arrives, and a second abort hangs the adapter.
+    evaluation: Mutex<EvaluationState>,
+    /// Whether the holder of `evaluation` is running code in the debuggee.
+    evaluating: AtomicBool,
+    /// Why the session can no longer be used, once it can't.
+    broken: watch::Sender<Option<&'static str>>,
+}
+
+#[derive(Default)]
+pub(crate) struct EvaluationState {
+    /// An evaluation in this session was aborted for taking too long.
+    pub(crate) timed_out: bool,
 }
 
 impl DapSession {
@@ -1067,6 +1082,9 @@ impl DapSession {
                 source_path,
                 format_script_frame_name,
                 pause_state: Mutex::new(PauseState::default()),
+                evaluation: Mutex::default(),
+                evaluating: AtomicBool::new(false),
+                broken: watch::channel(None).0,
             },
             buffered_events,
             events,
@@ -1365,6 +1383,7 @@ impl DapSession {
             let prev_jmc = std::mem::take(&mut state.jmc);
             (target, generation, prev_jmc)
         };
+        let _evaluation = self.evaluation.lock().await;
         if let Err(error) = self.client.continue_execution(target).await {
             self.restore_pause_if_unchanged(generation, target, prev_jmc)
                 .await;
@@ -1399,6 +1418,7 @@ impl DapSession {
                 });
             (target, generation, prev)
         };
+        let _evaluation = self.evaluation.lock().await;
         let result = if prev_jmc.paused_in_external {
             self.client.step_out(target).await
         } else {
@@ -1455,17 +1475,16 @@ impl DapSession {
         is_allowed: impl FnOnce(&PauseState) -> bool,
     ) -> Result<Vec<Value>, String> {
         let count = arguments["count"].as_u64();
-        let response = {
-            // Enqueue under the same lock that accepts a resume, so a request
-            // for this pause cannot be written behind that resume command.
-            let state = self.pause_state.lock().await;
-            if !state.is_current(generation) || !is_allowed(&state) {
-                return Err(VARIABLES_UNAVAILABLE.into());
-            }
-            self.client.send_request(command, Some(arguments)).await?
-        };
-        // Stepping and the DAP event loop can proceed while the adapter replies.
-        let result = DapClient::wait_for_response(command, response).await;
+        let result = self
+            .pause_request(
+                generation,
+                command,
+                arguments,
+                DAP_REQUEST_TIMEOUT,
+                is_allowed,
+            )
+            .await
+            .ok_or(VARIABLES_UNAVAILABLE)?;
         let mut state = self.pause_state.lock().await;
         if !state.is_current(generation) {
             return Err(VARIABLES_UNAVAILABLE.into());
@@ -1487,6 +1506,87 @@ impl DapSession {
                     .filter(|reference| *reference > 0)
             }));
         Ok(rows)
+    }
+
+    /// Send a request about the current pause, or `None` if that pause is gone.
+    /// The reply is returned even if the pause ends while waiting, so callers
+    /// must check `is_current` before using it.
+    async fn pause_request(
+        &self,
+        generation: u64,
+        command: &str,
+        arguments: Value,
+        wait: Duration,
+        is_allowed: impl FnOnce(&PauseState) -> bool,
+    ) -> Option<Result<Value, String>> {
+        let response = {
+            // Enqueue under the same lock that accepts a resume, so a request
+            // for this pause cannot be written behind that resume command.
+            let state = self.pause_state.lock().await;
+            if !state.is_current(generation) || !is_allowed(&state) {
+                return None;
+            }
+            self.client.send_request(command, Some(arguments)).await
+        };
+        // Stepping and the DAP event loop can proceed while the adapter replies.
+        Some(match response {
+            Ok(response) => DapClient::wait_for_response(command, response, wait).await,
+            Err(error) => Err(error),
+        })
+    }
+
+    /// `pause_request` for work in one of the pause's script frames.
+    pub(crate) async fn frame_request(
+        &self,
+        generation: u64,
+        frame_id: i64,
+        command: &str,
+        arguments: Value,
+        wait: Duration,
+    ) -> Option<Result<Value, String>> {
+        self.pause_request(generation, command, arguments, wait, |state| {
+            state.script_frames.contains(&frame_id)
+        })
+        .await
+    }
+
+    pub(crate) async fn is_current(&self, generation: u64) -> bool {
+        self.pause_state.lock().await.is_current(generation)
+    }
+
+    /// Let `variables` read a reference handed out by an evaluation.
+    pub(crate) async fn allow_variables(&self, generation: u64, reference: i64) {
+        let mut state = self.pause_state.lock().await;
+        if state.is_current(generation) {
+            state.variable_references.insert(reference);
+        }
+    }
+
+    pub(crate) async fn lock_evaluation(&self) -> tokio::sync::MutexGuard<'_, EvaluationState> {
+        self.evaluation.lock().await
+    }
+
+    pub(crate) fn set_evaluating(&self, evaluating: bool) {
+        self.evaluating.store(evaluating, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_evaluating(&self) -> bool {
+        self.evaluating.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn broken(&self) -> watch::Receiver<Option<&'static str>> {
+        self.broken.subscribe()
+    }
+
+    /// Record that the session has to end. The first reason wins.
+    pub(crate) fn mark_broken(&self, reason: &'static str) {
+        self.broken.send_if_modified(|current| {
+            let first = current.is_none();
+            if first {
+                *current = Some(reason);
+            }
+            first
+        });
     }
 
     pub(crate) async fn clear_breakpoints(&self) -> Result<Value, String> {
@@ -2182,6 +2282,9 @@ mod tests {
                 variable_references: HashSet::from([3]),
                 ..PauseState::default()
             }),
+            evaluation: Mutex::default(),
+            evaluating: AtomicBool::new(false),
+            broken: watch::channel(None).0,
         };
         let (expand_seen, begin_step) = oneshot::channel();
         let adapter = async {

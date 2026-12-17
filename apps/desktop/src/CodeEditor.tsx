@@ -13,6 +13,9 @@ import { createSqlCompletions } from "./sqlCompletions";
 import { editorOptionsForLanguage } from "./editorOptions";
 import type { ConnectionSchema } from "./schema";
 import type { CompileDiagnostic, EditorBreakpoint } from "./protocol";
+import { createDebugLookup, DebugHover } from "./DebugHover";
+import { debugExpressionAt } from "./debugExpression";
+import type { VariableInspection } from "./DebugVariables";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
 import {
   completionDocumentation,
@@ -89,6 +92,8 @@ type Props = {
   breakpoints?: EditorBreakpoint[];
   pausedLine?: number | null;
   inspectedLine?: number | null;
+  /** Set while the debugger is paused on an inspectable frame: enables value hover. */
+  inspection?: VariableInspection;
   toolchainVersion?: number;
   sqlSchema?: ConnectionSchema;
   dataRevision?: number;
@@ -210,6 +215,7 @@ export default function CodeEditor({
   breakpoints = EMPTY_BREAKPOINTS,
   pausedLine = null,
   inspectedLine = null,
+  inspection,
   toolchainVersion = 0,
   sqlSchema,
   dataRevision = 0,
@@ -237,6 +243,15 @@ export default function CodeEditor({
   pausedLineRef.current = pausedLine;
   const inspectedLineRef = useRef(inspectedLine);
   inspectedLineRef.current = inspectedLine;
+  const inspectionKey = inspection && language === "csharp"
+    ? JSON.stringify([inspection.scriptId, inspection.generation, inspection.frameId])
+    : null;
+  const debugLookup = useMemo(
+    () => (inspectionKey && inspection ? createDebugLookup(inspection) : null),
+    [inspectionKey],
+  );
+  const debugLookupRef = useRef(debugLookup);
+  debugLookupRef.current = debugLookup;
   const debugDecorations = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const refreshBreakpointContext = useRef<(() => void) | null>(null);
   const editorOptions = useMemo(() => editorOptionsForLanguage(language), [language]);
@@ -610,6 +625,7 @@ export default function CodeEditor({
   );
 
   return (
+    <>
     <Editor
       path={`${id}.${scriptLanguageDetails(language)?.extension ?? "txt"}`}
       language={language}
@@ -869,6 +885,10 @@ export default function CodeEditor({
           provideHover: async (model, position) => {
             const endpoint = lsp.current;
             if (!endpoint || model !== editor.getModel()) return null;
+            // While paused, a name with a value shows the value hover instead.
+            const lookup = debugLookupRef.current;
+            const expression = lookup && debugExpressionAt(model.getValue(), model.getOffsetAt(position));
+            if (lookup && expression && await lookup(expression.text)) return null;
             const version = model.getVersionId();
             await flushChange();
             if (lsp.current !== endpoint || model !== editor.getModel() || model.getVersionId() !== version) return null;
@@ -903,5 +923,14 @@ export default function CodeEditor({
       }}
       options={editorOptions}
     />
+    {inspection && debugLookup && (
+      <DebugHover
+        key={inspectionKey}
+        editor={editorRef}
+        inspection={inspection}
+        lookup={debugLookup}
+      />
+    )}
+    </>
   );
 }

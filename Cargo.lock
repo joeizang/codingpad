@@ -652,6 +652,7 @@ dependencies = [
 name = "codingpad-kernel-core"
 version = "0.3.3"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "dirs",

@@ -484,6 +484,90 @@ condition-error stop that interrupts a step or fails to resume can pause with
 reason `breakpointConditionError`. Editing the condition or starting another
 debug run retries it.
 
+### Hover and Evaluate (M9.4)
+
+The desktop sends `debug_evaluate({scriptId, generation, frameId, expression,
+hover})` for the selected script frame. The reply is one of:
+
+| `kind` | Fields | Meaning |
+|---|---|---|
+| `value` | `value`, `type`, `variablesReference`, `namedVariables`, `indexedVariables`, `exception?` | netcoredbg evaluated it. It expands through `debug_variables`, like the Variables view. |
+| `dump` | `node` | The Roslyn helper evaluated it. `node` is a dump node with the usual budgets. |
+| `message` | `message` | It ran and returned no value. |
+| `error` | `message` | It could not be compiled or run. The session continues. |
+
+The command itself fails only when the request no longer applies: the pause or
+frame has gone, or the session has had to end. Lazy members and further pages of
+a `dump` result use `debug_evaluate_expand({scriptId, generation, frameId,
+handle, cursor, limit})`, with `limit` from 1 to 100. Handles last for one pause.
+
+**Routing.** The host asks netcoredbg first (DAP `evaluate`, context `hover` or
+`watch`). Hover and the Evaluate box fall back to the Roslyn helper only when
+netcoredbg could not handle the expression: a `NotImplementedException` (lambdas,
+conditionals, casts, object creation, interpolation and more), `0x80004001`,
+`0x80004005` or `0x80070057` (usually an overload it cannot match), or an
+unresolved dotted name such as `people.Cont` or `Math.PI`. An unknown bare name,
+a syntax error or a runtime error such as division by zero stays a plain error.
+netcoredbg rejects unsupported syntax before running anything; an expression that
+it fails on part-way can run the calls before the failure a second time. Hover
+sends only names and member chains, so its fallback serves cases such as
+`Math.PI`.
+
+netcoredbg reports a thrown exception as an ordinary result. When a result's type
+name ends in `Exception`, the host reads its `Message` into `exception`, so a
+throwing expression shows its message (an exception held in a variable shows the
+same way, and still expands).
+
+**The Roslyn helper.** `CodingPad.Kernel.DebugEval` is compiled into the kernel
+and configured only in the debug kernel, while a script is running; a normal Run
+never calls it. netcoredbg function evaluation matches argument types exactly,
+without boxing or upcasts, so the host hands over locals one at a time:
+
+1. It reads the frame's `Locals` and picks the names that appear in the
+   expression, plus `this`.
+2. A reference goes through `DebugEval.Current.Stash(name)`. netcoredbg compares
+   an extension method's later arguments only by element kind, so four overloads
+   accept any reference.
+3. A value type is assigned to `DebugEval.Box<T>.Value` with DAP
+   `setExpression`, then collected with `DebugEval.Current.Take<T>()`.
+4. `DebugEval.Current.Evaluate(pause, expression, locals)` compiles the
+   expression against the script's assembly and usings, with the captured values
+   as typed locals, and returns base64 JSON holding the dump.
+
+Expressions can use the script's types, including internal and private members,
+and members of `this` with or without `this.`. They cannot use `await`, and they
+cannot assign to a local, because locals are copies. Other side effects, such as
+adding to a list, do happen. The helper and the generated code are
+`[DebuggerNonUserCode]`, emit no symbols, and are never stopping points.
+netcoredbg ignores breakpoints during an evaluation. The debug kernel compiles a
+small expression at start-up, so the first evaluation at a breakpoint does not
+pay for Roslyn's start-up.
+
+**Limits and failures.**
+
+- netcoredbg runs an evaluation with the other threads suspended and aborts it
+  after 5 seconds. The first abort returns an error message and the session
+  continues; hovering over members is then off, so that moving the mouse cannot
+  end the session.
+- netcoredbg 3.2.0 hangs on a second abort, and cannot abort some blocked calls
+  (`Thread.Sleep(-1)`, an unset wait handle). The host then ends the debug session
+  and says why in the run output.
+- An evaluation that ends the process (`Environment.Exit`, a stack overflow,
+  which also crashes netcoredbg) ends the session with its own message.
+- An expression that needs another thread (a contended lock, `Task.Result`,
+  `Parallel`) returns an error.
+- While another thread allocates in a tight loop, netcoredbg can reject object
+  arguments. The error then names the local it could not read.
+- netcoredbg cancels a running evaluation when a resume command arrives, so
+  Continue and Step wait for it to finish. Stop does not wait.
+
+**In the app.** Resting the pointer on a name or member chain while paused shows
+its value in a popover. Calls, keywords, comments, literals and names that are
+not values are ignored, and the language server's hover shows for those. The
+Evaluate box sits in the debug side panel. A result belongs to the pause and
+frame it was asked in; replies for an earlier one are discarded. Step and
+Continue keys do nothing while the box has focus.
+
 Directives are parsed before restore/compile, using a shared model intended for
 M2.4's shadow project. Invalid directives send line-based `diagnostics` and an
 error node without executing source. NuGet restore uses the bundled client

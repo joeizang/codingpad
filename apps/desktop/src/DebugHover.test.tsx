@@ -1,0 +1,121 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type * as monaco from "monaco-editor/editor/editor.api.js";
+import { createDebugLookup, DebugHover } from "./DebugHover";
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("monaco-editor/editor/editor.api.js", () => ({
+  editor: { MouseTargetType: { CONTENT_TEXT: 6 } },
+}));
+
+const PAUSE = { scriptId: "s", generation: 1, frameId: 10 };
+const SOURCE = "var total = people.Count + extra;";
+
+beforeEach(() => {
+  invoke.mockReset();
+  vi.useFakeTimers();
+});
+afterEach(() => vi.useRealTimers());
+
+function mount() {
+  const handlers: Record<string, (event?: unknown) => void> = {};
+  const on = (name: string) => (handler: (event?: unknown) => void) => {
+    handlers[name] = handler;
+    return { dispose: () => delete handlers[name] };
+  };
+  const editor = {
+    getModel: () => ({
+      getValue: () => SOURCE,
+      getOffsetAt: (position: { column: number }) => position.column - 1,
+    }),
+    onMouseMove: on("move"),
+    onMouseLeave: on("leave"),
+    onMouseDown: on("down"),
+    onDidScrollChange: on("scroll"),
+    onDidChangeModelContent: on("edit"),
+  } as unknown as monaco.editor.IStandaloneCodeEditor;
+  const view = render(
+    <DebugHover editor={{ current: editor }} inspection={PAUSE} lookup={createDebugLookup(PAUSE)} />,
+  );
+  return {
+    ...view,
+    handlers,
+    point: (word: string) =>
+      act(() => handlers.move({
+        target: { type: 6, position: { lineNumber: 1, column: SOURCE.indexOf(word) + 1 } },
+        event: { posx: 40, posy: 40 },
+      })),
+  };
+}
+
+const wait = (milliseconds = 300) => act(() => vi.advanceTimersByTimeAsync(milliseconds));
+const value = (text: string) => ({ kind: "value", type: "int", value: text, variablesReference: 0 });
+
+test("resting on a name shows its value until Escape", async () => {
+  invoke.mockResolvedValue(value("3"));
+  const { point } = mount();
+
+  point("Count");
+  expect(invoke).not.toHaveBeenCalled();
+  await wait();
+
+  expect(invoke).toHaveBeenCalledWith("debug_evaluate", {
+    ...PAUSE, expression: "people.Count", hover: true,
+  });
+  expect(screen.getByRole("tooltip")).toHaveTextContent("people.Count3");
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+});
+
+test("the pointer can move into the popover, and leaving closes it", async () => {
+  invoke.mockResolvedValue(value("3"));
+  const { point, handlers } = mount();
+  point("people");
+  await wait();
+
+  act(() => handlers.leave());
+  fireEvent.mouseEnter(screen.getByRole("tooltip"));
+  await wait(1000);
+  expect(screen.getByRole("tooltip")).toBeInTheDocument();
+  fireEvent.mouseLeave(screen.getByRole("tooltip"));
+  await wait();
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+});
+
+test("a reply for a name the pointer has left is discarded", async () => {
+  let reply!: (result: unknown) => void;
+  invoke.mockImplementationOnce(() => new Promise((resolve) => { reply = resolve; }));
+  invoke.mockResolvedValue(value("5"));
+  const { point } = mount();
+
+  point("people");
+  await wait();
+  point("extra");
+  await act(async () => reply(value("stale")));
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  await wait();
+  expect(screen.getByRole("tooltip")).toHaveTextContent("extra5");
+});
+
+test.each([
+  ["The name 'total' does not exist in the current context", false],
+  ["CS0103: The name 'total' does not exist", false],
+  ["The evaluation took longer than 5 seconds and was stopped.", true],
+])("hover shows the error %j: %j", async (message, shown) => {
+  invoke.mockResolvedValue({ kind: "error", message });
+  const { point } = mount();
+  point("total");
+  await wait();
+  expect(screen.queryByRole("alert") !== null).toBe(shown);
+});
+
+test("a new pause removes the popover and its listeners", async () => {
+  invoke.mockResolvedValue(value("3"));
+  const view = mount();
+  view.point("people");
+  await wait();
+
+  view.unmount();
+  expect(Object.keys(view.handlers)).toEqual([]);
+});

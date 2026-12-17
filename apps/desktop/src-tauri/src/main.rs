@@ -457,6 +457,42 @@ async fn debug_variables(
 }
 
 #[tauri::command]
+async fn debug_evaluate(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    generation: u64,
+    frame_id: i64,
+    expression: String,
+    hover: bool,
+) -> Result<serde_json::Value, String> {
+    supervisor
+        .debug_evaluate(&script_id, generation, frame_id, &expression, hover)
+        .await
+}
+
+#[tauri::command]
+async fn debug_evaluate_expand(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    generation: u64,
+    frame_id: i64,
+    handle: String,
+    cursor: Option<String>,
+    limit: u32,
+) -> Result<serde_json::Value, String> {
+    supervisor
+        .debug_evaluate_expand(
+            &script_id,
+            generation,
+            frame_id,
+            &handle,
+            cursor.as_deref(),
+            limit,
+        )
+        .await
+}
+
+#[tauri::command]
 async fn debug_dap_request(
     supervisor: State<'_, Supervisor>,
     script_id: String,
@@ -862,6 +898,8 @@ fn main() {
             debug_set_breakpoints,
             debug_scopes,
             debug_variables,
+            debug_evaluate,
+            debug_evaluate_expand,
             debug_dap_request,
             stop_script,
             reset_script,

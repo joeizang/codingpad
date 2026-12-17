@@ -1,6 +1,7 @@
 //! Desktop-independent supervisor for one warm kernel process per script.
 pub mod crash;
 mod csharp;
+mod csharp_debug_eval;
 pub mod dap;
 pub mod data_context;
 pub mod databases;
@@ -1598,7 +1599,9 @@ impl Supervisor {
                 }
             }
             let mut dap_open = true;
-            loop {
+            let mut broken = session.broken();
+            // Why the debugger itself has to end this run, if it does.
+            let abandon = loop {
                 tokio::select! {
                     biased;
                     _ = closed.changed() => {
@@ -1611,6 +1614,9 @@ impl Supervisor {
                             stopped: true,
                             cache_cleared: false,
                         });
+                    }
+                    Ok(()) = broken.changed() => {
+                        break broken.borrow().unwrap_or_default();
                     }
                     maybe_dap = dap_events.recv(), if dap_open => {
                         match maybe_dap {
@@ -1628,10 +1634,23 @@ impl Supervisor {
                         }
                     }
                     line_result = kernel_lines.next_line() => {
-                        let line = match line_result {
-                            Ok(Some(line)) => line,
-                            Ok(None) => return Err("Debug kernel exited before finishing.".into()),
-                            Err(error) => return Err(format!("Could not read debug kernel output: {error}")),
+                        let failure = match line_result {
+                            Ok(Some(line)) => Ok(line),
+                            Ok(None) => Err("Debug kernel exited before finishing.".into()),
+                            Err(error) => Err(format!("Could not read debug kernel output: {error}")),
+                        };
+                        let line = match failure {
+                            Ok(line) => line,
+                            Err(error) => {
+                                if let Some(reason) = *broken.borrow() {
+                                    break reason;
+                                }
+                                // Code run by an evaluation can end the process.
+                                if session.is_evaluating() {
+                                    break csharp_debug_eval::ENDED_WHILE_EVALUATING;
+                                }
+                                return Err(error);
+                            }
                         };
                         let message: Value = serde_json::from_str(&line)
                             .map_err(|error| format!("Invalid kernel message: {error}"))?;
@@ -1677,7 +1696,19 @@ impl Supervisor {
                         emit(DebugEvent::Kernel { event });
                     }
                 }
-            }
+            };
+            emit(DebugEvent::Kernel {
+                event: KernelEvent {
+                    method: "stream".into(),
+                    params: json!({"runId": 1, "stream": "stderr", "text": format!("{abandon}\n")}),
+                },
+            });
+            stopped = true;
+            Ok(RunResult {
+                ok: false,
+                stopped: true,
+                cache_cleared: false,
+            })
         }
         .await;
 
@@ -1791,10 +1822,41 @@ impl Supervisor {
         start: u32,
         count: u32,
     ) -> Result<Vec<Value>, String> {
-        self.active_debug_session(script_id)
-            .await?
-            .variables(generation, reference, start, count)
-            .await
+        let session = self.active_debug_session(script_id).await?;
+        let rows = session.variables(generation, reference, start, count).await;
+        if let Err(message) = &rows {
+            csharp_debug_eval::end_if_unusable(&session, message);
+        }
+        rows
+    }
+
+    /// Evaluate a C# expression in a script frame of the current pause, for
+    /// hover (`hover`) or the Evaluate box. Expression errors are results, not
+    /// `Err`.
+    pub async fn debug_evaluate(
+        &self,
+        script_id: &str,
+        generation: u64,
+        frame_id: i64,
+        expression: &str,
+        hover: bool,
+    ) -> Result<Value, String> {
+        let session = self.active_debug_session(script_id).await?;
+        csharp_debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
+    }
+
+    /// Expand part of a dump returned by `debug_evaluate` in the same pause.
+    pub async fn debug_evaluate_expand(
+        &self,
+        script_id: &str,
+        generation: u64,
+        frame_id: i64,
+        handle: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<Value, String> {
+        let session = self.active_debug_session(script_id).await?;
+        csharp_debug_eval::expand(&session, generation, frame_id, handle, cursor, limit).await
     }
 
     /// Forward an arbitrary DAP request to the active debug adapter for `script_id`.

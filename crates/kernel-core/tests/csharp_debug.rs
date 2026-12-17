@@ -2032,3 +2032,397 @@ class InnerObject { public System.Collections.Generic.List<int> Items = new(); }
     supervisor.shutdown().await;
     result.unwrap();
 }
+
+/// A script paused under the debugger, for the hover and Evaluate tests.
+struct Evaluating {
+    supervisor: Arc<Supervisor>,
+    events: mpsc::UnboundedReceiver<DebugEvent>,
+    run: tokio::task::JoinHandle<Result<codingpad_kernel_core::RunResult, String>>,
+    dumps: Vec<serde_json::Value>,
+    stops: usize,
+    id: &'static str,
+    pause: PausedSnapshot,
+    _dir: tempfile::TempDir,
+}
+
+/// Pause `source` at the first line that trims to each of `breakpoints`.
+async fn pause_script(id: &'static str, source: &'static str, breakpoints: &[&str]) -> Evaluating {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("evaluate.cs");
+    std::fs::write(&path, source).unwrap();
+    let lines: Vec<u32> = breakpoints
+        .iter()
+        .map(|text| {
+            source
+                .lines()
+                .position(|line| line.trim() == *text)
+                .unwrap() as u32
+                + 1
+        })
+        .collect();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let supervisor = Arc::new(Supervisor::default());
+    let run_supervisor = Arc::clone(&supervisor);
+    let run = tokio::spawn(async move {
+        run_supervisor
+            .debug_language_at_with_data(
+                id,
+                source,
+                Language::Csharp,
+                path.to_str(),
+                &lines,
+                None,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .await
+    });
+    let mut dumps = Vec::new();
+    let mut stops = 0;
+    let pause = next_pause(&mut events, &mut dumps, &mut stops).await;
+    Evaluating {
+        supervisor,
+        events,
+        run,
+        dumps,
+        stops,
+        id,
+        pause,
+        _dir: dir,
+    }
+}
+
+impl Evaluating {
+    async fn send(&self, expression: &str, hover: bool) -> serde_json::Value {
+        let started = std::time::Instant::now();
+        let result = self
+            .supervisor
+            .debug_evaluate(
+                self.id,
+                self.pause.generation,
+                self.pause.frames[0].id,
+                expression,
+                hover,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{expression}: {error}"));
+        println!(
+            "{} {expression:?} [{:?}] -> {}",
+            if hover { "hover" } else { "evaluate" },
+            started.elapsed(),
+            result.to_string().chars().take(220).collect::<String>()
+        );
+        result
+    }
+
+    async fn evaluate(&self, expression: &str) -> serde_json::Value {
+        self.send(expression, false).await
+    }
+
+    async fn hover(&self, expression: &str) -> serde_json::Value {
+        self.send(expression, true).await
+    }
+
+    async fn error(&self, expression: &str) -> String {
+        let result = self.evaluate(expression).await;
+        assert_eq!(result["kind"], "error", "{expression}: {result}");
+        result["message"].as_str().unwrap().to_owned()
+    }
+
+    async fn variables(&self, reference: &serde_json::Value) -> Vec<serde_json::Value> {
+        self.supervisor
+            .debug_variables(
+                self.id,
+                self.pause.generation,
+                reference.as_i64().unwrap(),
+                0,
+                100,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn step_over(&mut self) {
+        self.supervisor
+            .debug_step_over(self.id, Some(self.pause.thread_id))
+            .await
+            .unwrap();
+        self.pause = next_pause(&mut self.events, &mut self.dumps, &mut self.stops).await;
+    }
+
+    async fn resume(&mut self) {
+        self.supervisor
+            .debug_continue(self.id, Some(self.pause.thread_id))
+            .await
+            .unwrap();
+        self.pause = next_pause(&mut self.events, &mut self.dumps, &mut self.stops).await;
+    }
+
+    /// Wait for the run to end; returns its result and stderr text.
+    async fn finish(mut self) -> (codingpad_kernel_core::RunResult, String) {
+        let result = timeout(Duration::from_secs(30), self.run)
+            .await
+            .expect("Timed out waiting for the debug run to end")
+            .unwrap()
+            .unwrap();
+        let mut errors = String::new();
+        while let Ok(event) = self.events.try_recv() {
+            if let DebugEvent::Kernel {
+                event: KernelEvent { method, params },
+            } = event
+            {
+                if method == "stream" && params["stream"] == "stderr" {
+                    errors.push_str(params["text"].as_str().unwrap_or_default());
+                }
+            }
+        }
+        self.supervisor.shutdown().await;
+        (result, errors)
+    }
+}
+
+#[tokio::test]
+async fn csharp_debug_hovers_and_evaluates_in_the_paused_frame() {
+    if skip_without_netcoredbg("csharp_debug_hovers_and_evaluates_in_the_paused_frame") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+using System.Collections.Generic;
+var people = new List<Person> { new("Ada", 36), new("Bo", 12), new("Cy", 51) };
+var threshold = 30;
+var when = new DateTime(2026, 1, 2);
+int? maybe = 4;
+var pair = (1, "one");
+string nothing = null;
+var anonymous = new { Total = 3 };
+Console.WriteLine(threshold);
+new Counter().Run(people);
+
+record Person(string Name, int Age);
+
+class Counter
+{
+    private int hidden = 10;
+
+    public void Run(List<Person> list)
+    {
+        var local = list.Count;
+        Console.WriteLine(local + hidden);
+    }
+}
+"#;
+
+    let mut script = pause_script(
+        "dbg-evaluate",
+        SOURCE,
+        &[
+            "Console.WriteLine(threshold);",
+            "Console.WriteLine(local + hidden);",
+        ],
+    )
+    .await;
+
+    // Hovering `people` returns its items.
+    let people = script.hover("people").await;
+    assert_eq!(people["kind"], "value");
+    assert_eq!(people["type"], "System.Collections.Generic.List<Person>");
+    let fields = script.variables(&people["variablesReference"]).await;
+    let field = |name: &str| fields.iter().find(|row| row["name"] == name).unwrap();
+    assert_eq!(field("_size")["value"], "3");
+    let items = script
+        .variables(&field("_items")["variablesReference"])
+        .await;
+    let first = script.variables(&items[0]["variablesReference"]).await;
+    assert!(first
+        .iter()
+        .any(|row| row["name"] == "Name" && row["value"] == "\"Ada\""));
+    assert_eq!(script.hover("people.Count").await["value"], "3");
+    // Hover takes the same Roslyn path for what netcoredbg cannot resolve.
+    let pi = script.hover("Math.PI").await;
+    assert_eq!(pi["node"]["v"], std::f64::consts::PI, "{pi}");
+
+    // Lambdas and LINQ go through Roslyn, against the script's own types.
+    let count = script.evaluate("people.Count(p => p.Age > 30)").await;
+    assert_eq!(count["kind"], "dump", "{count}");
+    assert_eq!(count["node"]["v"], 2);
+    let older = script
+        .evaluate("people.Count(p => p.Age > threshold)")
+        .await;
+    assert_eq!(older["node"]["v"], 2);
+    let names = script
+        .evaluate("people.Where(p => p.Age > 30).Select(p => p.Name)")
+        .await;
+    assert_eq!(names["kind"], "dump", "{names}");
+    let text = names["node"].to_string();
+    assert!(text.contains("Ada") && text.contains("Cy") && !text.contains("Bo"));
+    let values = script
+        .evaluate("new[] { when.Year, maybe.Value, pair.Item1, anonymous.Total }.Sum(x => x)")
+        .await;
+    assert_eq!(values["node"]["v"], 2026 + 4 + 1 + 3, "{values}");
+    // netcoredbg runs what it can itself.
+    assert_eq!(
+        script.evaluate("nothing ?? \"none\"").await["value"],
+        "\"none\""
+    );
+    assert_eq!(
+        script
+            .evaluate("nothing?.Length.ToString() ?? $\"{threshold}\"")
+            .await["node"]["v"],
+        "30"
+    );
+
+    // A large result is one bounded page that pages through the same helper.
+    let many = script
+        .evaluate("Enumerable.Range(0, 100000).Select(i => new { i, text = new string('x', 40) })")
+        .await;
+    assert_eq!(many["kind"], "dump", "{many}");
+    assert_eq!(many["node"]["rows"].as_array().unwrap().len(), 100);
+    let page = script
+        .supervisor
+        .debug_evaluate_expand(
+            script.id,
+            script.pause.generation,
+            script.pause.frames[0].id,
+            many["node"]["handle"].as_str().unwrap(),
+            many["node"]["next"].as_str(),
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["kind"], "dump", "{page}");
+    assert!(page["node"].to_string().contains("150"));
+
+    // Errors are messages; the session carries on.
+    assert!(script.error("nope").await.contains("nope"));
+    assert!(script.error("people.Cont").await.contains("CS1061"));
+    assert!(script.error("number +").await.contains("CS1733"));
+    assert!(script.error("threshold = 1").await.contains("threshold"));
+    assert!(script
+        .error("people.First(p => p.Age > 99)")
+        .await
+        .contains("InvalidOperationException"));
+    assert!(script
+        .error("int.Parse(\"x\")")
+        .await
+        .contains("FormatException"));
+    let thrown = script.evaluate("people[9]").await;
+    assert!(
+        thrown["exception"].as_str().unwrap().contains("Index"),
+        "{thrown}"
+    );
+    let printed = script
+        .evaluate("Console.WriteLine(\"from evaluate\")")
+        .await;
+    assert_eq!(printed["kind"], "message", "{printed}");
+
+    // Stepping works afterwards, and nothing of the helper is on the stack.
+    let before = script.pause.generation;
+    let frame = script.pause.frames[0].id;
+    script.step_over().await;
+    assert!(script
+        .pause
+        .all_frames
+        .iter()
+        .all(|frame| !frame.name.contains("CodingPadExpression")
+            && !frame.name.contains("DebugEval")));
+    assert!(
+        script
+            .supervisor
+            .debug_evaluate(script.id, before, frame, "threshold", false)
+            .await
+            .is_err(),
+        "an earlier pause cannot be evaluated"
+    );
+
+    // A method frame: its locals, `this`, and private members written bare.
+    script.resume().await;
+    assert_eq!(script.evaluate("local + hidden").await["value"], "13");
+    let implicit = script
+        .evaluate("list.Where(p => p.Age > hidden).Count() + this.hidden")
+        .await;
+    assert_eq!(implicit["node"]["v"], 13, "{implicit}");
+
+    script
+        .supervisor
+        .debug_continue(script.id, None)
+        .await
+        .unwrap();
+    let (result, errors) = script.finish().await;
+    assert!(result.ok, "{errors}");
+}
+
+#[tokio::test]
+async fn csharp_debug_evaluation_timeout_keeps_the_session_and_a_second_ends_it() {
+    if skip_without_netcoredbg(
+        "csharp_debug_evaluation_timeout_keeps_the_session_and_a_second_ends_it",
+    ) {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+var number = 1;
+number += 1;
+Console.WriteLine(number);
+"#;
+
+    let mut script = pause_script("dbg-timeout", SOURCE, &["number += 1;"]).await;
+    let endless = "new Func<int>(() => { while (true) { } })()";
+    assert!(script
+        .error(endless)
+        .await
+        .contains("longer than 5 seconds"));
+    assert_eq!(
+        script.evaluate("new[] { number }.Sum()").await["node"]["v"],
+        1
+    );
+    script.step_over().await;
+    assert_eq!(script.evaluate("number").await["value"], "2");
+
+    let ended = script
+        .supervisor
+        .debug_evaluate(
+            script.id,
+            script.pause.generation,
+            script.pause.frames[0].id,
+            endless,
+            false,
+        )
+        .await;
+    println!("second timeout -> {ended:?}");
+    assert!(ended.unwrap_err().contains("session was ended"));
+    let (result, errors) = script.finish().await;
+    assert!(result.stopped && !result.ok);
+    assert!(errors.contains("session was ended"), "{errors}");
+}
+
+#[tokio::test]
+async fn csharp_debug_evaluation_that_ends_the_process_ends_the_session_cleanly() {
+    if skip_without_netcoredbg(
+        "csharp_debug_evaluation_that_ends_the_process_ends_the_session_cleanly",
+    ) {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+var number = 1;
+Console.WriteLine(number);
+"#;
+
+    let script = pause_script("dbg-exit", SOURCE, &["Console.WriteLine(number);"]).await;
+    let ended = script
+        .supervisor
+        .debug_evaluate(
+            script.id,
+            script.pause.generation,
+            script.pause.frames[0].id,
+            "Environment.Exit(3)",
+            false,
+        )
+        .await;
+    println!("exit -> {ended:?}");
+    let (result, errors) = script.finish().await;
+    assert!(!result.ok);
+    assert!(errors.contains("ended while evaluating"), "{errors}");
+}

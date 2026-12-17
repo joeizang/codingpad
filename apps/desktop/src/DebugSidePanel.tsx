@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Bug, Braces, Eye, EyeOff, Layers } from "lucide-react";
+import { Bug, Braces, Eye, EyeOff, Layers, SquareTerminal } from "lucide-react";
+import { EvaluateBox } from "./DebugEvaluation";
 import { DebugVariables, type VariableInspection } from "./DebugVariables";
 import type { DebugStackFrame } from "./protocol";
 
@@ -12,6 +13,18 @@ export type DebugSidePanelProps = {
   inspection?: Omit<VariableInspection, "frameId">;
   onSelectFrame: (frame: DebugStackFrame) => void;
 };
+
+/** The script frame that Variables, hover and Evaluate read, if it can be inspected. */
+export function frameInspection(
+  { state, frames, selectedFrameId }: Pick<DebugSidePanelProps, "state" | "frames" | "selectedFrameId">,
+  pause: DebugSidePanelProps["inspection"],
+): VariableInspection | undefined {
+  const frameId = selectedFrameId ?? frames[0]?.id;
+  return state === "paused" && pause && frameId !== undefined &&
+    frames.some((frame) => frame.script && frame.id === frameId)
+    ? { ...pause, frameId }
+    : undefined;
+}
 
 function frameLocation(frame: DebugStackFrame): string | null {
   if (frame.line !== null && frame.line > 0) {
@@ -40,10 +53,7 @@ export function DebugSidePanel({
   const externalCount = Math.max(0, allFrames.length - frames.length);
   const visibleFrames = showExternal && allFrames.length > 0 ? allFrames : frames;
   const topScriptFrameId = frames[0]?.id ?? null;
-  const frameId = selectedFrameId ?? topScriptFrameId;
-  const inspect = state === "paused" && inspection && frameId !== null &&
-    frames.some((frame) => frame.script && frame.id === frameId);
-
+  const inspected = frameInspection({ state, frames, selectedFrameId }, inspection);
 
   const statusLabel =
     state === "paused"
@@ -76,16 +86,24 @@ export function DebugSidePanel({
             </h3>
           </div>
           <div className="debug-section-body">
-            {inspect ? (
+            {inspected ? (
               <DebugVariables
-                key={JSON.stringify([inspection.scriptId, inspection.generation, frameId])}
-                {...inspection}
-                frameId={frameId}
+                key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId])}
+                {...inspected}
               />
             ) : (
               <p className="debug-empty">Variables not available.</p>
             )}
           </div>
+        </section>
+        <section className="debug-section debug-evaluate" aria-label="Evaluate">
+          <div className="debug-section-header">
+            <h3 className="debug-section-title">
+              <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>Evaluate</span>
+            </h3>
+          </div>
+          <EvaluateBox inspection={inspected} />
         </section>
         <section className="debug-section debug-call-stack" aria-label="Call stack">
           <div className="debug-section-header">

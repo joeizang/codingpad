@@ -1,0 +1,152 @@
+import { invoke } from "@tauri-apps/api/core";
+import { type RefObject, useEffect, useRef, useState } from "react";
+import * as monaco from "monaco-editor/editor/editor.api.js";
+import { EvaluationResult, type DebugEvaluation } from "./DebugEvaluation";
+import { debugExpressionAt } from "./debugExpression";
+import type { VariableInspection } from "./DebugVariables";
+
+const OPEN_DELAY = 300;
+/** Long enough to move the pointer from the name into the popover. */
+const CLOSE_DELAY = 300;
+const HEIGHT = 320;
+
+/** The value of a name in the paused frame, or null when there is nothing to show. */
+export type DebugLookup = (expression: string) => Promise<DebugEvaluation | null>;
+
+export function createDebugLookup(inspection: VariableInspection): DebugLookup {
+  // The value hover and the language server's hover ask about the same word.
+  const recent = new Map<string, Promise<DebugEvaluation | null>>();
+  return (expression) => {
+    let reply = recent.get(expression);
+    if (!reply) {
+      reply = invoke<DebugEvaluation>("debug_evaluate", {
+        ...inspection,
+        expression,
+        hover: true,
+      }).then(
+        // Types, namespaces and the like are not values: stay quiet about them.
+        (result) =>
+          result.kind === "message" ||
+          (result.kind === "error" && /^(CS\d{4}|The name )/.test(result.message))
+            ? null
+            : result,
+        (reason): DebugEvaluation => ({ kind: "error", message: String(reason) }),
+      );
+      recent.set(expression, reply);
+      window.setTimeout(() => recent.delete(expression), 2000);
+    }
+    return reply;
+  };
+}
+
+type Shown = { expression: string; x: number; y: number; result: DebugEvaluation };
+
+export function DebugHover({
+  editor,
+  inspection,
+  lookup,
+}: {
+  editor: RefObject<monaco.editor.IStandaloneCodeEditor | null>;
+  inspection: VariableInspection;
+  lookup: DebugLookup;
+}) {
+  const [shown, setShown] = useState<Shown>();
+  const pointer = useRef({ enter: () => {}, leave: () => {} });
+  const lookupRef = useRef(lookup);
+  lookupRef.current = lookup;
+
+  useEffect(() => {
+    const instance = editor.current;
+    if (!instance) return;
+    let openTimer: number | undefined;
+    let closeTimer: number | undefined;
+    // The word under the pointer, or the one whose value is on screen.
+    let target: string | null = null;
+    let visible: string | null = null;
+
+    const stay = () => {
+      window.clearTimeout(closeTimer);
+      closeTimer = undefined;
+    };
+    const close = () => {
+      stay();
+      window.clearTimeout(openTimer);
+      target = visible = null;
+      setShown(undefined);
+    };
+    const leave = () => {
+      window.clearTimeout(openTimer);
+      target = visible;
+      closeTimer ??= window.setTimeout(close, CLOSE_DELAY);
+    };
+    pointer.current = { enter: stay, leave };
+
+    const move = instance.onMouseMove?.((event) => {
+      const position = event.target.position;
+      const model = instance.getModel();
+      const found =
+        position && model && event.target.type === monaco.editor.MouseTargetType.CONTENT_TEXT
+          ? debugExpressionAt(model.getValue(), model.getOffsetAt(position))
+          : null;
+      if (!position || !found) {
+        leave();
+        return;
+      }
+      const word = `${found.start}:${found.text}`;
+      if (word === visible) stay();
+      if (word === target) return;
+      target = word;
+      window.clearTimeout(openTimer);
+      if (word === visible) return;
+      if (visible) closeTimer ??= window.setTimeout(close, CLOSE_DELAY);
+      const { posx: x, posy: y } = event.event;
+      openTimer = window.setTimeout(() => {
+        void lookupRef.current(found.text).then((result) => {
+          if (target !== word || !result) return;
+          stay();
+          visible = word;
+          setShown({ expression: found.text, x, y, result });
+        });
+      }, OPEN_DELAY);
+    });
+    const listeners = [
+      move,
+      instance.onMouseLeave?.(leave),
+      instance.onMouseDown?.(close),
+      instance.onDidScrollChange?.(close),
+      instance.onDidChangeModelContent?.(close),
+    ];
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") close();
+    };
+    window.addEventListener("keydown", escape);
+    return () => {
+      window.removeEventListener("keydown", escape);
+      for (const listener of listeners) listener?.dispose();
+      close();
+    };
+  }, []);
+
+  if (!shown) return null;
+  // Below the pointer, or above it when the window's bottom is too close.
+  const above = shown.y + HEIGHT + 16 > window.innerHeight && shown.y > HEIGHT;
+  return (
+    <div
+      className="debug-hover"
+      role="tooltip"
+      style={{
+        left: Math.max(8, Math.min(shown.x, window.innerWidth - 540)),
+        ...(above ? { bottom: window.innerHeight - shown.y + 12 } : { top: shown.y + 14 }),
+      }}
+      onMouseEnter={() => pointer.current.enter()}
+      onMouseLeave={() => pointer.current.leave()}
+    >
+      <div className="debug-hover-title">{shown.expression}</div>
+      <EvaluationResult
+        key={`${shown.expression}:${shown.x}:${shown.y}`}
+        inspection={inspection}
+        result={shown.result}
+      />
+    </div>
+  );
+}

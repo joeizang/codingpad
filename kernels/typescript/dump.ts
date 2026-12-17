@@ -1,7 +1,8 @@
 import { types } from "node:util";
 import { isDatabaseRows } from "./database.ts";
 import { Html, Image, Live } from "./runtime.ts";
-import { inspectValue, MAX_TEXT } from "./errors.ts";
+import { inspectValue } from "./errors.ts";
+import { dumpString, MAX_TEXT } from "./dumpString.ts";
 
 const PAGE_SIZE = 100;
 const MAX_DEPTH = 6;
@@ -170,10 +171,10 @@ export class Dumps {
     const id = this.#id();
     remaining.nodes--;
     const string = (text: string) => {
-      const v = text.slice(0, cell ? 1_000 : MAX_TEXT);
-      if (v.length * 6 > remaining.text) return this.#lazy(id, text, []);
-      remaining.text -= v.length * 6;
-      return { id, kind: "string", v, truncated: v.length < text.length, total: text.length };
+      const node = dumpString(text, cell ? 1_000 : MAX_TEXT);
+      if (node.v.length * 6 > remaining.text) return this.#lazy(id, text, []);
+      remaining.text -= node.v.length * 6;
+      return { id, ...node };
     };
     if (value === null || (cell && value === undefined)) return { id, kind: "null" };
     if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {

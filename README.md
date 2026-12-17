@@ -74,6 +74,32 @@ Press **Ctrl+S** (**Cmd+S** on macOS) to save your work as an ordinary source
 file. The sidebar starts with your library in `Documents/CodingPad`, and you
 can pin other folders to keep frequently used scripts on hand.
 
+## Debug a C# script
+
+1. In a C# tab, click the editor margin beside a line to toggle a breakpoint
+   (**F9**). For a conditional breakpoint, right-click the line and choose
+   **Add Conditional Breakpoint…**, or press **Shift+F9**. Enter a Boolean
+   expression such as `i == 50` and click **Save**. An invalid condition is
+   marked in the margin and disabled for that run. Breakpoints last until you
+   close the tab.
+2. Click **Debug** or press **F5**. **Run** ignores breakpoints. While paused,
+   use **Continue** (**F5**), **Step over** (**F10**), **Step into** (**F11**),
+   or **Step out** (**Shift+F11**). Stepping stays in your script. Click
+   **External** in the **Call stack** to see library and kernel frames.
+3. Expand values in **Variables** and use **Show more** to page through large
+   collections. Hover over a local to look up its value. Use **Evaluate** to run
+   a C# expression in the selected script frame. **Results** labels output
+   written by the expression **Evaluate:**.
+
+**Stop** discards the debug kernel and preserves the warm Run kernel's
+`Cache()` values. Debugging is available in the desktop app only. The 0.4
+installers bundle dncdbg on Linux, Windows, and Apple-silicon macOS. The
+Intel Mac build has no C# debugging.
+Breaking on exceptions and a watch list are planned for later. Python, Rust,
+and TypeScript debugging are planned for 0.5, 0.6, and 0.7 respectively.
+See the [debugger reference](TECHNICAL_REFERENCE.md#c-debugging-m9) for
+collection views, Evaluate limits, and adapter setup.
+
 ## Learn more
 
 - Try more of the built-in **Samples** to see collections, queries, and richer output.

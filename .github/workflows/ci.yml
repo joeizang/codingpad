@@ -83,7 +83,12 @@ jobs:
           # Only master writes the cache, so PRs cannot poison it and storage stays small.
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
+      - name: Fetch the C# debug adapter
+        run: just fetch-dncdbg
+
       - name: just check
+        env:
+          CODINGPAD_REQUIRE_CSHARP_DEBUGGER: "1"
         run: just check
 
       - name: Private Rust installation

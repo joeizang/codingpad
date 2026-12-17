@@ -93,9 +93,18 @@ fn dncdbg_executable_name() -> &'static str {
     }
 }
 
-/// Locate the C# adapter, preferring explicit overrides, then development
-/// tools, then tools in the app data directory.
+/// Locate the C# adapter: `CODINGPAD_NETCOREDBG`, then `CODINGPAD_DNCDBG`, then
+/// the installed app's resources, then `target/tools/dncdbg` for development,
+/// then `tools/dncdbg` in the app data directory. The Intel Mac build ships no
+/// adapter (D83), so there the not-found error says so instead.
 pub fn resolve_csharp_debug_adapter(data_dir: Option<&Path>) -> Result<CsharpDebugAdapter, String> {
+    resolve_csharp_debug_adapter_with_resources(data_dir, None)
+}
+
+pub(super) fn resolve_csharp_debug_adapter_with_resources(
+    data_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Result<CsharpDebugAdapter, String> {
     let netcoredbg = std::env::var_os(NETCOREDBG_ENV);
     let dncdbg = std::env::var_os(DNCDBG_ENV);
     let mut roots = Vec::new();
@@ -110,6 +119,7 @@ pub fn resolve_csharp_debug_adapter(data_dir: Option<&Path>) -> Result<CsharpDeb
         dncdbg.as_deref().map(Path::new),
         &roots,
         data_dir,
+        resource_dir,
     )
 }
 
@@ -118,6 +128,7 @@ fn resolve_csharp_debug_adapter_from(
     dncdbg: Option<&Path>,
     search_roots: &[PathBuf],
     data_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
 ) -> Result<CsharpDebugAdapter, String> {
     let exe_name = dncdbg_executable_name();
     for (path, env, kind) in [
@@ -142,6 +153,13 @@ fn resolve_csharp_debug_adapter_from(
         executable,
         kind: AdapterKind::Dncdbg,
     };
+    if let Some(resource_dir) = resource_dir {
+        let candidate = resource_dir.join("tools").join("dncdbg").join(exe_name);
+        if candidate.is_file() {
+            return Ok(default_adapter(candidate));
+        }
+    }
+
     for root in search_roots {
         for ancestor in root.ancestors() {
             let candidate = ancestor
@@ -166,6 +184,10 @@ fn resolve_csharp_debug_adapter_from(
         if candidate.is_file() {
             return Ok(default_adapter(candidate));
         }
+    }
+
+    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        return Err("C# debugging is not included in the Intel Mac build of CodingPad yet.".into());
     }
 
     Err(format!(
@@ -378,41 +400,44 @@ mod tests {
     }
 
     #[test]
-    fn resolves_adapter_overrides_before_dev_then_app_data() {
+    fn resolves_adapter_overrides_before_resources_then_dev_then_app_data() {
         use super::{resolve_csharp_debug_adapter_from as resolve, AdapterKind};
         let root = tempfile::tempdir().unwrap();
         let exe_name = super::dncdbg_executable_name();
         let roots = [root.path().join("target/debug/deps")];
         let data = root.path().join("data");
+        let resources = root.path().join("resources");
+        let resource_exe = resources.join("tools/dncdbg").join(exe_name);
         let app_exe = data.join("tools/dncdbg").join(exe_name);
         let dev_exe = root.path().join("target/tools/dncdbg").join(exe_name);
 
-        let missing = resolve(None, None, &roots, Some(&data)).unwrap_err();
-        assert!(missing.contains("just fetch-dncdbg"));
-        for path in [&app_exe, &dev_exe] {
+        let override_exe = root.path().join(exe_name);
+        let missing_exe = root.path().join("missing");
+        let resolve =
+            |netcoredbg, dncdbg| resolve(netcoredbg, dncdbg, &roots, Some(&data), Some(&resources));
+        let missing = resolve(None, None).unwrap_err();
+        if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            assert!(missing.contains("not included in the Intel Mac build"));
+        } else {
+            assert!(missing.contains("just fetch-dncdbg"));
+        }
+        for path in [&app_exe, &dev_exe, &resource_exe] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"").unwrap();
-            assert_eq!(
-                resolve(None, None, &roots, Some(&data)).unwrap().executable,
-                *path
-            );
+            assert_eq!(resolve(None, None).unwrap().executable, *path);
         }
 
-        let override_exe = root.path().join(exe_name);
         std::fs::write(&override_exe, b"").unwrap();
-        let adapter = resolve(None, Some(&override_exe), &roots, Some(&data)).unwrap();
+        let adapter = resolve(None, Some(&override_exe)).unwrap();
         assert_eq!(adapter.executable, override_exe);
         assert_eq!(adapter.kind, AdapterKind::Dncdbg);
-        let adapter = resolve(Some(&app_exe), Some(&override_exe), &roots, Some(&data)).unwrap();
+        let adapter = resolve(Some(&app_exe), Some(&override_exe)).unwrap();
         assert_eq!(adapter.executable, app_exe);
         assert_eq!(adapter.kind, AdapterKind::Netcoredbg);
-        let missing = root.path().join("missing");
-        assert!(
-            resolve(Some(&missing), Some(&override_exe), &roots, Some(&data))
-                .unwrap_err()
-                .contains("CODINGPAD_NETCOREDBG")
-        );
-        assert!(resolve(None, Some(&missing), &roots, Some(&data))
+        assert!(resolve(Some(&missing_exe), Some(&override_exe))
+            .unwrap_err()
+            .contains("CODINGPAD_NETCOREDBG"));
+        assert!(resolve(None, Some(&missing_exe))
             .unwrap_err()
             .contains("CODINGPAD_DNCDBG"));
     }
@@ -430,11 +455,11 @@ mod tests {
         std::fs::create_dir_all(adapter.parent().unwrap()).unwrap();
         std::fs::write(&adapter, b"").unwrap();
         let empty = Some(Path::new(""));
-        let explicit = resolve(empty, Some(&adapter), &[], None).unwrap();
+        let explicit = resolve(empty, Some(&adapter), &[], None, None).unwrap();
         assert_eq!(explicit.kind, AdapterKind::Dncdbg);
         assert_eq!(explicit.executable, adapter);
         assert_eq!(
-            resolve(empty, empty, &[], Some(root.path()))
+            resolve(empty, empty, &[], Some(root.path()), None)
                 .unwrap()
                 .executable,
             adapter

@@ -27,6 +27,9 @@
   },
   "bundle": {
     "active": true,
+    "resources": {
+      "../../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
+    },
     "category": "DeveloperTool",
     "shortDescription": "A desktop scratchpad for running Python, C# and SQL scripts",
     "longDescription": "CodingPad runs plain Python, C# and SQL scripts and shows printed text, rich values, tables and HTML in place. It has no telemetry and no auto-updater.",

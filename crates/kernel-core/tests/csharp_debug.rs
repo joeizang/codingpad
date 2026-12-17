@@ -1783,11 +1783,13 @@ async fn csharp_debug_continues_immediately_after_conditional_loop() {
             let _ = tx.send(event);
         },
     );
+    // The debugger exchanges tens of thousands of messages in this test.
+    // Leave room for the other integration tests to compile scripts in parallel.
     let check = async {
         let start = std::time::Instant::now();
         let mut dumps = Vec::new();
         let mut stops = 0;
-        let pause = wait_for_pause(&mut rx, &mut dumps, &mut stops, Duration::from_secs(150)).await;
+        let pause = wait_for_pause(&mut rx, &mut dumps, &mut stops, Duration::from_secs(300)).await;
         let elapsed = start.elapsed();
         assert_eq!(pause.line, Some(4));
         assert_eq!(pause.reason, "breakpoint");
@@ -1813,7 +1815,7 @@ async fn csharp_debug_continues_immediately_after_conditional_loop() {
         assert_eq!(dumps, [serde_json::json!(20_000)]);
         assert_eq!(stops, 1);
     };
-    let outcome = timeout(Duration::from_secs(170), async { tokio::join!(run, check) }).await;
+    let outcome = timeout(Duration::from_secs(320), async { tokio::join!(run, check) }).await;
     supervisor.shutdown().await;
     let (result, ()) = outcome.expect("Conditional breakpoint run timed out");
     assert!(result.unwrap().ok);

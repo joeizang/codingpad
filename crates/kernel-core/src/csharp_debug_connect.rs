@@ -1,7 +1,7 @@
 //! Waiting for the debugged C# kernel to connect back to the supervisor.
 
 use serde_json::Value;
-use std::{future::Future, time::Duration};
+use std::{collections::VecDeque, future::Future, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
@@ -10,7 +10,7 @@ use tokio::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 // Adapters report the exit code and the kernel's last output around `terminated`.
-const REPORT_TIMEOUT: Duration = Duration::from_secs(1);
+const REPORT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REPORTED_OUTPUT: usize = 4096;
 
 /// Wait for the kernel while collecting the adapter's events into `events`,
@@ -19,8 +19,12 @@ const MAX_REPORTED_OUTPUT: usize = 4096;
 ///
 /// A debugger pauses on an unhandled exception, which would leave a crashed
 /// kernel waiting out the timeout with nothing printed. `resume` lets the paused
-/// thread go so the kernel reports the exception and exits.
-pub(crate) async fn wait_for_kernel<F: Future<Output = ()>>(
+/// thread go so the kernel reports the exception and exits. It runs on its own
+/// task, so a slow reply can't hold up the accept or the deadline.
+///
+/// `events` may already hold what the adapter sent before the wait began; those
+/// are handled first, so a kernel that has already exited is reported at once.
+pub(crate) async fn wait_for_kernel<F: Future<Output = ()> + Send + 'static>(
     listener: &TcpListener,
     token: &[u8; 32],
     dap_events: &mut mpsc::UnboundedReceiver<Value>,
@@ -33,32 +37,36 @@ pub(crate) async fn wait_for_kernel<F: Future<Output = ()>>(
     let deadline = sleep(CONNECT_TIMEOUT);
     tokio::pin!(accept, deadline);
     let mut exception = None;
+    let mut buffered: VecDeque<Value> = std::mem::take(events).into();
     let failure = loop {
-        tokio::select! {
-            biased;
-            accepted = &mut accept => {
-                return accepted
-                    .map_err(|error| format!("Could not accept debug kernel connection: {error}"));
-            }
-            message = dap_events.recv() => {
-                let Some(message) = message else {
-                    break "Debug adapter exited before the C# kernel connected";
-                };
-                if message["event"] == "stopped" && message["body"]["reason"] == "exception" {
-                    // Not replayed: the pause is over once resumed.
-                    exception = message["body"]["text"].as_str().map(str::to_owned);
-                    if let Some(thread) = message["body"]["threadId"].as_i64() {
-                        resume(thread).await;
-                    }
-                    continue;
+        let message = match buffered.pop_front() {
+            Some(message) => message,
+            None => tokio::select! {
+                biased;
+                accepted = &mut accept => {
+                    return accepted.map_err(|error| {
+                        format!("Could not accept debug kernel connection: {error}")
+                    });
                 }
-                let ended = matches!(message["event"].as_str(), Some("terminated" | "exited"));
-                events.push(message);
-                if ended {
-                    break "C# debug kernel exited before connecting";
-                }
+                message = dap_events.recv() => match message {
+                    Some(message) => message,
+                    None => break "Debug adapter exited before the C# kernel connected",
+                },
+                _ = &mut deadline => break "Timed out waiting for the C# debug kernel to connect",
+            },
+        };
+        if message["event"] == "stopped" && message["body"]["reason"] == "exception" {
+            // Not replayed: the pause is over once resumed.
+            exception = message["body"]["text"].as_str().map(str::to_owned);
+            if let Some(thread) = message["body"]["threadId"].as_i64() {
+                tokio::spawn(resume(thread));
             }
-            _ = &mut deadline => break "Timed out waiting for the C# debug kernel to connect",
+            continue;
+        }
+        let ended = matches!(message["event"].as_str(), Some("terminated" | "exited"));
+        events.push(message);
+        if ended {
+            break "C# debug kernel exited before connecting";
         }
     };
     let _ = timeout(REPORT_TIMEOUT, async {
@@ -190,6 +198,75 @@ mod tests {
             "C# debug kernel exited before connecting (exit code 134).\n\
              Unhandled exception. No route to host"
         );
+    }
+
+    #[tokio::test]
+    async fn a_silent_stranger_is_closed_after_the_handshake_limit() {
+        let (listener, address) = listen().await;
+        let accept = crate::accept_kernel_within(&listener, &TOKEN, Duration::from_millis(100));
+        tokio::pin!(accept);
+        let mut silent = TcpStream::connect(address).await.unwrap();
+        let mut byte = [0; 1];
+        let read = tokio::select! {
+            _ = &mut accept => panic!("a stranger was accepted"),
+            read = timeout(Duration::from_secs(5), silent.read(&mut byte)) => read,
+        };
+        assert!(
+            matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+            "the silent connection was left open: {read:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exit_buffered_before_the_wait_is_reported_at_once() {
+        let (listener, _) = listen().await;
+        let (_events, mut dap_events) = mpsc::unbounded_channel();
+        let mut buffered = vec![
+            json!({"event": "exited", "body": {"exitCode": 3}}),
+            json!({"event": "terminated"}),
+        ];
+        let waited = timeout(
+            Duration::from_secs(5),
+            wait_for_kernel(
+                &listener,
+                &TOKEN,
+                &mut dap_events,
+                &mut buffered,
+                |_| async {},
+            ),
+        )
+        .await
+        .expect("waited for a kernel that had already exited");
+        assert_eq!(
+            waited.unwrap_err(),
+            "C# debug kernel exited before connecting (exit code 3)."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_resume_does_not_hold_up_the_kernel() {
+        let (listener, address) = listen().await;
+        let (events, mut dap_events) = mpsc::unbounded_channel();
+        events
+            .send(json!({"event": "stopped", "body": {"reason": "exception", "threadId": 1}}))
+            .unwrap();
+        let mut replayed = Vec::new();
+        let kernel = async {
+            sleep(Duration::from_millis(50)).await;
+            let mut kernel = TcpStream::connect(address).await.unwrap();
+            kernel.write_all(&TOKEN).await.unwrap();
+            kernel
+        };
+        let (stream, mut kernel) = tokio::join!(
+            timeout(
+                Duration::from_secs(5),
+                wait_for_kernel(&listener, &TOKEN, &mut dap_events, &mut replayed, |_| {
+                    std::future::pending::<()>()
+                }),
+            ),
+            kernel,
+        );
+        assert_connected(stream.expect("the resume held up the kernel"), &mut kernel).await;
     }
 
     #[tokio::test]

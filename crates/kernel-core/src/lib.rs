@@ -193,6 +193,14 @@ fn kill_process_tree(child: &mut Child) {
     let _ = child.start_kill();
 }
 
+/// How long an accepted connection has to present the token. Generous, so a
+/// loaded machine never loses the kernel, and bounded, so a silent stranger's
+/// socket is closed.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Connections still owing a token. Accepting pauses at this many until one
+/// finishes, so strangers can't pile up sockets.
+const MAX_HANDSHAKES: usize = 32;
+
 /// Accept connections until one presents the token. Each connection is read on
 /// its own task, so a silent stranger cannot hold up the kernel, and the kernel
 /// is never dropped for being slow to send the token on a loaded machine.
@@ -200,15 +208,26 @@ fn kill_process_tree(child: &mut Child) {
 /// Not cancel-safe: dropping the future closes connections it already accepted,
 /// so pin it once and keep polling it. The caller bounds the wait.
 async fn accept_kernel(listener: &TcpListener, token: &[u8; 32]) -> std::io::Result<TcpStream> {
+    accept_kernel_within(listener, token, HANDSHAKE_TIMEOUT).await
+}
+
+async fn accept_kernel_within(
+    listener: &TcpListener,
+    token: &[u8; 32],
+    handshake_timeout: std::time::Duration,
+) -> std::io::Result<TcpStream> {
     let mut handshakes = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = listener.accept(), if handshakes.len() < MAX_HANDSHAKES => {
                 let (mut stream, _) = accepted?;
                 let token = *token;
                 handshakes.spawn(async move {
                     let mut received = [0u8; 32];
-                    stream.read_exact(&mut received).await.ok()?;
+                    tokio::time::timeout(handshake_timeout, stream.read_exact(&mut received))
+                        .await
+                        .ok()?
+                        .ok()?;
                     (received == token).then_some(stream)
                 });
             }

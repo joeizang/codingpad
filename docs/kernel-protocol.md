@@ -405,6 +405,10 @@ fails, and then returns the adapter's error as for any other failed command.
 This covers the user's Continue and steps and the host's own resumes (false
 breakpoint conditions and Just My Code). netcoredbg needs none of it.
 
+dncdbg can also write the `continued` event of one resume after the `stopped`
+event that ends it. The host drops a `continued` that follows a stop with no
+resume command sent in between, which would otherwise clear the new pause.
+
 Just My Code is enforced across three layers:
 1. The debug adapter is launched with `"justMyCode": true` (keeping its default
    property/operator step filtering).

@@ -248,6 +248,8 @@ pub(crate) struct DapClient {
     thread_exit_drain: Option<&'static str>,
     next_seq: AtomicU64,
     pending: PendingRequests,
+    /// Whether a stop has arrived since the last resume command was sent.
+    stopped: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     debuggee_pid: Arc<AtomicU32>,
 }
@@ -305,6 +307,7 @@ impl DapClient {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<Value>();
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let debuggee_pid = Arc::new(AtomicU32::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
 
         let writer_task = tokio::spawn(async move {
             while let Some(message) = write_rx.recv().await {
@@ -317,6 +320,7 @@ impl DapClient {
         let pending_reader = Arc::clone(&pending);
         let write_tx_reader = write_tx.clone();
         let pid_reader = Arc::clone(&debuggee_pid);
+        let stopped_reader = Arc::clone(&stopped);
         tokio::spawn(async move {
             let mut buffered = BufReader::new(reader);
             let mut answered = Instant::now();
@@ -344,6 +348,14 @@ impl DapClient {
                             {
                                 pid_reader.store(pid, Ordering::SeqCst);
                             }
+                        }
+                        // Our adapters resume only when asked, so this
+                        // `continued` belongs to a resume that has already
+                        // stopped again. dncdbg can send them in that order.
+                        match message.get("event").and_then(Value::as_str) {
+                            Some("stopped") => stopped_reader.store(true, Ordering::SeqCst),
+                            Some("continued") if stopped_reader.load(Ordering::SeqCst) => continue,
+                            _ => {}
                         }
                         let _ = event_tx.send(message);
                     }
@@ -381,6 +393,7 @@ impl DapClient {
             thread_exit_drain: None,
             next_seq: AtomicU64::new(1),
             pending,
+            stopped,
             child: Arc::new(Mutex::new(child)),
             debuggee_pid,
         };
@@ -393,6 +406,9 @@ impl DapClient {
         command: &str,
         arguments: Option<Value>,
     ) -> Result<oneshot::Receiver<DapReply>, String> {
+        if matches!(command, "continue" | "next" | "stepIn" | "stepOut") {
+            self.stopped.store(false, Ordering::SeqCst);
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(seq, (Instant::now(), tx));
@@ -2582,6 +2598,40 @@ mod tests {
         let (client, _events) = DapClient::from_streams(client_read, client_write, None);
         let error = client.request("launch", Some(json!({}))).await.unwrap_err();
         assert_eq!(error, "Unable to launch target");
+    }
+
+    #[tokio::test]
+    async fn drops_a_continued_event_that_arrives_after_the_next_stop() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let (client, mut events) = DapClient::from_streams(client_read, client_write, None);
+        let mut requests = BufReader::new(server_read);
+        // dncdbg writes `continued` and `stopped` from different threads, so a
+        // short step can report its stop first.
+        for names in [["continued", "stopped"], ["stopped", "continued"]] {
+            let resumed = client.send_request("next", Some(json!({ "threadId": 1 })));
+            let _resumed = resumed.await.unwrap();
+            read_dap_message(&mut requests).await.unwrap().unwrap();
+            for name in names.into_iter().chain(["output"]) {
+                let event = json!({ "seq": 1, "type": "event", "event": name });
+                write_dap_message(&mut server_write, &event).await.unwrap();
+            }
+            let mut received = Vec::new();
+            loop {
+                let event = events.recv().await.unwrap();
+                if event["event"] == "output" {
+                    break;
+                }
+                received.push(event["event"].as_str().unwrap().to_owned());
+            }
+            let expected: &[&str] = if names[0] == "continued" {
+                &["continued", "stopped"]
+            } else {
+                &["stopped"]
+            };
+            assert_eq!(received, expected);
+        }
     }
 
     #[tokio::test]

@@ -1,11 +1,12 @@
 //! Hover and Evaluate for the C# debugger (M9.4).
 //!
 //! Hover runs no code: netcoredbg runs property getters even for a hover, so it
-//! only reads the frame's locals. The Evaluate box asks netcoredbg's evaluator
-//! first. An expression whose syntax that cannot compile (lambdas, ...) is
-//! compiled by Roslyn inside the paused kernel instead: the frame's locals are
-//! handed to `CodingPad.Kernel.DebugEval` one at a time through netcoredbg
-//! function evaluation, and the result comes back as a dump.
+//! only reads the frame's locals. Every expression in the Evaluate box is
+//! compiled by Roslyn inside the paused kernel and run once: the frame's locals
+//! are handed to `CodingPad.Kernel.DebugEval` one at a time through netcoredbg
+//! function evaluation, and the result comes back as a dump. netcoredbg never
+//! evaluates the expression itself: it can run part of one before failing, and
+//! it does not know the script's usings.
 
 use crate::dap::DapSession;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -22,10 +23,6 @@ const MAX_EXPRESSION_BYTES: usize = 4_000;
 /// netcoredbg aborts a function evaluation after 5 seconds. What it says then is
 /// unreliable (a looping getter "does not exist"), so only the time counts.
 const ABORT_AFTER: Duration = Duration::from_secs(5);
-/// How netcoredbg reports syntax it cannot compile. It compiles the whole
-/// expression before running any of it, so nothing has run yet.
-const UNSUPPORTED_SYNTAX: &str = "NetCoreDbg.Evaluation+SyntaxKindNotImplementedException:";
-
 const UNAVAILABLE: &str = "The debugger has moved on. Evaluate the expression again.";
 const BROKEN: &str = "An evaluation could not be stopped and left the debugger unusable, so the \
      debug session was ended.";
@@ -33,6 +30,7 @@ pub(crate) const ENDED_WHILE_EVALUATING: &str =
     "The program ended while evaluating (for example through \
      Environment.Exit or a stack overflow), so the debug session was ended.";
 const TIMED_OUT: &str = "The evaluation took too long and was stopped.";
+const CANNOT_RUN: &str = "CodingPad can't run code in this frame, so nothing was evaluated.";
 const CROSS_THREAD: &str = "This expression waits for another thread (a lock, Task.Result or \
      Parallel), which can't run while the debugger is paused.";
 
@@ -82,9 +80,9 @@ pub(crate) fn watch_reply(
 
 /// Evaluate `expression` in a script frame of the current pause.
 ///
-/// Returns `{kind: "value" | "dump" | "message" | "error", ...}`, or null when a
-/// hover has nothing to show. `Err` means the request no longer applies to the
-/// debugger, not that the expression failed.
+/// Returns `{kind: "dump" | "message" | "error", ...}`. A hover returns
+/// `{kind: "value", ...}`, or null when it has nothing to show. `Err` means the
+/// request no longer applies to the debugger, not that the expression failed.
 pub(crate) async fn evaluate(
     session: &DapSession,
     generation: u64,
@@ -102,24 +100,10 @@ pub(crate) async fn evaluate(
     if expression.len() > MAX_EXPRESSION_BYTES {
         return Ok(error("That expression is too long to evaluate."));
     }
-    let mut evaluator = Evaluator::lock(session, generation, frame_id).await?;
-    match evaluator.run(expression).await? {
-        Ok(body) => evaluator.value(body).await,
-        Err(message) if message.starts_with(UNSUPPORTED_SYNTAX) => {
-            evaluator.roslyn(expression).await
-        }
-        // A bare HRESULT can come after part of the expression ran, so running
-        // it again is the user's decision.
-        Err(message) => Ok(error(&match bare_code(&message) {
-            Some(code) => format!(
-                "The debugger couldn't run this ({code}). Part of it may already have run, so \
-                 it wasn't run again. Rewrite it with full type names (System.Math.Abs), or have \
-                 the C# compiler run it as (object)({}).",
-                expression.trim_end_matches(';'),
-            ),
-            None => describe(&message),
-        })),
-    }
+    Evaluator::lock(session, generation, frame_id)
+        .await?
+        .roslyn(expression)
+        .await
 }
 
 /// The local, parameter or `this` called `name`, or null. Nothing is evaluated.
@@ -265,44 +249,18 @@ impl<'a> Evaluator<'a> {
         self.request("evaluate", arguments).await
     }
 
-    async fn variables(&mut self, reference: i64, start: u32) -> Result<Vec<Value>, String> {
-        let arguments = json!({ "variablesReference": reference, "start": start, "count": PAGE });
-        let mut body = self.request("variables", arguments).await??;
-        match body.get_mut("variables").map(Value::take) {
-            Some(Value::Array(rows)) => Ok(rows),
-            _ => Err("Invalid 'variables' response from the debug adapter.".into()),
-        }
-    }
-
-    /// Present a netcoredbg result, which the Variables adapter can expand.
-    async fn value(&mut self, body: Value) -> Result<Value, String> {
-        let mut result = presented(&body, "result");
-        let reference = body["variablesReference"].as_i64().unwrap_or(0);
-        if reference > 0 {
-            self.session
-                .allow_variables(self.generation, reference)
-                .await;
-            // netcoredbg reports a thrown exception as an ordinary result.
-            let type_name = body["type"].as_str().unwrap_or_default();
-            if type_name.ends_with("Exception") {
-                let rows = self.variables(reference, 0).await?;
-                let message = rows
-                    .iter()
-                    .find(|row| row["name"] == "Message")
-                    .and_then(|row| row["value"].as_str())
-                    .map(|value| value.trim_matches('"'))
-                    .unwrap_or_default();
-                result.insert("exception".into(), message.into());
-            }
-        }
-        Ok(Value::Object(result))
-    }
-
     async fn roslyn(&mut self, expression: &str) -> Result<Value, String> {
+        // The first call into the helper. Nothing of the script's has run.
         if let Err(message) = self.run(&format!("{HELPER}.Current.Begin()")).await? {
-            return Ok(error(&describe(&message)));
+            return Ok(error(&format!("{CANNOT_RUN}\n{}", describe(&message))));
         }
         let rows = locals(self.session, self.generation, self.frame_id).await?;
+        // Its class's static members can be written without the class name.
+        let frame = self
+            .session
+            .script_frame_name(self.frame_id)
+            .await
+            .unwrap_or_default();
 
         // Each local costs a function evaluation, so pass only the named ones.
         // `this` also serves members written without it.
@@ -323,23 +281,32 @@ impl<'a> Evaluator<'a> {
                 unreadable.push(name);
             }
         }
+        // Running without a local the expression names could silently use a
+        // member or type of the same name instead.
+        let missing: Vec<&str> = unreadable
+            .iter()
+            .copied()
+            .filter(|name| wanted.contains(name))
+            .collect();
+        if !missing.is_empty() {
+            return Ok(error(&format!(
+                "{}, so nothing was run.",
+                cannot_read(&missing)
+            )));
+        }
         let call = format!(
-            "{HELPER}.Current.Evaluate({}, {}, {})",
+            "{HELPER}.Current.Evaluate({}, {}, {}, {})",
             literal(&self.generation.to_string()),
             literal(expression),
             literal(&Value::Array(locals).to_string()),
+            literal(&frame),
         );
         let mut result = self.helper(&call).await?;
         if result["kind"] == "error" && !unreadable.is_empty() {
             let message = format!(
-                "{}\nCould not read the local {}. If another thread is busy, step once and try \
-                 again.",
+                "{}\n{}.",
                 result["message"].as_str().unwrap_or_default(),
-                unreadable
-                    .iter()
-                    .map(|name| format!("'{name}'"))
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                cannot_read(&unreadable),
             );
             result = error(&message);
         }
@@ -361,8 +328,10 @@ impl<'a> Evaluator<'a> {
         {
             return Ok(true);
         }
-        let boxed = type_name.trim_end_matches('?');
-        let source = if boxed.len() < type_name.len() {
+        let bare = type_name.trim_end_matches('?');
+        let boxed = qualified(bare);
+        let boxed = boxed.as_str();
+        let source = if bare.len() < type_name.len() {
             format!("{code}.GetValueOrDefault()")
         } else {
             code.clone()
@@ -438,6 +407,33 @@ impl<'a> Evaluator<'a> {
     }
 }
 
+fn cannot_read(names: &[&str]) -> String {
+    let names: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    format!("Could not read the local {}", names.join(", "))
+}
+
+/// A type name netcoredbg reports, as netcoredbg can read it back: it doesn't
+/// know `object` or `string` as a type argument unless spelled out.
+fn qualified(type_name: &str) -> String {
+    let mut result = String::new();
+    let mut rest = type_name;
+    while !rest.is_empty() {
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        result.push_str(match word {
+            "object" => "System.Object",
+            "string" => "System.String",
+            word => word,
+        });
+        let mut characters = after.chars();
+        result.extend(characters.next());
+        rest = characters.as_str();
+    }
+    result
+}
+
 fn error(message: &str) -> Value {
     json!({ "kind": "error", "message": message })
 }
@@ -509,23 +505,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_compile_failures_fall_back_to_roslyn() {
-        assert!(
-            "NetCoreDbg.Evaluation+SyntaxKindNotImplementedException: Parameter not implemented!"
-                .starts_with(UNSUPPORTED_SYNTAX)
+    fn type_names_are_spelled_as_netcoredbg_reads_them() {
+        assert_eq!(
+            qualified("System.Collections.Generic.KeyValuePair<string, object>"),
+            "System.Collections.Generic.KeyValuePair<System.String, System.Object>"
         );
-        for message in [
-            "error CS0019: Operator '+' cannot be applied to operands of type 'int' and \
-             'System.NotImplementedException'",
-            // Thrown while the expression runs, when an operand is marshalled.
-            "System.NotImplementedException: not implemented in OneOperandCommand!",
-            "error: 0x80070057",
-            "error: The name 'people.Cont' does not exist in the current context",
-        ] {
-            assert!(!message.starts_with(UNSUPPORTED_SYNTAX), "{message}");
-        }
-        assert_eq!(bare_code("error: 0x80004005"), Some("0x80004005"));
-        assert_eq!(bare_code("error: The name '0x' does not exist"), None);
+        assert_eq!(qualified("Outer.Pair<int>"), "Outer.Pair<int>");
+        assert_eq!(qualified("objects"), "objects");
     }
 
     #[test]

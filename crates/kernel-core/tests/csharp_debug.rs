@@ -1231,19 +1231,13 @@ async fn csharp_debug_step_over_into_out_jmc_dump_bcl_and_top_level_finish() {
     supervisor.shutdown().await;
 }
 
-#[tokio::test]
-async fn csharp_debug_step_into_nuget_package_with_pdb_stays_in_script() {
-    if skip_without_netcoredbg("csharp_debug_step_into_nuget_package_with_pdb_stays_in_script") {
-        return;
-    }
-
-    let workspace = tempfile::tempdir().unwrap();
-    let feed = workspace.path().join("feed");
-    let pkg_dir = workspace.path().join("pkg");
-    let scripts_dir = workspace.path().join("scripts");
+/// Pack `code` as version 1.0.0 of `id` into a feed under `root`, which scripts
+/// in or below `root` restore from. Works offline.
+fn local_package(root: &std::path::Path, id: &str, code: &str) {
+    let feed = root.join("feed");
+    let pkg_dir = root.join("pkg");
     std::fs::create_dir_all(&feed).unwrap();
     std::fs::create_dir_all(&pkg_dir).unwrap();
-    std::fs::create_dir_all(&scripts_dir).unwrap();
 
     // Detect active SDK major version so `dotnet pack` works completely offline.
     let sdk_ver = std::process::Command::new("dotnet")
@@ -1258,13 +1252,14 @@ async fn csharp_debug_step_into_nuget_package_with_pdb_stays_in_script() {
         .unwrap_or("10")
         .to_owned();
 
+    let project = pkg_dir.join(format!("{id}.csproj"));
     std::fs::write(
-        pkg_dir.join("JmcPkg.csproj"),
+        &project,
         format!(
             "<Project Sdk=\"Microsoft.NET.Sdk\">\
              <PropertyGroup>\
              <TargetFramework>net{sdk_major}.0</TargetFramework>\
-             <PackageId>CodingPad.Test.JmcPkg</PackageId>\
+             <PackageId>{id}</PackageId>\
              <Version>1.0.0</Version>\
              <DebugType>embedded</DebugType>\
              </PropertyGroup>\
@@ -1272,16 +1267,12 @@ async fn csharp_debug_step_into_nuget_package_with_pdb_stays_in_script() {
         ),
     )
     .unwrap();
-    std::fs::write(
-        pkg_dir.join("MathHelper.cs"),
-        "namespace JmcPkg;\npublic static class MathHelper\n{\n    public static int DoubleIt(int x)\n    {\n        var result = x * 2;\n        return result;\n    }\n}\n",
-    )
-    .unwrap();
+    std::fs::write(pkg_dir.join("Code.cs"), code).unwrap();
 
     let pack = std::process::Command::new("dotnet")
         .args([
             "pack",
-            pkg_dir.to_str().unwrap(),
+            project.to_str().unwrap(),
             "-c",
             "Debug",
             "-o",
@@ -1297,13 +1288,29 @@ async fn csharp_debug_step_into_nuget_package_with_pdb_stays_in_script() {
     );
 
     std::fs::write(
-        workspace.path().join("NuGet.Config"),
+        root.join("NuGet.Config"),
         format!(
             "<configuration><packageSources><clear /><add key=\"local\" value=\"{}\" /></packageSources></configuration>",
             feed.display()
         ),
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn csharp_debug_step_into_nuget_package_with_pdb_stays_in_script() {
+    if skip_without_netcoredbg("csharp_debug_step_into_nuget_package_with_pdb_stays_in_script") {
+        return;
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let scripts_dir = workspace.path().join("scripts");
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    local_package(
+        workspace.path(),
+        "CodingPad.Test.JmcPkg",
+        "namespace JmcPkg;\npublic static class MathHelper\n{\n    public static int DoubleIt(int x)\n    {\n        var result = x * 2;\n        return result;\n    }\n}\n",
+    );
 
     let script_path = scripts_dir.join("nuget_jmc.cs");
     let source = concat!(
@@ -2047,7 +2054,15 @@ struct Evaluating {
 
 /// Pause `source` at the first line that trims to each of `breakpoints`.
 async fn pause_script(id: &'static str, source: &'static str, breakpoints: &[&str]) -> Evaluating {
-    let dir = tempfile::tempdir().unwrap();
+    pause_script_in(tempfile::tempdir().unwrap(), id, source, breakpoints).await
+}
+
+async fn pause_script_in(
+    dir: tempfile::TempDir,
+    id: &'static str,
+    source: &'static str,
+    breakpoints: &[&str],
+) -> Evaluating {
     let path = dir.path().join("evaluate.cs");
     std::fs::write(&path, source).unwrap();
     let lines: Vec<u32> = breakpoints
@@ -2124,6 +2139,32 @@ impl Evaluating {
         self.send(expression, true).await
     }
 
+    /// The value of an expression that evaluates to a scalar.
+    async fn value(&self, expression: &str) -> serde_json::Value {
+        let result = self.evaluate(expression).await;
+        assert_eq!(result["kind"], "dump", "{expression}: {result}");
+        result["node"]["v"].clone()
+    }
+
+    /// Wait for the script's standard output to contain `text`.
+    async fn output(&mut self, text: &str) {
+        let mut seen = String::new();
+        timeout(Duration::from_secs(10), async {
+            while !seen.contains(text) {
+                if let Some(DebugEvent::Kernel {
+                    event: KernelEvent { method, params },
+                }) = self.events.recv().await
+                {
+                    if method == "stream" && params["stream"] == "stdout" {
+                        seen.push_str(params["text"].as_str().unwrap_or_default());
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {text:?} in the output: {seen:?}"));
+    }
+
     async fn error(&self, expression: &str) -> String {
         let result = self.evaluate(expression).await;
         assert_eq!(result["kind"], "error", "{expression}: {result}");
@@ -2198,8 +2239,15 @@ async fn csharp_debug_hovers_and_evaluates_in_the_paused_frame() {
     }
 
     const SOURCE: &str = r#"
+#:package CodingPad.Test.EvalPkg@1.0.0
 using System.Collections.Generic;
+using System.Text;
+using EvalPkg;
 var people = new List<Person> { new("Ada", 36), new("Bo", 12), new("Cy", 51) };
+var names = new List<string> { "a", "b" };
+var builder = new StringBuilder("sb");
+var entry = new KeyValuePair<string, object>("k", 1);
+var anons = people.Select(p => new { p.Name }).ToList();
 var threshold = 30;
 var when = new DateTime(2026, 1, 2);
 int? maybe = 4;
@@ -2223,7 +2271,14 @@ class Counter
 }
 "#;
 
-    let mut script = pause_script(
+    let dir = tempfile::tempdir().unwrap();
+    local_package(
+        dir.path(),
+        "CodingPad.Test.EvalPkg",
+        "namespace EvalPkg;\npublic static class Greeter\n{\n    public static string Greet(string name) => \"hi \" + name;\n    public static int Twice(this int number) => number * 2;\n}\n",
+    );
+    let mut script = pause_script_in(
+        dir,
         "dbg-evaluate",
         SOURCE,
         &[
@@ -2253,35 +2308,52 @@ class Counter
     assert_eq!(script.hover("threshold").await["value"], "30");
     assert_eq!(script.hover("@nothing").await["value"], "null");
 
-    // Lambdas and LINQ go through Roslyn, against the script's own types.
-    let count = script.evaluate("people.Count(p => p.Age > 30)").await;
-    assert_eq!(count["kind"], "dump", "{count}");
-    assert_eq!(count["node"]["v"], 2);
-    let older = script
-        .evaluate("people.Count(p => p.Age > threshold)")
-        .await;
-    assert_eq!(older["node"]["v"], 2);
-    let names = script
-        .evaluate("people.Where(p => p.Age > 30).Select(p => p.Name)")
-        .await;
-    assert_eq!(names["kind"], "dump", "{names}");
-    let text = names["node"].to_string();
-    assert!(text.contains("Ada") && text.contains("Cy") && !text.contains("Bo"));
-    let values = script
-        .evaluate("new[] { when.Year, maybe.Value, pair.Item1, anonymous.Total }.Sum(x => x)")
-        .await;
-    assert_eq!(values["node"]["v"], 2026 + 4 + 1 + 3, "{values}");
-    // netcoredbg runs what it can itself.
-    assert_eq!(
-        script.evaluate("nothing ?? \"none\"").await["value"],
-        "\"none\""
-    );
+    // The script's implicit and own `using`s, without qualification.
+    assert_eq!(script.value("Math.Abs(-1)").await, 1);
+    let now = script.evaluate("DateTime.Now").await;
+    assert_eq!(now["node"]["type"], "System.DateTime", "{now}");
+    let written = script.evaluate("Console.WriteLine(\"x\")").await;
+    assert_eq!(written["kind"], "message", "{written}");
+    assert_eq!(written["message"], "(no value)");
+    script.output("x").await;
+    assert_eq!(script.value("int.Parse(\"4\")").await, 4);
+    assert_eq!(script.value("string.Join(\",\", names)").await, "a,b");
     assert_eq!(
         script
-            .evaluate("nothing?.Length.ToString() ?? $\"{threshold}\"")
-            .await["node"]["v"],
-        "30"
+            .value("new StringBuilder(\"q\").Append(builder).ToString()")
+            .await,
+        "qsb"
     );
+    // Its `#:package` references.
+    assert_eq!(script.value("Greeter.Greet(\"Ada\")").await, "hi Ada");
+    assert_eq!(script.value("threshold.Twice()").await, 60);
+    // CodingPad's script globals.
+    assert_eq!(script.value("Cancel.IsCancellationRequested").await, false);
+    assert_eq!(script.value("Cache(\"five\", () => 5)").await, 5);
+
+    // Lambdas and LINQ, against the script's own types.
+    assert_eq!(script.value("people.Count(p => p.Age > 30)").await, 2);
+    assert_eq!(
+        script.value("people.Count(p => p.Age > threshold)").await,
+        2
+    );
+    let older = script
+        .evaluate("people.Where(p => p.Age > 30).Select(p => p.Name)")
+        .await;
+    assert_eq!(older["kind"], "dump", "{older}");
+    let text = older["node"].to_string();
+    assert!(text.contains("Ada") && text.contains("Cy") && !text.contains("Bo"));
+    assert_eq!(
+        script
+            .value("new[] { when.Year, maybe.Value, pair.Item1, anonymous.Total }.Sum(x => x)")
+            .await,
+        2026 + 4 + 1 + 3
+    );
+    assert_eq!(script.value("nothing ?? \"none\"").await, "none");
+    // Locals whose types netcoredbg or C# cannot spell as they are.
+    assert_eq!(script.value("entry.Value").await, 1);
+    assert_eq!(script.value("anons.Count").await, 3);
+    assert_eq!(script.value("anons[0].Name").await, "Ada");
 
     // A large result is one bounded page that pages through the same helper.
     let many = script
@@ -2306,26 +2378,28 @@ class Counter
 
     // Errors are messages; the session carries on.
     assert!(script.error("nope").await.contains("nope"));
-    assert!(script.error("people.Cont").await.contains("does not exist"));
-    assert!(script.error("number +").await.contains("CS1733"));
-    assert!(script.error("threshold = 1").await.contains("threshold"));
     assert!(script
-        .error("people.First(p => p.Age > 99)")
+        .error("people.Cont")
         .await
-        .contains("InvalidOperationException"));
-    assert!(script
-        .error("(object)(int.Parse(\"x\"))")
-        .await
-        .contains("FormatException"));
-    let thrown = script.evaluate("people[9]").await;
-    assert!(
-        thrown["exception"].as_str().unwrap().contains("Index"),
-        "{thrown}"
-    );
+        .contains("does not contain a definition for 'Cont'"));
+    assert!(script.error("threshold +").await.contains("CS1733"));
+    for expression in ["threshold = 1", "int.TryParse(\"5\", out threshold)"] {
+        let message = script.error(expression).await;
+        assert!(message.contains("'threshold'"), "{message}");
+    }
+    for (expression, exception) in [
+        ("people.First(p => p.Age > 99)", "InvalidOperationException"),
+        ("int.Parse(\"x\")", "FormatException"),
+        ("people[9]", "ArgumentOutOfRangeException"),
+    ] {
+        let message = script.error(expression).await;
+        assert!(message.starts_with(exception), "{message}");
+    }
     let printed = script
         .evaluate("people.ForEach(p => Console.WriteLine(p.Name))")
         .await;
     assert_eq!(printed["kind"], "message", "{printed}");
+    script.output("Cy").await;
 
     // Stepping works afterwards, and nothing of the helper is on the stack.
     let before = script.pause.generation;
@@ -2348,11 +2422,13 @@ class Counter
 
     // A method frame: its locals, `this`, and private members written bare.
     script.resume().await;
-    assert_eq!(script.evaluate("local + hidden").await["value"], "13");
-    let implicit = script
-        .evaluate("list.Where(p => p.Age > hidden).Count() + this.hidden")
-        .await;
-    assert_eq!(implicit["node"]["v"], 13, "{implicit}");
+    assert_eq!(script.value("local + hidden").await, 13);
+    assert_eq!(
+        script
+            .value("list.Where(p => p.Age > hidden).Count() + this.hidden")
+            .await,
+        13
+    );
 
     script
         .supervisor
@@ -2405,7 +2481,7 @@ class Counter
     let fields = script.variables(&people["variablesReference"]).await;
     let items = fields.iter().find(|row| row["name"] == "_items").unwrap();
     script.variables(&items["variablesReference"]).await;
-    assert_eq!(script.evaluate("c.Calls").await["value"], "0");
+    assert_eq!(script.value("c.Calls").await, 0);
 
     // In a method: `this` and locals have values, its members do not.
     script.resume().await;
@@ -2414,14 +2490,14 @@ class Counter
     }
     assert_eq!(script.hover("this").await["type"], "Counter");
     assert_eq!(script.hover("here").await["value"], "1");
-    assert_eq!(script.evaluate("this.Calls").await["value"], "0");
+    assert_eq!(script.value("this.Calls").await, 0);
 
     script.supervisor.shutdown().await;
 }
 
 #[tokio::test]
-async fn csharp_debug_evaluation_never_runs_an_expression_twice() {
-    if skip_without_netcoredbg("csharp_debug_evaluation_never_runs_an_expression_twice") {
+async fn csharp_debug_evaluation_runs_an_expression_exactly_once() {
+    if skip_without_netcoredbg("csharp_debug_evaluation_runs_an_expression_exactly_once") {
         return;
     }
 
@@ -2443,41 +2519,111 @@ class Counter
 "#;
 
     let script = pause_script("dbg-once", SOURCE, &["Console.WriteLine(c.Calls);"]).await;
-    let calls = || async { script.evaluate("c.Calls").await["value"].clone() };
 
-    // A compiler error that only mentions NotImplementedException.
-    assert!(script
-        .error("c.Bump + c.ThrowNI()")
-        .await
-        .contains("CS0019"));
-    assert_eq!(calls().await, "101");
-    // netcoredbg fails these after the getter ran.
-    for (expression, code) in [
-        ("c.Take(c.Bump)", "0x80070057"),
-        ("c.Bump + 1 + Math.Abs(1)", "0x80004005"),
+    // `Bump` runs once, then the exception is the result.
+    assert_eq!(
+        script.error("c.Bump + c.ThrowNI()").await,
+        "NotImplementedException: The method or operation is not implemented."
+    );
+    assert_eq!(script.value("c.Calls").await, 101);
+    // What does not compile runs nothing.
+    for (expression, diagnostic) in [
+        ("nope.Cont", "CS0103: The name 'nope' does not exist"),
+        (
+            "c.Bump + nope.Cont",
+            "CS0103: The name 'nope' does not exist",
+        ),
+        ("c.Bump + c.Missing", "CS1061"),
+        ("c.Bump + )", "CS"),
     ] {
         let message = script.error(expression).await;
-        assert!(message.contains(code), "{message}");
-        assert!(
-            message.contains(&format!("(object)({expression})")),
-            "{message}"
-        );
+        assert!(message.starts_with(diagnostic), "{expression}: {message}");
     }
-    assert_eq!(calls().await, "103");
-    // The suggested rewrite is syntax netcoredbg cannot compile.
-    assert_eq!(
-        script.evaluate("(object)(Math.Abs(-1));").await["node"]["v"],
-        1
-    );
-    assert_eq!(
-        script.error("nope.Cont").await,
-        "The name 'nope.Cont' does not exist in the current context"
-    );
-    let older = script.evaluate("people.Count(p => p.Age > 30)").await;
-    assert_eq!(older["node"]["v"], 2, "{older}");
-    let mixed = script.evaluate("c.Bump + people.Count(p => true)").await;
-    assert_eq!(mixed["node"]["v"], 107, "{mixed}");
-    assert_eq!(calls().await, "104");
+    assert_eq!(script.value("c.Calls").await, 101);
+    // Expressions netcoredbg would run part of, then fail.
+    assert_eq!(script.value("c.Take(c.Bump)").await, 1);
+    assert_eq!(script.value("c.Bump + 1 + Math.Abs(1)").await, 105);
+    assert_eq!(script.value("c.Bump + people.Count(p => true)").await, 107);
+    assert_eq!(script.value("c.Calls").await, 104);
+
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_evaluates_in_every_kind_of_script_frame() {
+    if skip_without_netcoredbg("csharp_debug_evaluates_in_every_kind_of_script_frame") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+var top = 10;
+var holder = new Holder();
+Local(1);
+await Task.Delay(1);
+Util.Work(3);
+for (var i = 0; i < 5; i++)
+{
+    GC.Collect();
+    GC.WaitForPendingFinalizers();
+}
+holder.Run();
+
+void Local(int p)
+{
+    Action later = () => Console.WriteLine(top + p);
+    later();
+}
+
+class Holder
+{
+    private int hidden = 7;
+    public void Run()
+    {
+        var local = 4;
+        Console.WriteLine(local);
+    }
+}
+
+static class Util
+{
+    static int counter = 41;
+    const int Limit = 9;
+    static int Add(int a) => a + counter;
+    enum Kind { A, B }
+    class Node { public int Value = 3; }
+    public static void Work(int amount)
+    {
+        Console.WriteLine(amount);
+    }
+}
+"#;
+
+    let mut script = pause_script(
+        "dbg-frames",
+        SOURCE,
+        &[
+            "later();",
+            "Console.WriteLine(amount);",
+            "Console.WriteLine(local);",
+        ],
+    )
+    .await;
+
+    // A local function that shares variables with the top level.
+    assert_eq!(script.value("top + p").await, 11);
+
+    // A static method, after an `await`: its class's members written bare.
+    script.resume().await;
+    assert_eq!(script.value("Add(amount) + Limit").await, 53);
+    assert_eq!(script.value("counter").await, 41);
+    assert_eq!(script.value("new Node().Value").await, 3);
+    assert_eq!(script.value("Kind.B.ToString()").await, "B");
+
+    // Collecting the assemblies of those evaluations would stop netcoredbg
+    // finding the helper that reads `this`.
+    script.resume().await;
+    assert_eq!(script.value("local + hidden").await, 11);
+    assert_eq!(script.value("this.hidden").await, 7);
 
     script.supervisor.shutdown().await;
 }
@@ -2504,20 +2650,16 @@ class Counter
 "#;
 
     let mut script = pause_script("dbg-timeout", SOURCE, &["number += 1;"]).await;
-    // netcoredbg answers that the name does not exist.
     assert_eq!(
         script.error("c.Slow").await,
         "The evaluation took too long and was stopped."
     );
-    assert_eq!(script.evaluate("c.Calls").await["value"], "1", "no retry");
-    assert_eq!(
-        script.evaluate("new[] { number }.Sum()").await["node"]["v"],
-        1
-    );
+    assert_eq!(script.value("c.Calls").await, 1, "no retry");
+    assert_eq!(script.value("new[] { number }.Sum()").await, 1);
     script.step_over().await;
-    assert_eq!(script.evaluate("number").await["value"], "2");
+    assert_eq!(script.value("number").await, 2);
 
-    // The second abort is one in the Roslyn helper.
+    // A second abort.
     let ended = script
         .supervisor
         .debug_evaluate(
@@ -2632,7 +2774,7 @@ Console.WriteLine(number);
             script.id,
             script.pause.generation,
             script.pause.frames[0].id,
-            "System.Environment.Exit(3)",
+            "Environment.Exit(3)",
             false,
         )
         .await;

@@ -48,7 +48,7 @@ test("shows a Roslyn result as a dump and pages it through the same pause", asyn
   expect(screen.getByText("99")).toBeInTheDocument();
 });
 
-test("shows a list from netcoredbg with its items", async () => {
+test("shows a list value with its items", async () => {
   invoke.mockImplementation(async (command, args) => {
     if (command === "debug_evaluate") {
       return {
@@ -73,23 +73,21 @@ test("shows a list from netcoredbg with its items", async () => {
   expect(screen.getByText("43")).toBeInTheDocument();
 });
 
-test.each([
-  [{ kind: "error", message: "CS1061: no such member" }, "CS1061: no such member"],
-  [
-    { kind: "value", type: "System.FormatException", value: "{System.FormatException}",
-      variablesReference: 3, exception: "Bad input." },
-    "System.FormatException: Bad input.",
-  ],
-])("shows a failure as a message and stays usable (%#)", async (reply, message) => {
-  invoke.mockResolvedValueOnce(reply).mockResolvedValue({ kind: "message", message: "Done." });
-  render(<EvaluateBox inspection={PAUSE} />);
-  await evaluate("broken");
-  expect(screen.getByRole("alert")).toHaveTextContent(message);
+test.each(["CS1061: no such member", "NotImplementedException: Not yet."])(
+  "shows a failure as a message and stays usable (%s)",
+  async (message) => {
+    invoke
+      .mockResolvedValueOnce({ kind: "error", message })
+      .mockResolvedValue({ kind: "message", message: "(no value)" });
+    render(<EvaluateBox inspection={PAUSE} />);
+    await evaluate("broken");
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
 
-  await evaluate("Console.Clear()");
-  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(screen.getByRole("status")).toHaveTextContent("Done.");
-});
+    await evaluate("Console.Clear()");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("(no value)");
+  },
+);
 
 test("shows a request the host refused", async () => {
   invoke.mockRejectedValue("The debugger has moved on.");

@@ -492,10 +492,10 @@ nothing to show, or one of:
 
 | `kind` | Fields | Meaning |
 |---|---|---|
-| `value` | `value`, `type`, `variablesReference`, `namedVariables`, `indexedVariables`, `exception?` | A netcoredbg value. It expands through `debug_variables`, like the Variables view. |
-| `dump` | `node` | The Roslyn helper evaluated it. `node` is a dump node with the usual budgets. |
-| `message` | `message` | It ran and returned no value. |
-| `error` | `message` | It could not be compiled or run. The session continues. |
+| `value` | `value`, `type`, `variablesReference`, `namedVariables`, `indexedVariables` | Hover only: a local, parameter or `this`. It expands through `debug_variables`, like the Variables view. |
+| `dump` | `node` | An Evaluate result. `node` is a dump node with the usual budgets. |
+| `message` | `message` | The expression ran and returned no value: `(no value)`. |
+| `error` | `message` | The expression did not compile, or threw, or could not be run. The session continues. |
 
 The command itself fails only when the request no longer applies: the pause or
 frame has gone, or the session has had to end. Lazy members and further pages of
@@ -506,31 +506,36 @@ handle, cursor, limit})`, with `limit` from 1 to 100. Handles last for one pause
 `evaluate` with context `hover`, so hover sends none and never uses the Roslyn
 helper. With `hover`, `expression` is one name. The host reads the rows of the
 frame's `Locals` scope and replies with the local, parameter or `this` of that
-name. Anything else, including `a.b`, is null. A hovered value has no
-`exception`. Expanding it is a `debug_variables` request, the same as in the
-Variables view, and expanding an object runs its getters.
+name. Anything else, including `a.b`, is null. Expanding it is a
+`debug_variables` request, the same as in the Variables view, and expanding an
+object runs its getters.
 
-**Evaluate routing.** The host asks netcoredbg first (DAP `evaluate`, context
-`watch`). It falls back to the Roslyn helper only when nothing can have run:
-netcoredbg compiles the whole expression before running any of it, and answers
-`NetCoreDbg.Evaluation+SyntaxKindNotImplementedException: ...` for syntax it
-cannot compile (lambdas, conditionals, casts, object creation, interpolation and
-more). Every other failure is a plain error and the expression is not run again.
+**Evaluate is Roslyn first.** Every expression in the Evaluate box is compiled
+by Roslyn inside the paused kernel and run exactly once. netcoredbg never
+evaluates it: netcoredbg can run part of an expression and then fail, and it
+knows neither the script's `using`s nor lambdas. It is used only to reach the
+helper and hand it the frame's locals. (netcoredbg still serves the Variables
+view, hover and breakpoint conditions.)
 
-- `0x80004001`, `0x80004005` and `0x80070057` can follow part of an expression
-  running (`c.Take(c.Bump)` runs the getter, then fails), for example on an
-  overload netcoredbg cannot match or a static call without its namespace, such
-  as `Math.Abs(-1)` or `int.Parse("4")`. The message suggests full type names, or
-  `(object)(...)`: netcoredbg cannot compile a cast, so Roslyn runs it. A cast
-  cannot wrap a `void` call.
-- "The name '...' does not exist" is a plain error, dotted or not. netcoredbg
-  gives it for typos, and also for members it cannot resolve, such as `Math.PI`
-  or `DateTime.Now`.
+An expression that does not compile runs nothing, and the reply is the
+compiler's diagnostics, such as `CS0103: The name 'nope' does not exist in the
+current context`. An expression that throws replies with the exception's type and
+message.
 
-netcoredbg reports a thrown exception as an ordinary result. When a result's type
-name ends in `Exception`, the host reads its `Message` into `exception`, so a
-throwing expression shows its message (an exception held in a variable shows the
-same way, and still expands).
+**What is in scope**, as far as the script sees it:
+
+- every `global using` (the implicit ones, and CodingPad's, including its script
+  globals such as `db`, `Cancel`, `Cache` and `Secret`) and the script's own
+  `using` directives;
+- `#:package` references, and the script's types, including internal and private
+  members;
+- the selected frame's locals and parameters, including variables a lambda or
+  local function captured, and `this`, whose members can be written bare;
+- the static members and nested types of the paused class and the classes around
+  it, written bare.
+
+Output written during an evaluation (`Console.WriteLine`, `Dump`) goes to
+Results with the rest of the script's output, at the time it is written.
 
 **The Roslyn helper.** `CodingPad.Kernel.DebugEval` is compiled into the kernel
 and configured only in the debug kernel, while a script is running; a normal Run
@@ -544,21 +549,48 @@ without boxing or upcasts, so the host hands over locals one at a time:
    accept any reference.
 3. A value type is assigned to `DebugEval.Box<T>.Value` with DAP
    `setExpression`, then collected with `DebugEval.Current.Take<T>()`.
-4. `DebugEval.Current.Evaluate(pause, expression, locals)` compiles the
-   expression against the script's assembly and usings, with the captured values
-   as typed locals, and returns base64 JSON holding the dump.
+4. `DebugEval.Current.Evaluate(pause, expression, locals, frame)` compiles the
+   expression against the script's assembly, with the captured values as typed
+   locals, and returns base64 JSON holding the dump. `frame` is the frame's
+   displayed name, from which it finds the paused class.
 
-When the script ends, the helper drops the captured values, its dump handles and
-any `Box<T>.Value` that a stopped evaluation left filled.
+If the first call into the helper fails, the reply says CodingPad can't run code
+in this frame, with netcoredbg's reason. There is no fallback to netcoredbg's
+evaluator. Only script frames can be selected, so external and native frames are
+never asked. If a local that the expression names cannot be read, nothing is run
+and the reply names it, so that a member or type of the same name is never used
+in its place.
 
-Expressions can use the script's types, including internal and private members,
-and members of `this` with or without `this.`. They cannot use `await`, and they
-cannot assign to a local, because locals are copies. Other side effects, such as
-adding to a list, do happen. The helper and the generated code are
-`[DebuggerNonUserCode]`, emit no symbols, and are never stopping points.
-netcoredbg ignores breakpoints during an evaluation. The debug kernel compiles a
-small expression at start-up, so the first evaluation at a breakpoint does not
-pay for Roslyn's start-up.
+netcoredbg 3.2.0 can no longer find extension methods, such as `Stash`, after a
+module has been unloaded. The helper therefore keeps the assembly of every
+evaluation loaded until the script ends.
+
+A local's type is the type of its value, not its declaration. Where C# cannot
+name that type (an anonymous type in a list), the helper uses a near one, and
+binds at run time if the expression needs a member of the value's own type, such
+as `.Count`.
+
+When the script ends, the helper drops the captured values, its dump handles, the
+evaluation assemblies and any `Box<T>.Value` that a stopped evaluation left
+filled.
+
+Expressions cannot use `await`, and cannot assign to a local or pass one as `ref`
+or `out`, because locals are copies. Other side effects, such as adding to a
+list, do happen. The helper and the generated code are `[DebuggerNonUserCode]`,
+emit no symbols, and are never stopping points. netcoredbg ignores breakpoints
+during an evaluation. The debug kernel compiles a small expression at start-up,
+so the first evaluation at a breakpoint does not pay for Roslyn's start-up.
+
+**What the Evaluate box cannot do.**
+
+- Call the script's top-level local functions.
+- Read a `Span<T>` or other `ref struct`, or an `nint`.
+- See an outer variable from a local function that netcoredbg lists no variable
+  for (a capture that no lambda or `async` method shares).
+- Use a tuple's element names: write `Item1`.
+- Use a method's type parameter, such as `typeof(T)`.
+- Read object locals after the script itself unloads a module (a collectible
+  `AssemblyLoadContext`), because of the netcoredbg limit above.
 
 **Limits and failures.**
 
@@ -572,12 +604,10 @@ pay for Roslyn's start-up.
 - A second abort in a session ends it and says why in the run output.
   netcoredbg 3.2.0 hangs on one. The same happens when netcoredbg cannot abort a
   blocked call (`Thread.Sleep(-1)`, an unset wait handle).
-- An evaluation that ends the process (`System.Environment.Exit`, a stack
-  overflow, which also crashes netcoredbg) ends the session with its own message.
+- An evaluation that ends the process (`Environment.Exit`, a stack overflow,
+  which also crashes netcoredbg) ends the session with its own message.
 - An expression that needs another thread (a contended lock, `Task.Result`,
   `Parallel`) returns an error.
-- While another thread allocates in a tight loop, netcoredbg can reject object
-  arguments. The error then names the local it could not read.
 - netcoredbg cancels a running evaluation when a resume command arrives, so
   Continue and Step wait for it to finish. Stop does not wait.
 

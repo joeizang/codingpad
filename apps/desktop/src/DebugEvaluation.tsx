@@ -6,14 +6,12 @@ import type { DumpNode } from "./protocol";
 
 /** The host's answer to `debug_evaluate` and `debug_evaluate_expand`. */
 export type DebugEvaluation =
-  /** From netcoredbg's evaluator; expands through DAP variables. */
+  /** A hovered local, read by netcoredbg; expands through DAP variables. */
   | (Omit<DapVariable, "name" | "variablesReference"> & {
       kind: "value";
       variablesReference?: number;
-      /** Set when the value is an exception, such as one the expression threw. */
-      exception?: string;
     })
-  /** From the Roslyn helper in the kernel; expands through the same helper. */
+  /** An Evaluate result from the Roslyn helper in the kernel; expands through it. */
   | { kind: "dump"; node: DumpNode }
   | { kind: "message"; message: string }
   | { kind: "error"; message: string };
@@ -57,11 +55,6 @@ function Value({ inspection, result }: { inspection: VariableInspection; result:
 
   return (
     <>
-      {result.exception !== undefined && (
-        <p className="debug-evaluation-message value-error" role="alert">
-          {result.type}: {result.exception}
-        </p>
-      )}
       {error && <p className="debug-evaluation-message value-error" role="alert">{error}</p>}
       {tree && (
         <div className="dump debug-variables-tree">

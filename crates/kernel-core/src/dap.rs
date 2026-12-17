@@ -908,7 +908,8 @@ impl JmcState {
 struct PauseState {
     paused_thread: Option<i64>,
     generation: u64,
-    script_frames: HashSet<i64>,
+    /// Each script frame's id and displayed name.
+    script_frames: HashMap<i64, String>,
     variable_references: HashSet<i64>,
     jmc: JmcState,
 }
@@ -1137,9 +1138,11 @@ impl DapSession {
             script_depth: script_frames.len(),
         });
         state.paused_thread = Some(thread_id);
-        state
-            .script_frames
-            .extend(script_frames.iter().map(|frame| frame.id));
+        state.script_frames.extend(
+            script_frames
+                .iter()
+                .map(|frame| (frame.id, frame.name.clone())),
+        );
         state.generation
     }
 
@@ -1460,7 +1463,7 @@ impl DapSession {
             generation,
             "scopes",
             json!({ "frameId": frame_id }),
-            |state| state.script_frames.contains(&frame_id),
+            |state| state.script_frames.contains_key(&frame_id),
         )
         .await
     }
@@ -1568,21 +1571,19 @@ impl DapSession {
         wait: Duration,
     ) -> Option<Result<Value, String>> {
         self.pause_request(generation, command, arguments, wait, |state| {
-            state.script_frames.contains(&frame_id)
+            state.script_frames.contains_key(&frame_id)
         })
         .await
     }
 
-    pub(crate) async fn is_current(&self, generation: u64) -> bool {
-        self.pause_state.lock().await.is_current(generation)
+    /// The displayed name of a script frame of the current pause.
+    pub(crate) async fn script_frame_name(&self, frame_id: i64) -> Option<String> {
+        let state = self.pause_state.lock().await;
+        state.script_frames.get(&frame_id).cloned()
     }
 
-    /// Let `variables` read a reference handed out by an evaluation.
-    pub(crate) async fn allow_variables(&self, generation: u64, reference: i64) {
-        let mut state = self.pause_state.lock().await;
-        if state.is_current(generation) {
-            state.variable_references.insert(reference);
-        }
+    pub(crate) async fn is_current(&self, generation: u64) -> bool {
+        self.pause_state.lock().await.is_current(generation)
     }
 
     pub(crate) async fn lock_evaluation(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -2307,7 +2308,7 @@ mod tests {
             pause_state: Mutex::new(PauseState {
                 paused_thread: Some(1),
                 generation,
-                script_frames: HashSet::from([2]),
+                script_frames: HashMap::from([(2, String::new())]),
                 variable_references: HashSet::from([3]),
                 ..PauseState::default()
             }),

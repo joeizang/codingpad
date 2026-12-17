@@ -10,10 +10,10 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace CodingPad.Kernel;
 
-// The Roslyn path of the debugger's Evaluate box (M9.4). The host calls
-// these members through netcoredbg function evaluation while the script is paused,
-// for expressions netcoredbg's own evaluator cannot run (lambdas, LINQ, ...).
-// Only the debug kernel configures it; a normal Run never touches this type.
+// The debugger's Evaluate box (M9.4). While the script is paused the host calls
+// these members through netcoredbg function evaluation, and Roslyn compiles each
+// expression here. Only the debug kernel configures it; a normal Run never
+// touches this type.
 //
 // Function evaluation runs on the paused thread with every other managed thread
 // suspended and is aborted after 5s, so nothing here may wait on another thread.
@@ -44,7 +44,7 @@ public sealed class DebugEval : IDebugCarrier
         }
     }
 
-    private const string NoValue = "The expression ran and returned no value.";
+    private const string NoValue = "(no value)";
 
     private sealed record Script(
         CSharpCompilation Compilation,
@@ -57,6 +57,10 @@ public sealed class DebugEval : IDebugCarrier
     private Script? script;
     private readonly List<object?> captured = [];
     private DumpSession? session;
+    // netcoredbg can no longer find extension methods, such as `Stash`, once a
+    // module has been unloaded, so no assembly made here may be collected
+    // while the script is running.
+    private static readonly List<AssemblyLoadContext> Loaded = [];
     private string generation = "";
 
     internal static void Configure(
@@ -67,8 +71,11 @@ public sealed class DebugEval : IDebugCarrier
         AssemblyLoadContext context,
         string sourcePath)
     {
+        // What the script sees: every global using, and the script's own.
+        // Its `#:package` references and globals are in the compilation already.
         var usings = compilation.SyntaxTrees
-            .SelectMany(tree => ((CompilationUnitSyntax)tree.GetRoot()).Usings)
+            .SelectMany(tree => ((CompilationUnitSyntax)tree.GetRoot()).Usings
+                .Where(u => tree.FilePath == sourcePath || u.GlobalKeyword.IsKind(SyntaxKind.GlobalKeyword)))
             .ToArray();
         var evaluation = CSharpCompilation.Create(
             FriendName,
@@ -84,6 +91,7 @@ public sealed class DebugEval : IDebugCarrier
         Current.captured.Clear();
         // An aborted evaluation can stop between filling a slot and `Take<T>`.
         foreach (var empty in Slots) empty();
+        Loaded.RemoveAll(context => context is EvaluationContext);
         Current.session?.Dispose();
         Current.session = null;
     }
@@ -95,6 +103,7 @@ public sealed class DebugEval : IDebugCarrier
             .WithConcurrentBuild(false)
             .WithNullableContextOptions(NullableContextOptions.Disable)
             .WithGeneralDiagnosticOption(ReportDiagnostic.Default)
+            .WithSpecificDiagnosticOptions((IEnumerable<KeyValuePair<string, ReportDiagnostic>>?)null)
             .WithMetadataImportOptions(MetadataImportOptions.All);
         // Like a debugger, the expression may read the script's non-public
         // members. Roslyn has no public switch for this; the runtime half is
@@ -116,14 +125,11 @@ public sealed class DebugEval : IDebugCarrier
         using var image = new MemoryStream();
         if (!compilation.Emit(image).Success) return;
         var load = new AssemblyLoadContext("CodingPadWarm", isCollectible: true);
-        try
-        {
-            image.Position = 0;
-            var value = load.LoadFromStream(image).GetType("CodingPadWarm")!.GetMethod("Run")!.Invoke(null, [new List<int> { 1 }]);
-            using var dumps = new DumpSession(0, false);
-            JsonSerializer.Serialize(dumps.Node(value));
-        }
-        finally { load.Unload(); }
+        Loaded.Add(load);
+        image.Position = 0;
+        var value = load.LoadFromStream(image).GetType("CodingPadWarm")!.GetMethod("Run")!.Invoke(null, [new List<int> { 1 }]);
+        using var dumps = new DumpSession(0, false);
+        JsonSerializer.Serialize(dumps.Node(value));
     }
 
     /// Start capturing the locals for the next evaluation.
@@ -147,8 +153,9 @@ public sealed class DebugEval : IDebugCarrier
     }
 
     /// Run `expression` over the captured locals. `locals` is a JSON array of
-    /// `{name, type, isNull}` in capture order. Returns base64 JSON.
-    public string Evaluate(string pause, string expression, string locals) => Reply(() =>
+    /// `{name, type, isNull}` in capture order, and `frame` the paused frame's
+    /// displayed name, such as `Outer.Inner.Method()`. Returns base64 JSON.
+    public string Evaluate(string pause, string expression, string locals, string frame) => Reply(() =>
     {
         var current = script ?? throw new Unavailable("Evaluation is not available here.");
         if (session is null || generation != pause)
@@ -158,7 +165,8 @@ public sealed class DebugEval : IDebugCarrier
             generation = pause;
         }
         var parameters = Parameters(current, locals);
-        var value = Run(current, expression, parameters, out var isVoid);
+        Unwrap(current, parameters);
+        var value = Run(current, expression, parameters, Enclosing(current, frame), out var isVoid);
         return isVoid ? new { ok = true, message = NoValue } : (object)new { ok = true, node = session.Node(value) };
     });
 
@@ -213,6 +221,8 @@ public sealed class DebugEval : IDebugCarrier
         public required string Name;
         public required string Type;
         public object? Value;
+        /// The value's own type has no C# spelling, so `Type` is only near it.
+        public bool Approximate;
     }
 
     private List<Parameter> Parameters(Script current, string locals)
@@ -231,15 +241,89 @@ public sealed class DebugEval : IDebugCarrier
             }
             if (next >= captured.Count) throw new Unavailable("Could not read the local variables. Try again.");
             var value = captured[next++];
-            var type = value is null
-                ? declared.Length == 0 ? "dynamic" : declared
-                : TypeName(value.GetType(), current.Assembly);
+            var parameter = Variable(current, name, value, declared.Length == 0 ? "dynamic" : declared);
             // A nullable local boxes to its underlying value.
-            if (value is ValueType && declared.EndsWith('?')) type += "?";
-            parameters.Add(new() { Name = name, Type = type, Value = value });
+            if (value is ValueType && declared.EndsWith('?')) parameter.Type += "?";
+            parameters.Add(parameter);
         }
         if (next != captured.Count) throw new Unavailable("Could not read the local variables. Try again.");
         return parameters;
+    }
+
+    private static Parameter Variable(Script current, string name, object? value, string declared) => new()
+    {
+        Name = name,
+        Type = value is null ? declared : TypeName(value.GetType(), current.Assembly),
+        Value = value,
+        Approximate = value is not null && Name(value.GetType(), current.Assembly) is null,
+    };
+
+    // In a lambda or local function that shares variables with its method,
+    // `this` can be the compiler's closure object. Its fields are those variables.
+    private static void Unwrap(Script current, List<Parameter> parameters)
+    {
+        var closure = parameters.FirstOrDefault(p => p.Name == "this" && IsClosure(p.Value?.GetType()));
+        if (closure is null) return;
+        parameters.Remove(closure);
+        Fields(closure.Value!);
+
+        void Fields(object holder)
+        {
+            const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            foreach (var field in holder.GetType().GetFields(all))
+            {
+                var value = field.GetValue(holder);
+                if (IsClosure(field.FieldType))
+                {
+                    if (value is not null) Fields(value);
+                    continue;
+                }
+                var name = field.Name.EndsWith("__this", StringComparison.Ordinal) ? "this" : field.Name;
+                if ((name != "this" && !SyntaxFacts.IsValidIdentifier(name)) || parameters.Any(p => p.Name == name)) continue;
+                parameters.Add(Variable(current, name, value, Name(field.FieldType, current.Assembly) ?? "dynamic"));
+            }
+        }
+    }
+
+    private static bool IsClosure(Type? type) => type?.Name.StartsWith("<>c__DisplayClass", StringComparison.Ordinal) == true;
+
+    /// The script types around the paused frame, innermost first.
+    private static List<string> Enclosing(Script current, string frame)
+    {
+        // `Outer.Inner.Method<int>()` and `Outer.Method <lambda>` start with
+        // their types; top-level frames don't.
+        var end = frame.IndexOf('(');
+        var name = WithoutArguments(end < 0 ? frame : frame[..end]);
+        Type? found = null;
+        var length = 0;
+        Type?[] types;
+        // A type the script never loads may need something that is missing.
+        try { types = current.Assembly.GetTypes(); }
+        catch (ReflectionTypeLoadException error) { types = error.Types; }
+        foreach (var type in types.OfType<Type>())
+        {
+            var prefix = type.FullName?.Replace('+', '.') + ".";
+            if (prefix.Length > length && name.StartsWith(prefix, StringComparison.Ordinal))
+                (found, length) = (type, prefix.Length);
+        }
+        var names = new List<string>();
+        for (; found is not null; found = found.DeclaringType)
+            if (!found.IsGenericType && Name(found, current.Assembly) is { } spelled)
+                names.Add(spelled);
+        return names;
+
+        static string WithoutArguments(string text)
+        {
+            var result = new StringBuilder();
+            var depth = 0;
+            foreach (var character in text)
+            {
+                if (character == '<') depth++;
+                else if (character == '>') depth--;
+                else if (depth == 0) result.Append(character);
+            }
+            return result.ToString();
+        }
     }
 
     // ---- static types for captured values ----
@@ -298,7 +382,7 @@ public sealed class DebugEval : IDebugCarrier
     private const string ThisName = "__this";
     private const string Entry = "CodingPadExpression";
 
-    private object? Run(Script current, string text, List<Parameter> parameters, out bool isVoid)
+    private object? Run(Script current, string text, List<Parameter> parameters, List<string> enclosing, out bool isVoid)
     {
         var expression = SyntaxFactory.ParseExpression(text.Trim().TrimEnd(';'), options: current.ParseOptions, consumeFullText: true);
         if (expression.GetDiagnostics().FirstOrDefault(d => d.Severity == DiagnosticSeverity.Error) is { } invalid)
@@ -309,17 +393,22 @@ public sealed class DebugEval : IDebugCarrier
         if (self is not null) self.Name = ThisName;
 
         isVoid = false;
+        var scoped = false;
+        string? first = null;
         // Each pass repairs one kind of failure: a void expression, a member of
-        // `this` written without `this.`, or a null local's unspeakable type.
+        // `this` or of the paused class written bare, or a local whose type has
+        // no C# spelling. Only compiling is repeated: the expression runs once.
         for (var attempt = 0; ; attempt++)
         {
-            var (compilation, method) = Compile(current, expression, parameters, isVoid);
+            var (compilation, method) = Compile(current, expression, parameters, scoped ? enclosing : [], isVoid);
             using var image = new MemoryStream();
             var result = compilation.Emit(image);
             if (result.Success)
             {
                 image.Position = 0;
-                var assembly = new EvaluationContext(current).LoadFromStream(image);
+                var context = new EvaluationContext(current);
+                Loaded.Add(context);
+                var assembly = context.LoadFromStream(image);
                 var run = assembly.GetType(Entry)!.GetMethod("Run")!;
                 return run.Invoke(null, [parameters.Select(p => p.Value).ToArray()]);
             }
@@ -336,6 +425,11 @@ public sealed class DebugEval : IDebugCarrier
                     expression = qualified;
                     continue;
                 }
+                if (!scoped && enclosing.Count > 0 && errors.Any(d => d.Id is "CS0103" or "CS0246"))
+                {
+                    scoped = true;
+                    continue;
+                }
                 var declarations = method.Body!.Statements.OfType<LocalDeclarationStatementSyntax>().ToArray();
                 var retyped = false;
                 for (var index = 0; index < declarations.Length; index++)
@@ -347,14 +441,36 @@ public sealed class DebugEval : IDebugCarrier
                     }
                 if (retyped) continue;
             }
-            throw new Unavailable(string.Join("\n", errors.Take(3).Select(d => $"{d.Id}: {d.GetMessage().Replace(ThisName, "this")}")));
+            var message = string.Join("\n", errors.Take(3).Select(d => $"{d.Id}: {d.GetMessage().Replace(ThisName, "this")}"));
+            var vague = parameters.Where(p => p.Approximate && p.Type != "dynamic" && UsesOwnMember(expression, p)).ToArray();
+            if (attempt < 20 && vague.Length > 0)
+            {
+                // `List<anonymous>.Count` needs the runtime binder.
+                first ??= message;
+                foreach (var parameter in vague) parameter.Type = "dynamic";
+                continue;
+            }
+            throw new Unavailable(first ?? message);
         }
+    }
+
+    private static bool UsesOwnMember(ExpressionSyntax expression, Parameter parameter)
+    {
+        var type = parameter.Value!.GetType();
+        return expression.DescendantNodesAndSelf().Any(node => node switch
+        {
+            MemberAccessExpressionSyntax { Expression: IdentifierNameSyntax target } access =>
+                target.Identifier.ValueText == parameter.Name && type.GetMember(access.Name.Identifier.ValueText).Length > 0,
+            ElementAccessExpressionSyntax { Expression: IdentifierNameSyntax target } =>
+                target.Identifier.ValueText == parameter.Name && type.GetDefaultMembers().Length > 0,
+            _ => false
+        });
     }
 
     // The captured values become typed locals rather than parameters, so that a
     // script's internal or private types need no accessible signature.
     private static (CSharpCompilation, MethodDeclarationSyntax) Compile(
-        Script current, ExpressionSyntax expression, List<Parameter> parameters, bool isVoid)
+        Script current, ExpressionSyntax expression, List<Parameter> parameters, List<string> statics, bool isVoid)
     {
         var body = new StringBuilder("public static object Run(object[] __values) {\n");
         for (var index = 0; index < parameters.Count; index++)
@@ -371,7 +487,10 @@ public sealed class DebugEval : IDebugCarrier
             .AddAttributeLists(SyntaxFactory.AttributeList(SyntaxFactory.SingletonSeparatedList(
                 SyntaxFactory.Attribute(SyntaxFactory.ParseName("global::System.Diagnostics.DebuggerNonUserCode")))))
             .AddMembers(method);
-        var usings = current.Usings.Select(u => u.WithoutTrivia().WithGlobalKeyword(default)).ToArray();
+        var usings = current.Usings.Select(u => u.WithoutTrivia().WithGlobalKeyword(default))
+            .Concat(statics.Select(name => SyntaxFactory.UsingDirective(SyntaxFactory.ParseName(name))
+                .WithStaticKeyword(SyntaxFactory.Token(SyntaxKind.StaticKeyword))))
+            .ToArray();
         var unit = SyntaxFactory.CompilationUnit().AddUsings(usings).AddMembers(type).NormalizeWhitespace();
         var access = SyntaxFactory.ParseSyntaxTree(
             $"[assembly: System.Runtime.CompilerServices.IgnoresAccessChecksTo(\"{current.Assembly.GetName().Name}\")]\n" +
@@ -427,6 +546,9 @@ public sealed class DebugEval : IDebugCarrier
                 PostfixUnaryExpressionSyntax postfix when postfix.Kind() is SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression => postfix.Operand,
                 _ => null
             };
+            if (node is ArgumentSyntax argument && !argument.RefKindKeyword.IsKind(SyntaxKind.None) &&
+                !argument.RefKindKeyword.IsKind(SyntaxKind.InKeyword))
+                target = argument.Expression;
             if (target is IdentifierNameSyntax name && parameters.Any(p => p.Name == name.Identifier.ValueText))
                 throw new Unavailable($"Changing the local variable '{name.Identifier.ValueText}' isn't supported while paused.");
         }

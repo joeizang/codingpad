@@ -134,6 +134,15 @@ export function toggleBreakpointLine(
   return [...breakpoints, { line }].sort((a, b) => a.line - b.line);
 }
 
+/** Add the breakpoint, or replace the one already on its line. */
+export function putBreakpoint(
+  breakpoints: EditorBreakpoint[],
+  breakpoint: EditorBreakpoint,
+): EditorBreakpoint[] {
+  return [...breakpoints.filter((item) => item.line !== breakpoint.line), breakpoint]
+    .sort((a, b) => a.line - b.line);
+}
+
 export type Output = { id: number } & (
   | { kind: "stream"; stream: "stdout" | "stderr"; text: string }
   | { kind: "dump"; node: DumpNode }

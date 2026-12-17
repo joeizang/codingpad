@@ -2644,8 +2644,6 @@ test("adds, edits, clears and removes conditions and guards debugger shortcuts a
   render(<App />);
   createScript("C#");
   fireEvent.click(screen.getByRole("button", { name: "Add conditional breakpoint line 2" }));
-  expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2");
-  const edit = screen.getByRole("button", { name: "Edit breakpoint line 2" });
   const input = () => screen.getByRole("textbox", { name: "C# condition" });
   const dialog = () => screen.getByRole("dialog", { name: "Breakpoint on line 2" });
   expect(input()).toHaveFocus();
@@ -2653,6 +2651,7 @@ test("adds, edits, clears and removes conditions and guards debugger shortcuts a
   fireEvent.keyDown(input(), { key: "F5" });
   expect(invoke).not.toHaveBeenCalledWith("debug_script", expect.anything());
   fireEvent.submit(dialog());
+  const edit = screen.getByRole("button", { name: "Edit breakpoint line 2" });
   fireEvent.keyDown(window, { key: "F5" });
   expect(invoke).toHaveBeenCalledWith("debug_script", expect.objectContaining({
     breakpoints: [{ line: 2, condition: "i == 50", revision: 1 }],
@@ -2708,5 +2707,72 @@ test("adds, edits, clears and removes conditions and guards debugger shortcuts a
   await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("debug_set_breakpoints", expect.objectContaining({
     breakpoints: [],
   })));
+  await act(async () => finish({ ok: true }));
+});
+
+test.each(["Escape", "Cancel", "backdrop"])(
+  "%s on a new conditional breakpoint leaves no breakpoint and sends nothing to the debugger",
+  async (dismissal) => {
+    let finish: (value: { ok: boolean }) => void = () => {};
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "debug_script") {
+        return new Promise<{ ok: boolean }>((resolve) => { finish = resolve; });
+      }
+      return undefined;
+    });
+    render(<App />);
+    createScript("C#");
+    fireEvent.keyDown(window, { key: "F5" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add conditional breakpoint line 2" }));
+    const dialog = screen.getByRole("dialog", { name: "Breakpoint on line 2" });
+    const input = within(dialog).getByRole("textbox", { name: "C# condition" });
+    expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("");
+    expect(within(dialog).queryByRole("button", { name: "Remove breakpoint" })).toBeNull();
+    fireEvent.change(input, { target: { value: "i == 50" } });
+    if (dismissal === "Escape") fireEvent.keyDown(input, { key: "Escape" });
+    else if (dismissal === "Cancel") fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    else fireEvent.mouseDown(dialog.parentElement!);
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("");
+    expect(screen.getByRole("button", { name: "Add conditional breakpoint line 2" })).toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("debug_set_breakpoints", expect.anything());
+    await act(async () => finish({ ok: true }));
+  },
+);
+
+test("saving a new conditional breakpoint creates it, and cancelling an edit keeps the old condition", async () => {
+  let finish: (value: { ok: boolean }) => void = () => {};
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "debug_script") {
+      return new Promise<{ ok: boolean }>((resolve) => { finish = resolve; });
+    }
+    return undefined;
+  });
+  render(<App />);
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 4" }));
+  fireEvent.keyDown(window, { key: "F5" });
+  const input = () => screen.getByRole("textbox", { name: "C# condition" });
+
+  fireEvent.click(screen.getByRole("button", { name: "Add conditional breakpoint line 2" }));
+  fireEvent.change(input(), { target: { value: "i == 50" } });
+  expect(invoke).not.toHaveBeenCalledWith("debug_set_breakpoints", expect.anything());
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save" }));
+  const saved = { line: 2, condition: "i == 50", revision: 1 };
+  expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2,4");
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("debug_set_breakpoints", expect.objectContaining({
+    breakpoints: [saved, { line: 4 }],
+  })));
+
+  invoke.mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "Edit breakpoint line 2" }));
+  fireEvent.change(input(), { target: { value: "discarded" } });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2,4");
+  expect(invoke).not.toHaveBeenCalledWith("debug_set_breakpoints", expect.anything());
+  fireEvent.click(screen.getByRole("button", { name: "Edit breakpoint line 2" }));
+  expect(input()).toHaveValue("i == 50");
   await act(async () => finish({ ok: true }));
 });

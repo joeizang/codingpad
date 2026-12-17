@@ -52,6 +52,7 @@ import {
   appendOutputBatch,
   collectDumpUpdates,
   toggleBreakpointLine,
+  putBreakpoint,
   type CompileDiagnostic,
   type DebugEvent,
   type DebugStackFrame,
@@ -1631,9 +1632,12 @@ export default function App() {
 
   const blockingModalOpen =
     connectionsOpen || secretsOpen || rustBuildCacheOpen || Boolean(pendingCrash);
-  const editingBreakpoint = conditionTarget?.scriptId === active.id
-    ? active.breakpoints.find((item) => item.line === conditionTarget.line)
-    : undefined;
+  const conditionLine = conditionTarget?.scriptId === active.id ? conditionTarget.line : undefined;
+  const existingBreakpoint = active.breakpoints.find((item) => item.line === conditionLine);
+  // A new conditional breakpoint is only a draft until Save: the script and
+  // the debugger never see it, so Cancel leaves nothing behind.
+  const editingBreakpoint = existingBreakpoint ??
+    (conditionLine === undefined ? undefined : { line: conditionLine });
   const modalOpen = blockingModalOpen || newScriptOpen || Boolean(editingBreakpoint);
 
   // Editor commands read current state instead of their mount-time closure.
@@ -2222,13 +2226,7 @@ export default function App() {
                     if (!modalOpen) updateBreakpoints(active.id, (list) => toggleBreakpointLine(list, line));
                   }}
                   onEditBreakpoint={(line) => {
-                    if (modalOpen) return;
-                    updateBreakpoints(active.id, (list) =>
-                      list.some((breakpoint) => breakpoint.line === line)
-                        ? list
-                        : toggleBreakpointLine(list, line),
-                    );
-                    setConditionTarget({ scriptId: active.id, line });
+                    if (!modalOpen) setConditionTarget({ scriptId: active.id, line });
                   }}
                   onMount={(instance) => {
                     editor.current = instance;
@@ -2426,17 +2424,17 @@ export default function App() {
           onClose={closeConditionEditor}
           onSave={(expression) => {
             const revision = ++breakpointRevision.current;
-            updateBreakpoints(active.id, (list) => list.map((breakpoint) =>
-              breakpoint.line === editingBreakpoint.line
-                ? { line: breakpoint.line, condition: expression.trim() || undefined, revision }
-                : breakpoint,
-            ));
+            updateBreakpoints(active.id, (list) => putBreakpoint(list, {
+              line: editingBreakpoint.line,
+              condition: expression.trim() || undefined,
+              revision,
+            }));
             closeConditionEditor();
           }}
-          onRemove={() => {
-            updateBreakpoints(active.id, (list) => toggleBreakpointLine(list, editingBreakpoint.line));
+          onRemove={existingBreakpoint && (() => {
+            updateBreakpoints(active.id, (list) => toggleBreakpointLine(list, existingBreakpoint.line));
             closeConditionEditor();
-          }}
+          })}
         />
       )}
       <ConnectionsDialog

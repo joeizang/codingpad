@@ -10,7 +10,8 @@ export function BreakpointConditionEditor({
   breakpoint: EditorBreakpoint;
   onClose: () => void;
   onSave: (condition: string) => void;
-  onRemove: () => void;
+  /** Absent while the breakpoint has not been created yet. */
+  onRemove?: () => void;
 }) {
   const [condition, setCondition] = useState(breakpoint.condition ?? "");
   const input = useRef<HTMLInputElement>(null);
@@ -67,7 +68,9 @@ export function BreakpointConditionEditor({
         )}
         <p className="modal-note">Leave empty for an unconditional breakpoint.</p>
         <div className="modal-actions">
-          <button type="button" className="section-action" onClick={onRemove}>Remove breakpoint</button>
+          {onRemove && (
+            <button type="button" className="section-action" onClick={onRemove}>Remove breakpoint</button>
+          )}
           <button type="button" className="section-action" onClick={onClose}>Cancel</button>
           <button type="submit" className="section-action" ref={save}>Save</button>
         </div>

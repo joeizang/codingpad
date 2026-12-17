@@ -110,10 +110,10 @@ pub(crate) async fn evaluate(
     if expression.len() > MAX_EXPRESSION_BYTES {
         return Ok(error("That expression is too long to evaluate."));
     }
-    Evaluator::lock(session, generation, frame_id)
-        .await?
-        .roslyn(expression)
-        .await
+    let mut evaluator = Evaluator::lock(session, generation, frame_id).await?;
+    let result = evaluator.roslyn(expression).await;
+    session.discard_locals().await;
+    result
 }
 
 /// The local, parameter or `this` called `name`, or null. Nothing is evaluated.
@@ -124,7 +124,7 @@ async fn local_value(
     name: &str,
 ) -> Result<Value, String> {
     let name = name.strip_prefix('@').unwrap_or(name);
-    let row = if session.captures_runtime_type() {
+    let row = if session.captures_runtime_type() && !session.locals_outdated(frame_id).await {
         session.cached_local(generation, frame_id, name).await?
     } else {
         locals(session, generation, frame_id)
@@ -201,7 +201,48 @@ pub(crate) async fn expand(
         encoded_literal(handle),
         encoded_literal(cursor.unwrap_or_default()),
     );
-    evaluator.helper(&call).await
+    let result = evaluator.helper(&call).await;
+    // Expanding can call getters, which may change what Locals shows.
+    session.discard_locals().await;
+    result
+}
+
+/// A variables reference to `count` items from `start` of the array or `List<T>`
+/// at `path`, or 0 if there are none. `None` unless `path` is a local followed by
+/// fields alone: reading anything else could run code of the script's again.
+pub(crate) async fn page(
+    session: &DapSession,
+    generation: u64,
+    frame_id: i64,
+    path: &str,
+    start: u32,
+    count: u32,
+) -> Result<Option<i64>, String> {
+    let (root, fields) = path.split_once('.').unwrap_or((path, ""));
+    let name =
+        |part: &str| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if !name(root) || !(fields.is_empty() || fields.split('.').all(name)) {
+        return Ok(None);
+    }
+    // Boxed because reading variables is what leads here.
+    let rows = Box::pin(locals(session, generation, frame_id)).await?;
+    let Some(row) = rows.iter().find(|row| row["name"] == root) else {
+        return Ok(None);
+    };
+    let type_name = row["type"].as_str().unwrap_or_default();
+    let mut evaluator = Evaluator::lock(session, generation, frame_id).await?;
+    let begin = format!("{HELPER}.Current.Begin()");
+    if evaluator.run(&begin).await?.is_err() || !evaluator.capture(root, type_name).await? {
+        return Ok(None);
+    }
+    let call = format!(
+        "{HELPER}.Current.Page({}, {start}, {count})",
+        encoded_literal(fields),
+    );
+    Ok(match evaluator.run(&call).await? {
+        Ok(body) if body["result"] != "null" => body["variablesReference"].as_i64(),
+        _ => None,
+    })
 }
 
 struct Evaluator<'a> {

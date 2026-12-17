@@ -405,9 +405,14 @@ fails, and then returns the adapter's error as for any other failed command.
 This covers the user's Continue and steps and the host's own resumes (false
 breakpoint conditions and Just My Code). netcoredbg needs none of it.
 
+When the host's own resume after a breakpoint condition fails, the script stays
+paused and a stderr note says so, with the adapter's error.
+
 dncdbg can also write the `continued` event of one resume after the `stopped`
-event that ends it. The host drops a `continued` that follows a stop with no
-resume command sent in between, which would otherwise clear the new pause.
+event that ends it, which would clear the new pause. The host drops a
+`continued` that follows that stop. It holds one that arrives while a resume is
+awaiting its response until the response reports success, and drops it if the
+resume failed. A failed resume leaves the previous stop in force.
 
 Just My Code is enforced across three layers:
 1. The debug adapter is launched with `"justMyCode": true` (keeping its default
@@ -465,8 +470,15 @@ The host exposes a zero-based `start` and a positive `count` of at most 100.
 dncdbg provides collection entries through `DebuggerTypeProxy` for lists,
 dictionaries and hash sets, and chains pages through a `[More]` reference.
 The host follows that chain and records page offsets for the current pause.
-For a distant List offset with an evaluable expression, the host asks
-`List<T>.GetRange` for up to 100 items and reads that page directly. The
+For a distant offset in a one-dimensional array or a `List<T>`, the host reads
+the page directly when its `evaluateName` is a local (or parameter or `this`)
+followed only by fields. It captures the local and the kernel helper follows
+the fields by reflection, then copies up to 100 items, so none of the script's
+code runs. Every other case chains `[More]`: a collection reached through a
+property (auto-properties included), an array element, a static member or a
+debugger proxy, and dictionaries, hash sets and other collection types. A
+distant page then takes one request per 100 items before it, about 20 seconds
+for the end of a 100,000-item array. The
 Variables tree shows the logical collection total and loads another page on
 demand. With netcoredbg 3.2.0, which honors DAP offsets, the Variables tree
 groups large collections into lazy ranges and uses the list's `_size` and
@@ -526,9 +538,12 @@ handle, cursor, limit})`, with `limit` from 1 to 100. Handles last for one pause
 
 **Hover reads locals.** The host looks up a single local, parameter or `this`
 in the selected frame. Member expressions such as `a.b` have no hover value.
-Under dncdbg, listing Locals formats `DebuggerDisplay` once per frame per
-pause. Hover uses those cached rows and adds no evaluations. A hover before
-Locals arrives has no value yet. Implicit `ToString()` summaries are disabled.
+Under dncdbg, listing Locals formats `DebuggerDisplay` once per frame and the
+host keeps the rows. Hover uses those cached rows and adds no evaluations. A
+hover before Locals arrives has no value yet. Running or expanding an Evaluate
+result can change anything, so it discards the pause's cached rows. The next
+hover or Locals read of a discarded frame fetches them again, formatting
+`DebuggerDisplay` anew. Implicit `ToString()` summaries are disabled.
 Expanding an object in `debug_variables` can run its getters.
 
 **Evaluate is Roslyn first.** Every expression in the Evaluate box is compiled

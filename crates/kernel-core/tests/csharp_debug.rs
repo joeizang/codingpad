@@ -52,7 +52,7 @@ async fn csharp_debug_pauses_at_two_breakpoints_continues_and_run_ignores_breakp
         let sup = Arc::clone(&supervisor);
         let path_clone = script_path_str.clone();
         let handle = tokio::spawn(async move {
-            sup.debug_language_at_with_data(
+            reported(sup.debug_language_at_with_data(
                 "dbg-two",
                 source,
                 Language::Csharp,
@@ -62,7 +62,7 @@ async fn csharp_debug_pauses_at_two_breakpoints_continues_and_run_ignores_breakp
                 move |event| {
                     let _ = tx.send(event);
                 },
-            )
+            ))
             .await
         });
 
@@ -235,7 +235,7 @@ async fn csharp_debug_unsaved_script_stop_while_paused_keeps_warm_kernel_intact(
     let (tx, mut rx) = mpsc::unbounded_channel::<DebugEvent>();
     let sup = Arc::clone(&supervisor);
     let handle = tokio::spawn(async move {
-        sup.debug_language_at_with_data(
+        reported(sup.debug_language_at_with_data(
             "dbg-warm",
             source,
             Language::Csharp,
@@ -245,7 +245,7 @@ async fn csharp_debug_unsaved_script_stop_while_paused_keeps_warm_kernel_intact(
             move |event| {
                 let _ = tx.send(event);
             },
-        )
+        ))
         .await
     });
 
@@ -473,7 +473,7 @@ async fn csharp_debug_retains_kernel_for_expand_paging_export_and_returns_to_war
     let (tx, mut rx) = mpsc::unbounded_channel::<DebugEvent>();
     let sup = Arc::clone(&supervisor);
     let stop_handle = tokio::spawn(async move {
-        sup.debug_language_at_with_data(
+        reported(sup.debug_language_at_with_data(
             "dbg-expand",
             pause_source,
             Language::Csharp,
@@ -483,7 +483,7 @@ async fn csharp_debug_retains_kernel_for_expand_paging_export_and_returns_to_war
             move |event| {
                 let _ = tx.send(event);
             },
-        )
+        ))
         .await
     });
     timeout(Duration::from_secs(30), async {
@@ -632,7 +632,7 @@ async fn csharp_debug_applies_breakpoints_toggled_during_startup() {
     let (tx, mut rx) = mpsc::unbounded_channel::<DebugEvent>();
     let sup = Arc::clone(&supervisor);
     let handle = tokio::spawn(async move {
-        sup.debug_language_at_with_data(
+        reported(sup.debug_language_at_with_data(
             "dbg-queued",
             source,
             Language::Csharp,
@@ -642,7 +642,7 @@ async fn csharp_debug_applies_breakpoints_toggled_during_startup() {
             move |event| {
                 let _ = tx.send(event);
             },
-        )
+        ))
         .await
     });
 
@@ -997,6 +997,16 @@ async fn csharp_debug_reservation_clears_on_drop_and_stop_during_preparation() {
     supervisor.shutdown().await;
 }
 
+/// Print how a debug run ended. A run that ends early, as when its kernel does
+/// not connect, otherwise only shows as a closed event channel.
+async fn reported<T: std::fmt::Debug>(
+    run: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let result = run.await;
+    println!("debug run ended: {result:?}");
+    result
+}
+
 struct PausedSnapshot {
     thread_id: i64,
     generation: u64,
@@ -1022,7 +1032,12 @@ async fn wait_for_pause(
     wait: Duration,
 ) -> PausedSnapshot {
     timeout(wait, async {
+        // What the run said, for when it ends without pausing.
+        let mut seen = Vec::new();
         while let Some(event) = rx.recv().await {
+            if !matches!(&event, DebugEvent::Kernel { event } if event.method == "dump") {
+                seen.push(format!("{event:?}"));
+            }
             match event {
                 DebugEvent::Kernel {
                     event: KernelEvent { method, params },
@@ -1054,7 +1069,7 @@ async fn wait_for_pause(
                 _ => {}
             }
         }
-        panic!("Debug event channel closed before next pause");
+        panic!("Debug event channel closed before next pause, after {seen:#?}");
     })
     .await
     .expect("Timed out waiting for next pause")
@@ -1095,7 +1110,7 @@ async fn csharp_debug_step_over_into_out_jmc_dump_bcl_and_top_level_finish() {
     let sup = Arc::clone(&supervisor);
     let path_clone = script_path_str.clone();
     let handle = tokio::spawn(async move {
-        sup.debug_language_at_with_data(
+        reported(sup.debug_language_at_with_data(
             "dbg-step",
             source,
             Language::Csharp,
@@ -1105,7 +1120,7 @@ async fn csharp_debug_step_over_into_out_jmc_dump_bcl_and_top_level_finish() {
             move |event| {
                 let _ = tx.send(event);
             },
-        )
+        ))
         .await
     });
 
@@ -1353,7 +1368,7 @@ async fn csharp_debug_step_into_nuget_package_with_pdb_stays_in_script() {
     let sup = Arc::clone(&supervisor);
     let path_clone = script_path_str.clone();
     let handle = tokio::spawn(async move {
-        sup.debug_language_at_with_data(
+        reported(sup.debug_language_at_with_data(
             "dbg-nuget",
             source,
             Language::Csharp,
@@ -1363,7 +1378,7 @@ async fn csharp_debug_step_into_nuget_package_with_pdb_stays_in_script() {
             move |event| {
                 let _ = tx.send(event);
             },
-        )
+        ))
         .await
     });
 
@@ -1489,7 +1504,7 @@ async fn csharp_debug_async_await_and_lambda_stepping() {
     let sup = Arc::clone(&supervisor);
     let path_clone = script_path_str.clone();
     let handle = tokio::spawn(async move {
-        sup.debug_language_at_with_data(
+        reported(sup.debug_language_at_with_data(
             "dbg-async",
             source,
             Language::Csharp,
@@ -1499,7 +1514,7 @@ async fn csharp_debug_async_await_and_lambda_stepping() {
             move |event| {
                 let _ = tx.send(event);
             },
-        )
+        ))
         .await
     });
 
@@ -1658,7 +1673,7 @@ async fn check_conditional_loop(
             .await
             .unwrap();
     }
-    let run = supervisor.debug_reserved_language_at_with_data(
+    let run = reported(supervisor.debug_reserved_language_at_with_data(
         reservation,
         CONDITIONAL_LOOP,
         Some(path),
@@ -1666,7 +1681,7 @@ async fn check_conditional_loop(
         move |event| {
             let _ = tx.send(event);
         },
-    );
+    ));
     let check = async {
         let mut dumps = Vec::new();
         let mut raw_stops = 0;
@@ -1774,7 +1789,7 @@ async fn csharp_debug_continues_immediately_after_conditional_loop() {
         )
         .await
         .unwrap();
-    let run = supervisor.debug_reserved_language_at_with_data(
+    let run = reported(supervisor.debug_reserved_language_at_with_data(
         reservation,
         &source,
         path.to_str(),
@@ -1782,7 +1797,7 @@ async fn csharp_debug_continues_immediately_after_conditional_loop() {
         move |event| {
             let _ = tx.send(event);
         },
-    );
+    ));
     // The debugger exchanges tens of thousands of messages in this test.
     // Leave room for the other integration tests to compile scripts in parallel.
     let check = async {
@@ -1852,7 +1867,7 @@ async fn csharp_debug_resumes_after_threads_exit() {
         )
         .await
         .unwrap();
-    let run = supervisor.debug_reserved_language_at_with_data(
+    let run = reported(supervisor.debug_reserved_language_at_with_data(
         reservation,
         THREAD_CHURN,
         path.to_str(),
@@ -1860,7 +1875,7 @@ async fn csharp_debug_resumes_after_threads_exit() {
         move |event| {
             let _ = tx.send(event);
         },
-    );
+    ));
     let check = async {
         let mut dumps = Vec::new();
         let mut stops = 0;
@@ -1923,7 +1938,7 @@ async fn csharp_debug_skips_false_conditions_while_threads_exit() {
         )
         .await
         .unwrap();
-    let run = supervisor.debug_reserved_language_at_with_data(
+    let run = reported(supervisor.debug_reserved_language_at_with_data(
         reservation,
         THREAD_CHURN,
         path.to_str(),
@@ -1931,7 +1946,7 @@ async fn csharp_debug_skips_false_conditions_while_threads_exit() {
         move |event| {
             let _ = tx.send(event);
         },
-    );
+    ));
     let check = async {
         let mut dumps = Vec::new();
         let mut stops = 0;
@@ -2033,7 +2048,7 @@ async fn csharp_debug_preserves_valid_condition_on_the_failed_breakpoints_line()
         )
         .await
         .unwrap();
-    let run = supervisor.debug_reserved_language_at_with_data(
+    let run = reported(supervisor.debug_reserved_language_at_with_data(
         reservation,
         CONDITIONAL_LOOP,
         path.to_str(),
@@ -2041,7 +2056,7 @@ async fn csharp_debug_preserves_valid_condition_on_the_failed_breakpoints_line()
         move |event| {
             let _ = tx.send(event);
         },
-    );
+    ));
     let check = async {
         loop {
             if let DebugEvent::BreakpointError { breakpoint, .. } = rx.recv().await.unwrap() {
@@ -2120,19 +2135,18 @@ class InnerObject { public System.Collections.Generic.List<int> Items = new(); }
     let supervisor = Arc::new(Supervisor::default());
     let run_sup = Arc::clone(&supervisor);
     let run = tokio::spawn(async move {
-        run_sup
-            .debug_language_at_with_data(
-                SCRIPT_ID,
-                SOURCE,
-                Language::Csharp,
-                path.to_str(),
-                &[first_line, last_line],
-                None,
-                move |event| {
-                    let _ = tx.send(event);
-                },
-            )
-            .await
+        reported(run_sup.debug_language_at_with_data(
+            SCRIPT_ID,
+            SOURCE,
+            Language::Csharp,
+            path.to_str(),
+            &[first_line, last_line],
+            None,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        ))
+        .await
     });
 
     fn named<'a>(rows: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
@@ -2341,19 +2355,18 @@ async fn pause_script_in(
     let supervisor = Arc::new(Supervisor::default());
     let run_supervisor = Arc::clone(&supervisor);
     let run = tokio::spawn(async move {
-        run_supervisor
-            .debug_language_at_with_data(
-                id,
-                source,
-                Language::Csharp,
-                path.to_str(),
-                &lines,
-                None,
-                move |event| {
-                    let _ = tx.send(event);
-                },
-            )
-            .await
+        reported(run_supervisor.debug_language_at_with_data(
+            id,
+            source,
+            Language::Csharp,
+            path.to_str(),
+            &lines,
+            None,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        ))
+        .await
     });
     let mut dumps = Vec::new();
     let mut stops = 0;
@@ -2878,6 +2891,128 @@ class Display
         assert_eq!(script.read_locals().await, rows);
     }
     assert_eq!(script.value("display.Calls").await, 1);
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_hover_shows_what_an_evaluation_changed() {
+    if skip_without_debug_adapter("csharp_debug_hover_shows_what_an_evaluation_changed")
+        || !resolve_csharp_debug_adapter(None).unwrap().is_dncdbg()
+    {
+        return;
+    }
+    const SOURCE: &str = r#"
+using System.Diagnostics;
+var box = new Box();
+Console.WriteLine(box.Value);
+[DebuggerDisplay("Value = {Value}")]
+class Box { public int Value = 1; }
+"#;
+    let script = pause_script(
+        "dbg-stale-locals",
+        SOURCE,
+        &["Console.WriteLine(box.Value);"],
+    )
+    .await;
+    script.read_locals().await;
+    assert_eq!(script.hover("box").await["value"], "Value = 1");
+    assert_eq!(script.value("box.Value = 2").await, 2);
+    assert_eq!(script.hover("box").await["value"], "Value = 2");
+    let rows = script.read_locals().await;
+    let row = rows.iter().find(|row| row["name"] == "box").unwrap();
+    assert_eq!(row["value"], "Value = 2");
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_distant_pages_of_arrays_and_field_lists_run_no_getters() {
+    if skip_without_debug_adapter(
+        "csharp_debug_distant_pages_of_arrays_and_field_lists_run_no_getters",
+    ) {
+        return;
+    }
+    const SOURCE: &str = r#"
+using System.Collections.Generic;
+using System.Linq;
+var h = new Holder();
+var ints = Enumerable.Range(0, 100_000).ToArray();
+Console.WriteLine(h.Calls + ints.Length);
+class Base { private List<int> items = Enumerable.Range(0, 100_000).ToList(); }
+class Holder : Base
+{
+    public int Calls;
+    private List<int> few = Enumerable.Range(0, 1_000).ToList();
+    public List<int> Items => Grab();
+    List<int> Grab() { Calls++; return few; }
+}
+"#;
+    let script = pause_script(
+        "dbg-distant-pages",
+        SOURCE,
+        &["Console.WriteLine(h.Calls + ints.Length);"],
+    )
+    .await;
+    let locals = script.read_locals().await;
+    let named = |rows: &[serde_json::Value], name: &str| {
+        rows.iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("No variable {name} in {rows:?}"))
+            .clone()
+    };
+    // The reference to the items themselves: netcoredbg shows a List's fields.
+    async fn items(script: &Evaluating, row: &serde_json::Value) -> i64 {
+        let reference = row["variablesReference"].as_i64().unwrap();
+        if resolve_csharp_debug_adapter(None).unwrap().is_dncdbg() {
+            return reference;
+        }
+        let fields = script.variables(&row["variablesReference"]).await;
+        let backing = fields.iter().find(|row| row["name"] == "_items").unwrap();
+        backing["variablesReference"].as_i64().unwrap()
+    }
+    async fn last_page(script: &Evaluating, reference: i64, size: u32, limit: u64) {
+        let began = std::time::Instant::now();
+        let rows = script
+            .supervisor
+            .debug_variables(
+                script.id,
+                script.pause.generation,
+                reference,
+                size - 100,
+                100,
+            )
+            .await
+            .unwrap();
+        let elapsed = began.elapsed();
+        println!("last page of {size} items in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(limit), "{elapsed:?}");
+        assert_eq!(rows.len(), 100);
+        for (offset, row) in rows.iter().enumerate() {
+            let index = size as usize - 100 + offset;
+            assert_eq!(row["name"], format!("[{index}]"));
+            assert_eq!(row["value"], index.to_string());
+        }
+    }
+
+    // Walking a hundred thousand items' pages takes about 20 seconds.
+    let ints = named(&locals, "ints")["variablesReference"]
+        .as_i64()
+        .unwrap();
+    last_page(&script, ints, 100_000, 5).await;
+
+    // Expanding `h` calls the getter, once.
+    let members = script
+        .variables(&named(&locals, "h")["variablesReference"])
+        .await;
+    let property = items(&script, &named(&members, "Items")).await;
+    // A private field of a base class, which netcoredbg lists apart.
+    if resolve_csharp_debug_adapter(None).unwrap().is_dncdbg() {
+        let field = items(&script, &named(&members, "items")).await;
+        // An evaluation in between discards the Locals that the path starts at.
+        assert_eq!(script.value("h.Calls").await, 1);
+        last_page(&script, field, 100_000, 5).await;
+    }
+    last_page(&script, property, 1_000, 30).await;
+    assert_eq!(script.value("h.Calls").await, 1);
     script.supervisor.shutdown().await;
 }
 

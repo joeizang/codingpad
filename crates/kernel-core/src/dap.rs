@@ -240,6 +240,68 @@ pub(crate) async fn read_dap_message<R: AsyncBufRead + Unpin>(
 type DapReply = (Result<Value, String>, Duration);
 type PendingRequests = Arc<Mutex<HashMap<u64, (Instant, oneshot::Sender<DapReply>)>>>;
 
+/// Sorts current `continued` events from stale ones. Adapters send one for a
+/// resume that succeeded, ahead of its response, but dncdbg can send the next
+/// stop even earlier.
+#[derive(Default)]
+struct Resumes {
+    /// A stop has arrived and no resume has succeeded since.
+    stopped: bool,
+    /// The resume command awaiting its response.
+    pending: Option<PendingResume>,
+}
+
+struct PendingResume {
+    seq: u64,
+    stopped: bool,
+    /// Held until the response says the debuggee did resume.
+    continued: Option<Value>,
+}
+
+impl Resumes {
+    fn sent(&mut self, seq: u64) {
+        self.pending = Some(PendingResume {
+            seq,
+            stopped: false,
+            continued: None,
+        });
+    }
+
+    /// The events to forward now that `message` has arrived.
+    fn event(&mut self, message: Value) -> impl Iterator<Item = Value> {
+        let events = match message.get("event").and_then(Value::as_str) {
+            Some("stopped") => {
+                self.stopped = true;
+                let held = self.pending.as_mut().and_then(|pending| {
+                    pending.stopped = true;
+                    pending.continued.take()
+                });
+                [held, Some(message)]
+            }
+            Some("continued") => match &mut self.pending {
+                Some(pending) if !pending.stopped => {
+                    pending.continued = Some(message);
+                    [None, None]
+                }
+                Some(_) => [None, None],
+                None => [None, (!self.stopped).then_some(message)],
+            },
+            _ => [None, Some(message)],
+        };
+        events.into_iter().flatten()
+    }
+
+    /// The held `continued` to forward, now that request `seq` has a response.
+    fn answered(&mut self, seq: u64, succeeded: bool) -> Option<Value> {
+        let pending = self.pending.take_if(|pending| pending.seq == seq)?;
+        if !succeeded {
+            return None;
+        }
+        self.stopped = pending.stopped;
+        pending.continued
+    }
+}
+
 /// Low-level multiplexed DAP client over any `AsyncRead` / `AsyncWrite` transport.
 pub(crate) struct DapClient {
     tx: mpsc::UnboundedSender<Value>,
@@ -248,8 +310,7 @@ pub(crate) struct DapClient {
     thread_exit_drain: Option<&'static str>,
     next_seq: AtomicU64,
     pending: PendingRequests,
-    /// Whether a stop has arrived since the last resume command was sent.
-    stopped: Arc<AtomicBool>,
+    resumes: Arc<std::sync::Mutex<Resumes>>,
     child: Arc<Mutex<Option<Child>>>,
     debuggee_pid: Arc<AtomicU32>,
 }
@@ -307,7 +368,7 @@ impl DapClient {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<Value>();
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let debuggee_pid = Arc::new(AtomicU32::new(0));
-        let stopped = Arc::new(AtomicBool::new(false));
+        let resumes = Arc::new(std::sync::Mutex::new(Resumes::default()));
 
         let writer_task = tokio::spawn(async move {
             while let Some(message) = write_rx.recv().await {
@@ -320,7 +381,7 @@ impl DapClient {
         let pending_reader = Arc::clone(&pending);
         let write_tx_reader = write_tx.clone();
         let pid_reader = Arc::clone(&debuggee_pid);
-        let stopped_reader = Arc::clone(&stopped);
+        let resumes_reader = Arc::clone(&resumes);
         tokio::spawn(async move {
             let mut buffered = BufReader::new(reader);
             let mut answered = Instant::now();
@@ -330,6 +391,14 @@ impl DapClient {
                         if let Some(request_seq) =
                             message.get("request_seq").and_then(Value::as_u64)
                         {
+                            let succeeded = message["success"] == true;
+                            if let Some(continued) = resumes_reader
+                                .lock()
+                                .expect("resume tracking")
+                                .answered(request_seq, succeeded)
+                            {
+                                let _ = event_tx.send(continued);
+                            }
                             if let Some((sent, sender)) =
                                 pending_reader.lock().await.remove(&request_seq)
                             {
@@ -349,15 +418,13 @@ impl DapClient {
                                 pid_reader.store(pid, Ordering::SeqCst);
                             }
                         }
-                        // Our adapters resume only when asked, so this
-                        // `continued` belongs to a resume that has already
-                        // stopped again. dncdbg can send them in that order.
-                        match message.get("event").and_then(Value::as_str) {
-                            Some("stopped") => stopped_reader.store(true, Ordering::SeqCst),
-                            Some("continued") if stopped_reader.load(Ordering::SeqCst) => continue,
-                            _ => {}
+                        let events = resumes_reader
+                            .lock()
+                            .expect("resume tracking")
+                            .event(message);
+                        for event in events {
+                            let _ = event_tx.send(event);
                         }
-                        let _ = event_tx.send(message);
                     }
                     Some("request") => {
                         // Answer adapter reverse requests so it never stalls waiting for a reply.
@@ -393,7 +460,7 @@ impl DapClient {
             thread_exit_drain: None,
             next_seq: AtomicU64::new(1),
             pending,
-            stopped,
+            resumes,
             child: Arc::new(Mutex::new(child)),
             debuggee_pid,
         };
@@ -406,10 +473,10 @@ impl DapClient {
         command: &str,
         arguments: Option<Value>,
     ) -> Result<oneshot::Receiver<DapReply>, String> {
-        if matches!(command, "continue" | "next" | "stepIn" | "stepOut") {
-            self.stopped.store(false, Ordering::SeqCst);
-        }
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        if matches!(command, "continue" | "next" | "stepIn" | "stepOut") {
+            self.resumes.lock().expect("resume tracking").sent(seq);
+        }
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(seq, (Instant::now(), tx));
         let mut payload = json!({
@@ -1048,17 +1115,30 @@ impl BreakpointState {
             .origin
             .as_ref()
             .map(|origin| origin.action);
-        if let Some(step) = step {
-            if outcome.errors.is_empty() {
-                outcome.resumed = session.send_step_action(step, thread_id).await.is_ok();
-            } else {
+        let resumed = match step {
+            Some(_) if !outcome.errors.is_empty() => {
                 outcome.interrupted_step = true;
+                return outcome;
             }
-        } else {
-            outcome.resumed = session.client.continue_execution(thread_id).await.is_ok();
-            if outcome.resumed && !outcome.errors.is_empty() {
-                outcome.note =
-                    Some("Resumed after disabling a breakpoint with a condition error".into());
+            Some(step) => session.send_step_action(step, thread_id).await,
+            None => session.client.continue_execution(thread_id).await,
+        };
+        match resumed {
+            Ok(_) => {
+                outcome.resumed = true;
+                if !outcome.errors.is_empty() {
+                    outcome.note =
+                        Some("Resumed after disabling a breakpoint with a condition error".into());
+                }
+            }
+            // The script stays paused, which needs explaining.
+            Err(error) => {
+                let cause = if outcome.errors.is_empty() {
+                    "a false breakpoint condition"
+                } else {
+                    "disabling a breakpoint with a condition error"
+                };
+                outcome.note = Some(format!("Could not resume after {cause}: {error}"));
             }
         }
         outcome
@@ -1149,7 +1229,10 @@ struct PauseState {
     variable_references: HashMap<i64, i64>,
     local_scopes: HashMap<i64, i64>,
     locals: HashMap<i64, Vec<Value>>,
-    lists: HashMap<i64, ListSource>,
+    /// Frames whose Locals snapshot an evaluation has since discarded.
+    outdated_locals: HashSet<i64>,
+    /// `evaluateName`s of the arrays and lists whose pages can be read directly.
+    paged_paths: HashMap<i64, String>,
     variable_pages: HashMap<i64, BTreeMap<u64, i64>>,
     jmc: JmcState,
 }
@@ -1162,19 +1245,14 @@ impl PauseState {
         self.variable_references.clear();
         self.local_scopes.clear();
         self.locals.clear();
-        self.lists.clear();
+        self.outdated_locals.clear();
+        self.paged_paths.clear();
         self.variable_pages.clear();
     }
 
     fn is_current(&self, generation: u64) -> bool {
         self.paused_thread.is_some() && self.generation == generation
     }
-}
-
-#[derive(Clone)]
-struct ListSource {
-    expression: String,
-    count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1755,7 +1833,7 @@ impl DapSession {
             ));
         }
         if self.continuation_paging {
-            let (local_frame, list) = {
+            let (local_frame, path) = {
                 let state = self.pause_state.lock().await;
                 if !state.is_current(generation) {
                     return Err(VARIABLES_UNAVAILABLE.into());
@@ -1768,7 +1846,11 @@ impl DapSession {
                 let distant = u64::from(start) >= offset + u64::from(MAX_VARIABLE_PAGE);
                 (
                     state.local_scopes.get(&reference).copied(),
-                    state.lists.get(&reference).filter(|_| distant).cloned(),
+                    state
+                        .paged_paths
+                        .get(&reference)
+                        .filter(|_| distant)
+                        .cloned(),
                 )
             };
             if let Some(frame_id) = local_frame {
@@ -1776,9 +1858,9 @@ impl DapSession {
                     .local_variables(generation, frame_id, reference, start, count)
                     .await;
             }
-            if let Some(list) = list {
+            if let Some(path) = path {
                 if let Some(rows) = self
-                    .list_page(generation, reference, &list, start, count)
+                    .direct_page(generation, reference, &path, start, count)
                     .await?
                 {
                     return Ok(rows);
@@ -1837,8 +1919,28 @@ impl DapSession {
             return Err(VARIABLES_UNAVAILABLE.into());
         }
         let page = page(&rows);
+        state.outdated_locals.remove(&frame_id);
         state.locals.insert(frame_id, rows);
         Ok(page)
+    }
+
+    /// Drop the Locals snapshots once an evaluation has run, since it may have
+    /// changed anything they show.
+    pub(crate) async fn discard_locals(&self) {
+        // Wait out a read in flight, which would otherwise store old rows.
+        let _loading = self.load_locals.lock().await;
+        let mut state = self.pause_state.lock().await;
+        let frames: Vec<i64> = state.locals.drain().map(|(frame, _)| frame).collect();
+        state.outdated_locals.extend(frames);
+    }
+
+    /// Whether this frame's Locals were read and then discarded.
+    pub(crate) async fn locals_outdated(&self, frame_id: i64) -> bool {
+        self.pause_state
+            .lock()
+            .await
+            .outdated_locals
+            .contains(&frame_id)
     }
 
     pub(crate) async fn cached_local(
@@ -1858,18 +1960,16 @@ impl DapSession {
             .cloned())
     }
 
-    async fn list_page(
+    /// Read a distant page of an array or `List<T>` without walking the pages
+    /// before it, or `None` if that isn't possible for this one.
+    async fn direct_page(
         &self,
         generation: u64,
         reference: i64,
-        list: &ListSource,
+        path: &str,
         start: u32,
         count: u32,
     ) -> Result<Option<Vec<Value>>, String> {
-        let count = count.min(list.count.saturating_sub(start));
-        if count == 0 {
-            return Ok(Some(Vec::new()));
-        }
         let frame_id = {
             let state = self.pause_state.lock().await;
             if !state.is_current(generation) {
@@ -1880,35 +1980,14 @@ impl DapSession {
                 .get(&reference)
                 .ok_or(VARIABLES_UNAVAILABLE)?
         };
-        let _evaluation = self.begin_evaluation().await?;
-        // List<T>.GetRange copies the requested items and ToArray exposes
-        // those items as a bounded array without walking the preceding pages.
-        let expression = format!("{}.GetRange({start}, {count}).ToArray()", list.expression);
-        let result = self
-            .frame_request(
-                generation,
-                frame_id,
-                "evaluate",
-                json!({ "expression": expression, "frameId": frame_id, "context": "watch" }),
-                crate::csharp_debug_eval::TIMEOUT,
-            )
-            .await
-            .ok_or(VARIABLES_UNAVAILABLE)?;
-        let result = match result {
-            Ok(result) => result,
-            Err(_) => {
-                if let Some(reason) = *self.broken.borrow() {
-                    return Err(reason.into());
-                }
-                // Adapter evaluateNames can fail to resolve in the expression
-                // evaluator even while their variable references are valid.
-                return Ok(None);
-            }
+        let Some(page) =
+            crate::csharp_debug_eval::page(self, generation, frame_id, path, start, count).await?
+        else {
+            return Ok(None);
         };
-        let page = result["variablesReference"]
-            .as_i64()
-            .filter(|id| *id > 0)
-            .ok_or("The debug adapter did not return a list page.")?;
+        if page == 0 {
+            return Ok(Some(Vec::new()));
+        }
         {
             let mut state = self.pause_state.lock().await;
             if !state.is_current(generation) {
@@ -1925,7 +2004,10 @@ impl DapSession {
             )
             .await?;
         for (index, row) in rows.iter_mut().enumerate() {
-            row["name"] = json!(format!("[{}]", u64::from(start) + index as u64));
+            let index = u64::from(start) + index as u64;
+            row["name"] = json!(format!("[{index}]"));
+            // Not the temporary copy's name.
+            row["evaluateName"] = json!(format!("{path}[{index}]"));
         }
         Ok(Some(rows))
     }
@@ -2057,23 +2139,12 @@ impl DapSession {
                 state.local_scopes.insert(reference, frame_id);
             }
             if command == "variables"
-                && row["type"]
-                    .as_str()
-                    .is_some_and(|ty| ty.starts_with("System.Collections.Generic.List<"))
+                && row["type"].as_str().is_some_and(|ty| {
+                    ty.ends_with("[]") || ty.starts_with("System.Collections.Generic.List<")
+                })
             {
-                if let (Some(expression), Some(count)) = (
-                    row["evaluateName"].as_str().filter(|name| !name.is_empty()),
-                    row["indexedVariables"]
-                        .as_u64()
-                        .and_then(|count| u32::try_from(count).ok()),
-                ) {
-                    state.lists.insert(
-                        reference,
-                        ListSource {
-                            expression: expression.into(),
-                            count,
-                        },
-                    );
+                if let Some(path) = row["evaluateName"].as_str() {
+                    state.paged_paths.insert(reference, path.into());
                 }
             }
         }
@@ -2632,6 +2703,115 @@ mod tests {
             };
             assert_eq!(received, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn drops_a_late_continued_event_after_a_failed_resume() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let (client, mut events) = DapClient::from_streams(client_read, client_write, None);
+        let mut requests = BufReader::new(server_read);
+        let event = |name: &str| json!({ "seq": 1, "type": "event", "event": name });
+        write_dap_message(&mut server_write, &event("stopped"))
+            .await
+            .unwrap();
+        assert_eq!(events.recv().await.unwrap()["event"], "stopped");
+
+        // A failed resume, its retry, then one that succeeds.
+        for succeeds in [false, false, true] {
+            let response = client.send_request("continue", Some(json!({ "threadId": 1 })));
+            let response = response.await.unwrap();
+            let request = read_dap_message(&mut requests).await.unwrap().unwrap();
+            let reply = json!({
+                "seq": 1, "type": "response", "request_seq": request["seq"],
+                "success": succeeds, "command": "continue",
+            });
+            // While the response is outstanding, and again once it has arrived.
+            for message in [event("continued"), reply, event("output")] {
+                write_dap_message(&mut server_write, &message)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(response.await.unwrap().0.is_ok(), succeeds);
+            if succeeds {
+                assert_eq!(events.recv().await.unwrap()["event"], "continued");
+            }
+            assert_eq!(events.recv().await.unwrap()["event"], "output");
+            if !succeeds {
+                for message in [event("continued"), event("output")] {
+                    write_dap_message(&mut server_write, &message)
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(events.recv().await.unwrap()["event"], "output");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_why_a_false_condition_left_the_script_paused() {
+        const FAILURE: &str = "Failed command 'continue' : 0x8013132d";
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let mut seq = 1u64;
+            while let Ok(Some(msg)) = read_dap_message(&mut reader).await {
+                let cmd = msg["command"].as_str().unwrap_or("").to_owned();
+                let req_seq = msg["seq"].as_u64().unwrap();
+                let (success, body) = match cmd.as_str() {
+                    "setBreakpoints" => (true, json!({ "breakpoints": [{ "id": 1, "line": 2 }] })),
+                    "evaluate" => (true, json!({ "result": "false", "type": "bool" })),
+                    "continue" => (false, Value::Null),
+                    _ => {
+                        handle_mock_handshake_command(&mut server_write, &mut seq, &cmd, req_seq)
+                            .await;
+                        continue;
+                    }
+                };
+                let reply = json!({
+                    "seq": seq, "type": "response", "request_seq": req_seq,
+                    "success": success, "command": cmd, "body": body, "message": FAILURE,
+                });
+                write_dap_message(&mut server_write, &reply).await.unwrap();
+                seq += 1;
+            }
+        });
+
+        let (mut client, events) = DapClient::from_streams(client_read, client_write, None);
+        client.evaluate_conditions_on_stop = true;
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let breakpoints = BreakpointState::new(&[DebugBreakpoint {
+            line: 2,
+            condition: Some("i == 59".into()),
+            revision: None,
+        }]);
+        let (session, _, _) = DapSession::handshake(
+            client,
+            events,
+            "mock",
+            json!({}),
+            "/work/script.cs".into(),
+            None,
+            &breakpoints,
+            &mut stop_rx,
+        )
+        .await
+        .unwrap();
+
+        let body = json!({ "reason": "breakpoint", "hitBreakpointIds": [1] });
+        let outcome = breakpoints
+            .check_conditions_on_stop(&session, 7, &body)
+            .await;
+        assert!(!outcome.resumed);
+        assert!(outcome.errors.is_empty());
+        assert_eq!(
+            outcome.note.unwrap(),
+            format!("Could not resume after a false breakpoint condition: {FAILURE}")
+        );
+        session.terminate().await;
     }
 
     #[tokio::test]

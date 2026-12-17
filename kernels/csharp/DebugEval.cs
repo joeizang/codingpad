@@ -222,6 +222,42 @@ public sealed class DebugEval : IDebugCarrier
         return count;
     }
 
+    /// `count` items from `start` of the array or `List<T>` that `encodedFields`
+    /// leads to from the captured local, copied into an array. Only fields are
+    /// read, so none of the script's code runs. Null if that can't be done.
+    public object? Page(string encodedFields, int start, int count)
+    {
+        var value = captured.Count == 1 ? captured[0] : null;
+        captured.Clear();
+        foreach (var name in Decode(encodedFields).Split('.', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (value is null || FieldNamed(value.GetType(), name) is not { } field) return null;
+            value = field.GetValue(value);
+        }
+        var type = value?.GetType();
+        var element = type is { IsSZArray: true } ? type.GetElementType()
+            : type is { IsGenericType: true } && type.GetGenericTypeDefinition() == typeof(List<>) ? type.GetGenericArguments()[0]
+            : null;
+        if (element is null) return null;
+        var items = (IList)value!;
+        var page = Array.CreateInstance(element, Math.Clamp(items.Count - start, 0, count));
+        for (var index = 0; index < page.Length; index++) page.SetValue(items[start + index], index);
+        return page;
+    }
+
+    /// The field that `name` means on `type`, or null if it means something else,
+    /// such as a property.
+    private static FieldInfo? FieldNamed(Type? type, string name)
+    {
+        const BindingFlags Declared = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        for (; type is not null; type = type.BaseType)
+        {
+            if (type.GetMember(name, Declared) is { Length: > 0 } members)
+                return members is [FieldInfo field] ? field : null;
+        }
+        return null;
+    }
+
     // Compiling and running are separate function evaluations, so that the adapter's
     // 5s limit on the script's code does not include Roslyn's time.
 

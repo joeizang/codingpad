@@ -64,16 +64,25 @@ export function DebugHover({
       window.clearTimeout(closeTimer);
       closeTimer = undefined;
     };
-    const close = () => {
+    const hide = () => {
       stay();
-      window.clearTimeout(openTimer);
-      target = visible = null;
+      visible = null;
       setShown(undefined);
+    };
+    const close = () => {
+      hide();
+      window.clearTimeout(openTimer);
+      target = null;
+    };
+    // The delayed close is for the popover on screen. A name the pointer has
+    // moved on to is still being looked up, and must not be dropped with it.
+    const closeLater = () => {
+      closeTimer ??= window.setTimeout(() => (target === visible ? close() : hide()), CLOSE_DELAY);
     };
     const leave = () => {
       window.clearTimeout(openTimer);
       target = visible;
-      closeTimer ??= window.setTimeout(close, CLOSE_DELAY);
+      closeLater();
     };
     pointer.current = { enter: stay, leave };
 
@@ -95,7 +104,7 @@ export function DebugHover({
       target = word;
       window.clearTimeout(openTimer);
       if (word === visible) return;
-      if (visible) closeTimer ??= window.setTimeout(close, CLOSE_DELAY);
+      if (visible) closeLater();
       const { posx: x, posy: y } = event.event;
       openTimer = window.setTimeout(() => {
         void lookupRef.current(found.text).then((result) => {

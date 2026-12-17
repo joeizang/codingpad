@@ -86,6 +86,25 @@ test("the pointer can move into the popover, and leaving closes it", async () =>
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 });
 
+test.each([
+  ["straight", false],
+  ["across blank space", true],
+])("moving %s from one name to another shows the second value", async (_, leaves) => {
+  invoke.mockImplementation(async (_command, args) => value(args.expression === "people" ? "3" : "5"));
+  const { point, handlers } = mount();
+  point("people");
+  await wait();
+  expect(screen.getByRole("tooltip")).toHaveTextContent("people3");
+
+  if (leaves) {
+    act(() => handlers.leave());
+    await wait(100);
+  }
+  point("extra");
+  await wait(1000);
+  expect(screen.getByRole("tooltip")).toHaveTextContent("extra5");
+});
+
 test("a reply for a name the pointer has left is discarded", async () => {
   let reply!: (result: unknown) => void;
   invoke.mockImplementationOnce(() => new Promise((resolve) => { reply = resolve; }));

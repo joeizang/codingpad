@@ -211,14 +211,15 @@ export function formatResultsText(
   const parts: string[] = [];
   if (error) parts.push(error);
   for (const item of output) {
+    const label = item.origin === "evaluate" ? "Evaluate: " : "";
     if (item.kind === "stream") {
       if (item.text.length === 0) continue;
       // Strip trailing newlines from normal text blocks so block separators stay
       // clean, while preserving newline-only streams (e.g. a bare `print()`).
       const trimmed = item.text.replace(/\n+$/, "");
-      parts.push(trimmed.length > 0 ? trimmed : item.text);
+      parts.push(label + (trimmed.length > 0 ? trimmed : item.text));
     } else {
-      parts.push(formatDumpNode(item.node, updates, tablePages));
+      parts.push(label + formatDumpNode(item.node, updates, tablePages));
     }
   }
   return parts.join("\n\n");

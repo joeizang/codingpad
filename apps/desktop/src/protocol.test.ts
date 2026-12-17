@@ -21,6 +21,22 @@ test("streams coalesce without losing interleaved dumps or stderr", () => {
   ]);
 });
 
+test("output from the Evaluate box keeps its own blocks", () => {
+  const stream = (text: string, origin?: "evaluate"): KernelEvent => ({
+    method: "stream",
+    params: { runId: 1, stream: "stdout", text, origin },
+  });
+  const events = [stream("a"), stream("b", "evaluate"), stream("c", "evaluate"), stream("d")];
+  const blocks = [
+    { id: 0, kind: "stream", stream: "stdout", text: "a" },
+    { id: 1, kind: "stream", stream: "stdout", text: "bc", origin: "evaluate" },
+    { id: 2, kind: "stream", stream: "stdout", text: "d" },
+  ];
+  // In one batch, and one event at a time.
+  expect(appendOutputBatch([], events)).toEqual(blocks);
+  expect(events.reduce(appendOutput, [])).toEqual(blocks);
+});
+
 test("batching bounds verbose output and retains the final text", () => {
   const events: KernelEvent[] = Array.from({ length: 100000 }, (_, index) => ({
     method: "stream",

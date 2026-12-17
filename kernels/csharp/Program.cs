@@ -42,6 +42,13 @@ internal static class Program
 
     private static void Notify(RunContext context, string method, object parameters)
     {
+        // Set only by the debug kernel's Evaluate box.
+        if (CodingPad.Kernel.EvaluationOrigin.Active && method is "stream" or "dump")
+        {
+            var tagged = JsonSerializer.SerializeToNode(parameters)!.AsObject();
+            tagged["origin"] = "evaluate";
+            parameters = tagged;
+        }
         lock (Gate)
             if (context.Active) Send(new { jsonrpc = "2.0", method, @params = parameters });
     }

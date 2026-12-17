@@ -2165,6 +2165,26 @@ impl Evaluating {
         .unwrap_or_else(|_| panic!("no {text:?} in the output: {seen:?}"));
     }
 
+    /// The next `stream` or `dump` event whose params contain `text`.
+    async fn written(&mut self, text: &str) -> serde_json::Value {
+        timeout(Duration::from_secs(10), async {
+            while let Some(event) = self.events.recv().await {
+                if let DebugEvent::Kernel {
+                    event: KernelEvent { method, params },
+                } = event
+                {
+                    if (method == "stream" || method == "dump") && params.to_string().contains(text)
+                    {
+                        return params;
+                    }
+                }
+            }
+            panic!("Debug event channel closed before {text:?} was written");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {text:?} was written"))
+    }
+
     async fn error(&self, expression: &str) -> String {
         let result = self.evaluate(expression).await;
         assert_eq!(result["kind"], "error", "{expression}: {result}");
@@ -2545,6 +2565,207 @@ class Counter
     assert_eq!(script.value("c.Bump + 1 + Math.Abs(1)").await, 105);
     assert_eq!(script.value("c.Bump + people.Count(p => true)").await, 107);
     assert_eq!(script.value("c.Calls").await, 104);
+
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_first_slow_evaluation_has_the_whole_time_limit() {
+    if skip_without_netcoredbg("csharp_debug_first_slow_evaluation_has_the_whole_time_limit") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+var c = new Counter();
+Console.WriteLine(c.Calls);
+
+class Counter
+{
+    public int Calls;
+    public int Slow() { Thread.Sleep(4500); Calls++; return 42; }
+}
+"#;
+
+    let script = pause_script("dbg-slow-first", SOURCE, &["Console.WriteLine(c.Calls);"]).await;
+    // Compiling it must not count against the 5s the code may run for.
+    assert_eq!(script.value("c.Slow()").await, 42);
+    assert_eq!(script.value("c.Calls").await, 1);
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_a_slow_compile_runs_nothing() {
+    if skip_without_netcoredbg("csharp_debug_a_slow_compile_runs_nothing") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+var c = new Counter();
+Console.WriteLine(c.Calls);
+
+class Counter
+{
+    public int Calls;
+    public int Bump => ++Calls;
+}
+"#;
+
+    let script = pause_script("dbg-slow-compile", SOURCE, &["Console.WriteLine(c.Calls);"]).await;
+    // `Sum` has many overloads, and each level of lambdas multiplies the work
+    // Roslyn does to choose between them.
+    let mut expression = "c.Bump".to_owned();
+    for level in 0..12 {
+        expression = format!("new[] {{ 1 }}.Sum(x{level} => {expression})");
+    }
+    assert_eq!(
+        script.error(&expression).await,
+        "Compiling the expression took too long and was stopped, so nothing was run."
+    );
+    assert_eq!(script.value("c.Calls").await, 0);
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_evaluation_refuses_only_real_uses_of_frame_locals() {
+    if skip_without_netcoredbg("csharp_debug_evaluation_refuses_only_real_uses_of_frame_locals") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+var work = new Work();
+work.Run();
+
+class Holder
+{
+    public int span = 5;
+    public int x;
+}
+
+class Work
+{
+    static int native = 99;
+
+    public void Run()
+    {
+        var x = 5;
+        var y = 6;
+        var holder = new Holder();
+        System.Span<int> span = stackalloc int[2];
+        nint native = 3;
+        Console.WriteLine(x + y + span.Length + (int)native);
+    }
+}
+"#;
+
+    let script = pause_script(
+        "dbg-names",
+        SOURCE,
+        &["Console.WriteLine(x + y + span.Length + (int)native);"],
+    )
+    .await;
+
+    // The name of a local that can't be read, where it is not that local.
+    assert_eq!(script.value("\"span\"").await, "span");
+    assert_eq!(script.value("holder.span /* native */").await, 5);
+    assert_eq!(
+        script
+            .value("new[] { 1, 2 }.Select(span => span * 10).Sum()")
+            .await,
+        30
+    );
+    assert_eq!(script.value("new Holder { span = 8 }.span").await, 8);
+    // Using one runs nothing, even where a field has the same name.
+    for (expression, name) in [
+        ("span.Length", "span"),
+        ("x + (int)native", "native"),
+        ("native", "native"),
+    ] {
+        let message = script.error(expression).await;
+        assert!(
+            message.starts_with(&format!(
+                "Could not read the local '{name}', so nothing was run."
+            )),
+            "{expression}: {message}"
+        );
+    }
+
+    // A lambda's own local is not the frame's.
+    assert_eq!(
+        script
+            .value("((Func<int>)(() => { var x = 1; x++; return x; }))()")
+            .await,
+        2
+    );
+    assert_eq!(
+        script
+            .value("((Func<int, int>)(y => { y += 1; return y; }))(1)")
+            .await,
+        2
+    );
+    assert_eq!(script.value("new Holder { x = 4 }.x").await, 4);
+    for (expression, name) in [
+        ("x = 1", "x"),
+        ("x++", "x"),
+        ("--y", "y"),
+        ("y += 2", "y"),
+        ("(x, y) = (1, 2)", "x"),
+        ("int.TryParse(\"1\", out x)", "x"),
+        ("((Func<int>)(() => { x = 1; return x; }))()", "x"),
+    ] {
+        assert_eq!(
+            script.error(expression).await,
+            format!("Changing the local variable '{name}' isn't supported while paused."),
+            "{expression}"
+        );
+    }
+    assert_eq!(script.value("x + y").await, 11);
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_labels_what_an_evaluation_writes() {
+    if skip_without_netcoredbg("csharp_debug_labels_what_an_evaluation_writes") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+var number = 1;
+Console.WriteLine("script-" + number);
+Console.WriteLine("after-" + number);
+
+class Counter
+{
+    public static int Spin() { while (true) { } }
+}
+"#;
+
+    let mut script = pause_script(
+        "dbg-origin",
+        SOURCE,
+        &[
+            "Console.WriteLine(\"script-\" + number);",
+            "Console.WriteLine(\"after-\" + number);",
+        ],
+    )
+    .await;
+
+    script.evaluate("Console.WriteLine(\"from-box\")").await;
+    assert_eq!(script.written("from-box").await["origin"], "evaluate");
+    script.evaluate("\"dumped-\".Dump() + number").await;
+    assert_eq!(script.written("dumped-").await["origin"], "evaluate");
+
+    // An aborted evaluation must not leave the label on the script's output.
+    assert_eq!(
+        script.error("Counter.Spin()").await,
+        "The evaluation took too long and was stopped."
+    );
+    // Not `resume`, which would read past the output while waiting for the pause.
+    script
+        .supervisor
+        .debug_continue(script.id, Some(script.pause.thread_id))
+        .await
+        .unwrap();
+    assert!(script.written("script-1").await.get("origin").is_none());
 
     script.supervisor.shutdown().await;
 }

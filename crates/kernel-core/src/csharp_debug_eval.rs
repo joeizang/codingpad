@@ -4,9 +4,10 @@
 //! only reads the frame's locals. Every expression in the Evaluate box is
 //! compiled by Roslyn inside the paused kernel and run once: the frame's locals
 //! are handed to `CodingPad.Kernel.DebugEval` one at a time through netcoredbg
-//! function evaluation, and the result comes back as a dump. netcoredbg never
-//! evaluates the expression itself: it can run part of one before failing, and
-//! it does not know the script's usings.
+//! function evaluation, one more evaluation compiles, another runs what was
+//! compiled, and the result comes back as a dump. netcoredbg never evaluates the
+//! expression itself: it can run part of one before failing, and it does not know
+//! the script's usings.
 
 use crate::dap::DapSession;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -30,6 +31,8 @@ pub(crate) const ENDED_WHILE_EVALUATING: &str =
     "The program ended while evaluating (for example through \
      Environment.Exit or a stack overflow), so the debug session was ended.";
 const TIMED_OUT: &str = "The evaluation took too long and was stopped.";
+const COMPILE_TIMED_OUT: &str = "Compiling the expression took too long and was stopped, so \
+     nothing was run.";
 const CANNOT_RUN: &str = "CodingPad can't run code in this frame, so nothing was evaluated.";
 const CROSS_THREAD: &str = "This expression waits for another thread (a lock, Task.Result or \
      Parallel), which can't run while the debugger is paused.";
@@ -267,7 +270,7 @@ impl<'a> Evaluator<'a> {
         let wanted = identifiers(expression);
         let mut seen = HashSet::new();
         let mut locals = Vec::new();
-        let mut unreadable = Vec::new();
+        let mut this_unreadable = false;
         for row in &rows {
             let name = row["name"].as_str().unwrap_or_default();
             if (name != "this" && !wanted.contains(name)) || !seen.insert(name) {
@@ -278,39 +281,37 @@ impl<'a> Evaluator<'a> {
             if is_null || self.capture(name, type_name).await? {
                 locals.push(json!({ "name": name, "type": type_name, "isNull": is_null }));
             } else {
-                unreadable.push(name);
+                // A name in the text need not be a use of the local. The helper
+                // refuses only if the compiled expression binds to it.
+                locals.push(json!({
+                    "name": name, "type": type_name, "isNull": false, "unreadable": true,
+                }));
+                this_unreadable |= name == "this";
             }
         }
-        // Running without a local the expression names could silently use a
-        // member or type of the same name instead.
-        let missing: Vec<&str> = unreadable
-            .iter()
-            .copied()
-            .filter(|name| wanted.contains(name))
-            .collect();
-        if !missing.is_empty() {
-            return Ok(error(&format!(
-                "{}, so nothing was run.",
-                cannot_read(&missing)
-            )));
-        }
         let call = format!(
-            "{HELPER}.Current.Evaluate({}, {}, {}, {})",
+            "{HELPER}.Current.Compile({}, {}, {}, {})",
             literal(&self.generation.to_string()),
             literal(expression),
             literal(&Value::Array(locals).to_string()),
             literal(&frame),
         );
-        let mut result = self.helper(&call).await?;
-        if result["kind"] == "error" && !unreadable.is_empty() {
-            let message = format!(
-                "{}\n{}.",
-                result["message"].as_str().unwrap_or_default(),
-                cannot_read(&unreadable),
-            );
-            result = error(&message);
-        }
-        Ok(result)
+        let message = match self.reply(&call).await? {
+            Ok(reply) => {
+                let handle = literal(reply["handle"].as_str().unwrap_or_default());
+                return self
+                    .helper(&format!("{HELPER}.Current.Run({handle})"))
+                    .await;
+            }
+            Err(message) if message == TIMED_OUT => COMPILE_TIMED_OUT.into(),
+            Err(message) => message,
+        };
+        // Members written bare need `this`, which the expression does not name.
+        Ok(error(&if this_unreadable {
+            format!("{message}\nCould not read the local 'this'.")
+        } else {
+            message
+        }))
     }
 
     /// Hand one local to the helper. netcoredbg matches argument types exactly,
@@ -375,41 +376,44 @@ impl<'a> Evaluator<'a> {
             .is_ok_and(|body| body["type"] == "int"))
     }
 
-    /// Run a helper member that answers with base64 JSON.
-    async fn helper(&mut self, call: &str) -> Result<Value, String> {
+    /// Run a helper member that answers with base64 JSON. The inner `Err` is why
+    /// it did not succeed, for the user.
+    async fn reply(&mut self, call: &str) -> Result<Result<Value, String>, String> {
         let body =
             match self.run(call).await? {
                 Ok(body) => body,
                 // How netcoredbg rejects an argument type it can't match.
-                Err(message) if bare_code(&message).is_some() => return Ok(error(
+                Err(message) if bare_code(&message).is_some() => return Ok(Err(
                     "The debugger couldn't run this evaluation. If another thread is busy, step \
-                     once and try again.",
+                     once and try again."
+                        .into(),
                 )),
-                Err(message) => return Ok(error(&describe(&message))),
+                Err(message) => return Ok(Err(describe(&message))),
             };
         let reply: Option<Value> = body["result"]
             .as_str()
             .and_then(|text| STANDARD.decode(text.trim_matches('"')).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let Some(mut reply) = reply else {
-            return Ok(error("The expression could not be evaluated."));
-        };
-        let message = reply["message"].as_str().map(str::to_owned);
-        Ok(match (reply["ok"] == true, message) {
-            (true, Some(message)) => json!({ "kind": "message", "message": message }),
-            (true, None) => json!({ "kind": "dump", "node": reply["node"].take() }),
-            (false, message) => error(
-                message
-                    .as_deref()
-                    .unwrap_or("The expression could not be evaluated."),
-            ),
+        Ok(match reply {
+            Some(reply) if reply["ok"] == true => Ok(reply),
+            reply => Err(reply
+                .as_ref()
+                .and_then(|reply| reply["message"].as_str())
+                .unwrap_or("The expression could not be evaluated.")
+                .to_owned()),
         })
     }
-}
 
-fn cannot_read(names: &[&str]) -> String {
-    let names: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
-    format!("Could not read the local {}", names.join(", "))
+    /// Run a helper member that answers with a result to show.
+    async fn helper(&mut self, call: &str) -> Result<Value, String> {
+        Ok(match self.reply(call).await? {
+            Ok(mut reply) => match reply["message"].as_str() {
+                Some(message) => json!({ "kind": "message", "message": message }),
+                None => json!({ "kind": "dump", "node": reply["node"].take() }),
+            },
+            Err(message) => error(&message),
+        })
+    }
 }
 
 /// A type name netcoredbg reports, as netcoredbg can read it back: it doesn't

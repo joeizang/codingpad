@@ -2368,6 +2368,46 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
   expect(within(screen.getByRole("region", { name: "Results" })).getByRole("status")).toHaveTextContent("Finished");
 });
 
+test("Results labels what the Evaluate box wrote", async () => {
+  let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_script") {
+      debugChannel = args?.onEvent as { onmessage: (event: DebugEvent) => void };
+      return await new Promise(() => {});
+    }
+    return undefined;
+  });
+  render(<App />);
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  await waitFor(() => expect(debugChannel).toBeDefined());
+
+  const stream = (text: string, origin?: "evaluate"): DebugEvent => ({
+    kind: "kernel",
+    event: { method: "stream", params: { runId: 1, stream: "stdout", text, origin } },
+  });
+  act(() => {
+    debugChannel?.onmessage(stream("from-script\n"));
+    debugChannel?.onmessage(stream("from-box\n", "evaluate"));
+    debugChannel?.onmessage({
+      kind: "kernel",
+      event: {
+        method: "dump",
+        params: { runId: 1, origin: "evaluate", node: { kind: "string", v: "dumped-by-box" } },
+      },
+    });
+    debugChannel?.onmessage(stream("script-again\n"));
+  });
+
+  const results = screen.getByRole("region", { name: "Results" });
+  await within(results).findByText("script-again");
+  const labelled = within(results).getAllByRole("group", { name: "Evaluate output" });
+  expect(labelled.map((item) => item.textContent)).toEqual([
+    "Evaluate:from-box\n",
+    expect.stringMatching(/^Evaluate:.*dumped-by-box/),
+  ]);
+});
+
 test("missing C# debugger shows a clear message without crashing", async () => {
   invoke.mockImplementation(async (command: string) => {
     if (command === "debug_script") {

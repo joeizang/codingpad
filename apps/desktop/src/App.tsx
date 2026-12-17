@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import {
   ArrowDownToDot,
@@ -60,6 +61,7 @@ import {
   type DumpNode,
   type KernelEvent,
   type Output,
+  type OutputOrigin,
 } from "./protocol";
 import {
   NewScriptMenu,
@@ -343,6 +345,17 @@ function formatElapsed(ms: number): string {
 
 function plural(count: number, word: string): string {
   return `${count} ${word}${count === 1 ? "" : "s"}`;
+}
+
+/** Marks a block in Results that the Evaluate box caused, not the script itself. */
+function ResultItem({ origin, children }: { origin?: OutputOrigin; children: ReactNode }) {
+  if (origin !== "evaluate") return children;
+  return (
+    <div className="evaluate-output" role="group" aria-label="Evaluate output">
+      <span className="evaluate-output-label">Evaluate:</span>
+      {children}
+    </div>
+  );
 }
 
 export default function App() {
@@ -2382,47 +2395,44 @@ export default function App() {
                     : "Run your script with Ctrl+Enter to see printed output and values here."}
                 </div>
               )}
-              {active.output.map((output) =>
-                output.kind === "stream" ? (
-                  <pre
-                    className={`stream ${output.stream}`}
-                    key={`${active.id}:${active.version}:${output.id}`}
-                  >
-                    {output.text}
-                  </pre>
-                ) : (
-                  <div
-                    className="dump"
-                    key={`${active.id}:${active.version}:${output.id}`}
-                  >
-                    <DumpTree
-                      node={output.node}
-                      updates={active.updates}
-                      tablePages={active.tablePages}
-                      onTablePageLoaded={(
-                        handle,
-                        pageOffset,
-                        rows,
-                        total,
-                        totalKnown,
-                      ) =>
-                        recordTablePage(
-                          active.id,
-                          active.version,
+              {active.output.map((output) => (
+                <ResultItem
+                  key={`${active.id}:${active.version}:${output.id}`}
+                  origin={output.origin}
+                >
+                  {output.kind === "stream" ? (
+                    <pre className={`stream ${output.stream}`}>{output.text}</pre>
+                  ) : (
+                    <div className="dump">
+                      <DumpTree
+                        node={output.node}
+                        updates={active.updates}
+                        tablePages={active.tablePages}
+                        onTablePageLoaded={(
                           handle,
                           pageOffset,
                           rows,
                           total,
                           totalKnown,
-                        )
-                      }
-                      expand={expandNode}
-                      exportTable={exportTable}
-                      onOpenLine={openLine}
-                    />
-                  </div>
-                ),
-              )}
+                        ) =>
+                          recordTablePage(
+                            active.id,
+                            active.version,
+                            handle,
+                            pageOffset,
+                            rows,
+                            total,
+                            totalKnown,
+                          )
+                        }
+                        expand={expandNode}
+                        exportTable={exportTable}
+                        onOpenLine={openLine}
+                      />
+                    </div>
+                  )}
+                </ResultItem>
+              ))}
             </div>
           </section>
         </div>

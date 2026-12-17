@@ -74,6 +74,15 @@ test("formats stream output, structured dumps, live updates, tables, and errors"
   );
 });
 
+test("copied text says which output came from the Evaluate box", () => {
+  const output: Output[] = [
+    { id: 0, kind: "stream", stream: "stdout", text: "script\n" },
+    { id: 1, kind: "stream", stream: "stdout", text: "box\n", origin: "evaluate" },
+    { id: 2, kind: "dump", node: { kind: "primitive", v: 1 }, origin: "evaluate" },
+  ];
+  expect(formatResultsText(output, {})).toBe("script\n\nEvaluate: box\n\nEvaluate: 1");
+});
+
 test("formats error dumps with causes and traceback frames", () => {
   const output: Output[] = [
     {

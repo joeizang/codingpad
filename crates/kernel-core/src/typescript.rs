@@ -32,6 +32,7 @@ use tokio::{
 const KERNEL: &str = include_str!("../../../kernels/typescript/kernel.ts");
 const RUN: &str = include_str!("../../../kernels/typescript/run.ts");
 const DUMP: &str = include_str!("../../../kernels/typescript/dump.ts");
+const DUMP_STRING: &str = include_str!("../../../kernels/typescript/dumpString.ts");
 const DATABASE: &str = include_str!("../../../kernels/typescript/database.ts");
 const ERRORS: &str = include_str!("../../../kernels/typescript/errors.ts");
 const RUNTIME: &str = include_str!("../../../runtimes/typescript/codingpad/index.ts");
@@ -48,6 +49,8 @@ pub(crate) fn command(bun: &Path, project: &Project) -> Result<(Command, Arc<Tem
     std::fs::write(files.path().join("runtime.ts"), RUNTIME).map_err(|error| error.to_string())?;
     std::fs::write(files.path().join("run.ts"), RUN).map_err(|error| error.to_string())?;
     std::fs::write(files.path().join("dump.ts"), DUMP).map_err(|error| error.to_string())?;
+    std::fs::write(files.path().join("dumpString.ts"), DUMP_STRING)
+        .map_err(|error| error.to_string())?;
     std::fs::write(files.path().join("database.ts"), DATABASE)
         .map_err(|error| error.to_string())?;
     std::fs::write(files.path().join("errors.ts"), ERRORS).map_err(|error| error.to_string())?;

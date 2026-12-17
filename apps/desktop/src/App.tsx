@@ -165,6 +165,7 @@ type Script = {
     threadId: number | null;
     continuing?: boolean;
     pauseSeq: number;
+    pauseGeneration?: number;
     frames: DebugStackFrame[];
     allFrames: DebugStackFrame[];
     selectedFrameId: number | null;
@@ -890,6 +891,7 @@ export default function App() {
             threadId: event.threadId,
             continuing: false,
             pauseSeq: (item.debug?.pauseSeq ?? 0) + 1,
+            pauseGeneration: event.generation,
             frames,
             allFrames,
             selectedFrameId,
@@ -1046,10 +1048,17 @@ export default function App() {
     return resumeDebug(script, command);
   }
 
-  function selectDebugFrame(scriptId: string, frame: DebugStackFrame) {
-    if (!frame.script) return;
-    update(scriptId, (item) =>
-      item.debug && item.debug.state === "paused"
+  function selectDebugFrame(script: Script, frame: DebugStackFrame) {
+    const pauseGeneration = script.debug?.pauseGeneration;
+    const isCurrentPause = (debug: Script["debug"]): debug is NonNullable<Script["debug"]> =>
+      debug?.state === "paused" &&
+      debug.pauseGeneration === pauseGeneration &&
+      debug.frames.some((candidate) => candidate.id === frame.id);
+
+    const debug = scriptsRef.current.find((item) => item.id === script.id)?.debug;
+    if (!frame.script || !isCurrentPause(debug)) return;
+    update(script.id, (item) =>
+      isCurrentPause(item.debug)
         ? { ...item, debug: { ...item.debug, selectedFrameId: frame.id } }
         : item,
     );
@@ -2233,7 +2242,13 @@ export default function App() {
                   frames={active.debug.frames}
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}
-                  onSelectFrame={(frame) => selectDebugFrame(active.id, frame)}
+                  inspection={
+                    !active.debug.continuing && !active.controlling &&
+                    active.debug.pauseGeneration !== undefined
+                      ? { scriptId: active.id, generation: active.debug.pauseGeneration }
+                      : undefined
+                  }
+                  onSelectFrame={(frame) => selectDebugFrame(active, frame)}
                 />
               )}
             </div>

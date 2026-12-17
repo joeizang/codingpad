@@ -34,6 +34,10 @@ const DAP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const DAP_DISCONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const DAP_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(800);
 const STACK_TRACE_MAX_LEVELS: u32 = 64;
+const MAX_VARIABLE_PAGE: u32 = 100;
+const VARIABLES_UNAVAILABLE: &str = "Variables are not available for this pause.";
+// A delayed request can reach a replacement session for the same script.
+static NEXT_PAUSE_GENERATION: AtomicU64 = AtomicU64::new(1);
 const MAX_JMC_AUTO_STEPS: u32 = 64;
 const JMC_EXTERNAL_PAUSE_NOTE: &str = "Stepped over code outside your script";
 
@@ -114,6 +118,7 @@ pub enum DebugEvent {
     Paused {
         #[serde(rename = "threadId")]
         thread_id: i64,
+        generation: u64,
         line: Option<u32>,
         source: Option<String>,
         reason: String,
@@ -381,6 +386,13 @@ impl DapClient {
         arguments: Option<Value>,
     ) -> Result<Value, String> {
         let rx = self.send_request(command, arguments).await?;
+        Self::wait_for_response(command, rx).await
+    }
+
+    async fn wait_for_response(
+        command: &str,
+        rx: oneshot::Receiver<Result<Value, String>>,
+    ) -> Result<Value, String> {
         match timeout(DAP_REQUEST_TIMEOUT, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(format!("Debug adapter closed while handling '{command}'")),
@@ -399,6 +411,7 @@ impl DapClient {
                 "linesStartAt1": true,
                 "columnsStartAt1": true,
                 "supportsRunInTerminalRequest": false,
+                "supportsVariablePaging": true,
             })),
         )
         .await
@@ -817,8 +830,7 @@ impl BreakpointState {
         if state.jmc.origin.is_some() {
             return Ok(ConditionResume::Interrupted);
         }
-        state.paused_thread = None;
-        state.generation = state.generation.wrapping_add(1);
+        state.invalidate();
         session.client.continue_execution(thread_id).await?;
         Ok(ConditionResume::Resumed)
     }
@@ -877,7 +889,22 @@ impl JmcState {
 struct PauseState {
     paused_thread: Option<i64>,
     generation: u64,
+    script_frames: HashSet<i64>,
+    variable_references: HashSet<i64>,
     jmc: JmcState,
+}
+
+impl PauseState {
+    fn invalidate(&mut self) {
+        self.paused_thread = None;
+        self.generation = NEXT_PAUSE_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.script_frames.clear();
+        self.variable_references.clear();
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.paused_thread.is_some() && self.generation == generation
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1048,34 +1075,35 @@ impl DapSession {
 
     pub(crate) async fn handle_continued(&self) {
         let mut state = self.pause_state.lock().await;
-        state.paused_thread = None;
-        state.generation = state.generation.wrapping_add(1);
+        state.invalidate();
     }
 
     pub(crate) async fn handle_terminated(&self) {
         let mut state = self.pause_state.lock().await;
-        state.paused_thread = None;
+        state.invalidate();
         state.jmc.reset(false);
-        state.generation = state.generation.wrapping_add(1);
     }
 
     async fn record_pause_location(
         &self,
         thread_id: i64,
         frame: &DebugStackFrame,
-        script_depth: usize,
+        script_frames: &[DebugStackFrame],
         paused_in_external: bool,
-    ) {
+    ) -> u64 {
         let mut state = self.pause_state.lock().await;
         state.jmc.reset(false);
         state.jmc.paused_in_external = paused_in_external;
         state.jmc.last_paused_location = Some(PausedLocation {
             line: frame.line,
             column: frame.column,
-            script_depth,
+            script_depth: script_frames.len(),
         });
         state.paused_thread = Some(thread_id);
-        state.generation = state.generation.wrapping_add(1);
+        state
+            .script_frames
+            .extend(script_frames.iter().map(|frame| frame.id));
+        state.generation
     }
 
     /// Resolve a DAP `stopped` event with Just My Code enforcement:
@@ -1111,8 +1139,7 @@ impl DapSession {
     ) -> StoppedOutcome {
         {
             let mut state = self.pause_state.lock().await;
-            state.paused_thread = None;
-            state.generation = state.generation.wrapping_add(1);
+            state.invalidate();
         }
         let stack_body = match self
             .client
@@ -1174,10 +1201,10 @@ impl DapSession {
             let mut state = self.pause_state.lock().await;
             state.jmc.reset(false);
             state.paused_thread = Some(thread_id);
-            state.generation = state.generation.wrapping_add(1);
             return StoppedOutcome::Paused {
                 event: DebugEvent::Paused {
                     thread_id,
+                    generation: state.generation,
                     line: None,
                     source: None,
                     reason,
@@ -1219,16 +1246,17 @@ impl DapSession {
             if let Some(action) = follow_up_action {
                 if self.send_step_action(action, thread_id).await.is_ok() {
                     let mut state = self.pause_state.lock().await;
-                    state.paused_thread = None;
-                    state.generation = state.generation.wrapping_add(1);
+                    state.invalidate();
                     return StoppedOutcome::AutoResumed;
                 }
             }
-            self.record_pause_location(thread_id, top, script_frames.len(), false)
+            let generation = self
+                .record_pause_location(thread_id, top, &script_frames, false)
                 .await;
             return StoppedOutcome::Paused {
                 event: DebugEvent::Paused {
                     thread_id,
+                    generation,
                     line: top.line,
                     source: top.source.clone(),
                     reason,
@@ -1261,15 +1289,16 @@ impl DapSession {
             };
             if can_step_out && self.client.step_out(thread_id).await.is_ok() {
                 let mut state = self.pause_state.lock().await;
-                state.paused_thread = None;
-                state.generation = state.generation.wrapping_add(1);
+                state.invalidate();
                 return StoppedOutcome::AutoResumed;
             }
-            self.record_pause_location(thread_id, &top_script, script_frames.len(), true)
+            let generation = self
+                .record_pause_location(thread_id, &top_script, &script_frames, true)
                 .await;
             return StoppedOutcome::Paused {
                 event: DebugEvent::Paused {
                     thread_id,
+                    generation,
                     line: top_script.line,
                     source: top_script.source,
                     reason,
@@ -1285,8 +1314,7 @@ impl DapSession {
         {
             let mut state = self.pause_state.lock().await;
             state.jmc.reset(false);
-            state.paused_thread = None;
-            state.generation = state.generation.wrapping_add(1);
+            state.invalidate();
         }
         let _ = self.client.continue_execution(thread_id).await;
         StoppedOutcome::AutoResumed
@@ -1382,6 +1410,83 @@ impl DapSession {
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(crate) async fn scopes(
+        &self,
+        generation: u64,
+        frame_id: i64,
+    ) -> Result<Vec<Value>, String> {
+        self.inspect_pause(
+            generation,
+            "scopes",
+            json!({ "frameId": frame_id }),
+            |state| state.script_frames.contains(&frame_id),
+        )
+        .await
+    }
+
+    pub(crate) async fn variables(
+        &self,
+        generation: u64,
+        reference: i64,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<Value>, String> {
+        if !(1..=MAX_VARIABLE_PAGE).contains(&count) {
+            return Err(format!(
+                "Request between 1 and {MAX_VARIABLE_PAGE} variables at a time."
+            ));
+        }
+        self.inspect_pause(
+            generation,
+            "variables",
+            json!({ "variablesReference": reference, "start": start, "count": count }),
+            |state| state.variable_references.contains(&reference),
+        )
+        .await
+    }
+
+    async fn inspect_pause(
+        &self,
+        generation: u64,
+        command: &str,
+        arguments: Value,
+        is_allowed: impl FnOnce(&PauseState) -> bool,
+    ) -> Result<Vec<Value>, String> {
+        let count = arguments["count"].as_u64();
+        let response = {
+            // Enqueue under the same lock that accepts a resume, so a request
+            // for this pause cannot be written behind that resume command.
+            let state = self.pause_state.lock().await;
+            if !state.is_current(generation) || !is_allowed(&state) {
+                return Err(VARIABLES_UNAVAILABLE.into());
+            }
+            self.client.send_request(command, Some(arguments)).await?
+        };
+        // Stepping and the DAP event loop can proceed while the adapter replies.
+        let result = DapClient::wait_for_response(command, response).await;
+        let mut state = self.pause_state.lock().await;
+        if !state.is_current(generation) {
+            return Err(VARIABLES_UNAVAILABLE.into());
+        }
+        let mut body = result?;
+        let Some(Value::Array(rows)) = body.get_mut(command).map(Value::take) else {
+            return Err(format!(
+                "Invalid '{command}' response from the debug adapter."
+            ));
+        };
+        if count.is_some_and(|count| rows.len() as u64 > count) {
+            return Err("The debug adapter did not return a bounded page of variables.".into());
+        }
+        state
+            .variable_references
+            .extend(rows.iter().filter_map(|row| {
+                row["variablesReference"]
+                    .as_i64()
+                    .filter(|reference| *reference > 0)
+            }));
+        Ok(rows)
     }
 
     pub(crate) async fn clear_breakpoints(&self) -> Result<Value, String> {
@@ -2059,6 +2164,81 @@ mod tests {
         assert_eq!(step_ops, vec!["stepIn", "stepOut", "stepIn"]);
     }
 
+    #[tokio::test]
+    async fn inspection_rejects_requests_and_replies_while_a_step_resumes_the_pause() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let (client, _events) = DapClient::from_streams(client_read, client_write, None);
+        let generation = NEXT_PAUSE_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let session = DapSession {
+            client,
+            source_path: "/work/script.cs".into(),
+            format_script_frame_name: None,
+            pause_state: Mutex::new(PauseState {
+                paused_thread: Some(1),
+                generation,
+                script_frames: HashSet::from([2]),
+                variable_references: HashSet::from([3]),
+                ..PauseState::default()
+            }),
+        };
+        let (expand_seen, begin_step) = oneshot::channel();
+        let adapter = async {
+            let mut reader = BufReader::new(server_read);
+            let expand = read_dap_message(&mut reader).await.unwrap().unwrap();
+            assert_eq!(expand["command"], "variables");
+            assert_eq!(
+                expand["arguments"],
+                json!({
+                    "variablesReference": 3, "start": 100, "count": 5,
+                })
+            );
+
+            expand_seen.send(()).unwrap();
+            let step = read_dap_message(&mut reader).await.unwrap().unwrap();
+            assert_eq!(step["command"], "next");
+            assert_eq!(
+                session.scopes(generation, 2).await.unwrap_err(),
+                VARIABLES_UNAVAILABLE,
+            );
+            for (request, body) in [
+                (
+                    expand,
+                    json!({"variables": [{"name": "[100]", "value": "1", "variablesReference": 0}]}),
+                ),
+                (step, json!({})),
+            ] {
+                write_dap_message(
+                    &mut server_write,
+                    &json!({
+                        "type": "response",
+                        "request_seq": request["seq"],
+                        "command": request["command"],
+                        "success": true,
+                        "body": body,
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let (expansion, step, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                session.variables(generation, 3, 100, 5),
+                async {
+                    begin_step.await.unwrap();
+                    session.step(StepAction::Over, None).await
+                },
+                adapter,
+            )
+        })
+        .await
+        .expect("step should proceed with an inspection request pending");
+        step.unwrap();
+        assert_eq!(expansion.unwrap_err(), VARIABLES_UNAVAILABLE);
+    }
+
     /// Helper that handles the standard DAP handshake (`initialize`, `launch`,
     /// `setBreakpoints`, `configurationDone`) in mock-adapter unit tests.
     async fn handle_mock_handshake_command<W: AsyncWrite + Unpin>(
@@ -2568,6 +2748,7 @@ mod tests {
                         reason,
                         frames,
                         all_frames,
+                        ..
                     },
                 note,
             } => {

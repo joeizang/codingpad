@@ -1681,6 +1681,7 @@ impl Supervisor {
         }
         .await;
 
+        session.handle_terminated().await;
         drop(dap_events);
         if stopped || run_outcome.is_err() {
             drop(tcp_write);
@@ -1768,6 +1769,34 @@ impl Supervisor {
         active.breakpoints.update(breakpoints).await
     }
 
+    /// Read the scopes of a script frame in the current pause.
+    pub async fn debug_scopes(
+        &self,
+        script_id: &str,
+        generation: u64,
+        frame_id: i64,
+    ) -> Result<Vec<Value>, String> {
+        self.active_debug_session(script_id)
+            .await?
+            .scopes(generation, frame_id)
+            .await
+    }
+
+    /// Read one bounded page from a scope or variable in the current pause.
+    pub async fn debug_variables(
+        &self,
+        script_id: &str,
+        generation: u64,
+        reference: i64,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<Value>, String> {
+        self.active_debug_session(script_id)
+            .await?
+            .variables(generation, reference, start, count)
+            .await
+    }
+
     /// Forward an arbitrary DAP request to the active debug adapter for `script_id`.
     pub async fn debug_dap_request(
         &self,
@@ -1776,6 +1805,9 @@ impl Supervisor {
         arguments: Option<Value>,
     ) -> Result<Value, String> {
         let session = self.active_debug_session(script_id).await?;
+        if matches!(command, "scopes" | "variables") {
+            return Err("Use the pause-scoped debug inspection commands.".into());
+        }
         session.request(command, arguments).await
     }
 

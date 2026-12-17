@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Bug, Eye, EyeOff, Layers } from "lucide-react";
+import { Bug, Braces, Eye, EyeOff, Layers } from "lucide-react";
+import { DebugVariables, type VariableInspection } from "./DebugVariables";
 import type { DebugStackFrame } from "./protocol";
 
 export type DebugSidePanelProps = {
@@ -8,6 +9,7 @@ export type DebugSidePanelProps = {
   frames: DebugStackFrame[];
   allFrames: DebugStackFrame[];
   selectedFrameId: number | null;
+  inspection?: Omit<VariableInspection, "frameId">;
   onSelectFrame: (frame: DebugStackFrame) => void;
 };
 
@@ -30,6 +32,7 @@ export function DebugSidePanel({
   frames,
   allFrames,
   selectedFrameId,
+  inspection,
   onSelectFrame,
 }: DebugSidePanelProps) {
   const [showExternal, setShowExternal] = useState(false);
@@ -37,6 +40,10 @@ export function DebugSidePanel({
   const externalCount = Math.max(0, allFrames.length - frames.length);
   const visibleFrames = showExternal && allFrames.length > 0 ? allFrames : frames;
   const topScriptFrameId = frames[0]?.id ?? null;
+  const frameId = selectedFrameId ?? topScriptFrameId;
+  const inspect = state === "paused" && inspection && frameId !== null &&
+    frames.some((frame) => frame.script && frame.id === frameId);
+
 
   const statusLabel =
     state === "paused"
@@ -61,7 +68,25 @@ export function DebugSidePanel({
         </span>
       </div>
       <div className="debug-panel-sections">
-        {/* Room reserved for Variables (#180) and Evaluate (#181) sections. */}
+        <section className="debug-section debug-variables" aria-label="Variables">
+          <div className="debug-section-header">
+            <h3 className="debug-section-title">
+              <Braces size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>Variables</span>
+            </h3>
+          </div>
+          <div className="debug-section-body">
+            {inspect ? (
+              <DebugVariables
+                key={JSON.stringify([inspection.scriptId, inspection.generation, frameId])}
+                {...inspection}
+                frameId={frameId}
+              />
+            ) : (
+              <p className="debug-empty">Variables not available.</p>
+            )}
+          </div>
+        </section>
         <section className="debug-section debug-call-stack" aria-label="Call stack">
           <div className="debug-section-header">
             <h3 className="debug-section-title">

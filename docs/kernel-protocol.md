@@ -449,6 +449,37 @@ for display) and `allFrames` (the full call stack including external .NET,
 package, runtime, and kernel frames, each with `id`, `name`, `line`, `column`,
 `source`, and `script`).
 
+For Variables (M9.3), `Paused` also carries a `generation` identifying that
+pause, unique across debug runs in the host. The desktop sends
+`debug_scopes({scriptId, generation, frameId})` for the selected script frame
+and receives the DAP `scopes` array. It sends
+`debug_variables({scriptId, generation, reference, start, count})` for a scope
+or expandable value and receives the DAP `variables` array. References must
+come from responses in that pause. These commands reject external frames and
+check the generation both when queuing requests and after each adapter reply.
+While a step or Continue is in progress, inspection reports that variables
+are unavailable. A new pause or frame selection loads that frame's scopes
+and discards the previous tree and any pending replies.
+
+The adapter request uses `variablesReference`, a zero-based `start`, and a
+positive `count` of at most 100. netcoredbg 3.2.0 honors unfiltered paging and
+reports array elements as `namedVariables`. The Variables view groups large
+collections into lazy ranges and shows their logical totals where known. A
+100,000-item collection has 1,000-item groups containing 100-item pages, and
+only opening a page requests its entries. For `List<T>`, the view uses `_size`
+and `_items` to page the backing array up to the list's logical size when both
+members are usable, and an empty list shows no members. Otherwise it pages the
+adapter's members. Dictionary, HashSet and LINQ iterator views show the
+adapter's CLR members, with the same bounded paging for arrays such as a
+Dictionary's `_entries`.
+
+A DAP value of `null` is a leaf even when the adapter supplies a reference.
+String previews use the dump tree's 10,000-character cap and truncation marker.
+When showing CLR members, the view keeps `Static members` collapsed until
+expanded, hides compiler-generated names and indexers that return
+`TargetParameterCountException`, and displays captures exposed under their
+source names.
+
 Directives are parsed before restore/compile, using a shared model intended for
 M2.4's shadow project. Invalid directives send line-based `diagnostics` and an
 error node without executing source. NuGet restore uses the bundled client

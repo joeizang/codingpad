@@ -995,6 +995,7 @@ async fn csharp_debug_reservation_clears_on_drop_and_stop_during_preparation() {
 
 struct PausedSnapshot {
     thread_id: i64,
+    generation: u64,
     line: Option<u32>,
     source: Option<String>,
     reason: String,
@@ -1020,6 +1021,7 @@ async fn next_pause(
                 }
                 DebugEvent::Paused {
                     thread_id,
+                    generation,
                     line,
                     source,
                     reason,
@@ -1028,6 +1030,7 @@ async fn next_pause(
                 } => {
                     return PausedSnapshot {
                         thread_id,
+                        generation,
                         line,
                         source,
                         reason,
@@ -1814,4 +1817,218 @@ async fn csharp_debug_preserves_valid_condition_on_the_failed_breakpoints_line()
     supervisor.shutdown().await;
     let (result, ()) = outcome.expect("Same-line conditional breakpoint run timed out");
     assert!(result.unwrap().ok);
+}
+
+#[tokio::test]
+async fn csharp_debug_inspects_script_frames_and_pages_large_lists() {
+    if skip_without_netcoredbg("csharp_debug_inspects_script_frames_and_pages_large_lists") {
+        return;
+    }
+
+    const SCRIPT_ID: &str = "dbg-variables";
+    const SOURCE: &str = r#"
+Outer().Dump();
+
+static int Outer()
+{
+    var outerValue = 41;
+    return Inner() + outerValue;
+
+    static int Inner()
+    {
+        var value = 7;
+        var message = "hello";
+        var nested = new OuterObject { Inner = new InnerObject { Items = new() { 2, 4, 6 } } };
+        var big = System.Linq.Enumerable.Range(0, 100_000).ToList();
+        value += 5;
+        value *= 2;
+        return value + message.Length + nested.Inner.Items.Count + big.Count;
+    }
+}
+
+class OuterObject { public InnerObject Inner = new(); }
+class InnerObject { public System.Collections.Generic.List<int> Items = new(); }
+"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("variables.cs");
+    std::fs::write(&path, SOURCE).unwrap();
+    let line = |text: &str| SOURCE.lines().position(|line| line.trim() == text).unwrap() as u32 + 1;
+    let first_line = line("value += 5;");
+    let step_line = line("value *= 2;");
+    let last_line = line("return value + message.Length + nested.Inner.Items.Count + big.Count;");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let supervisor = Arc::new(Supervisor::default());
+    let run_sup = Arc::clone(&supervisor);
+    let run = tokio::spawn(async move {
+        run_sup
+            .debug_language_at_with_data(
+                SCRIPT_ID,
+                SOURCE,
+                Language::Csharp,
+                path.to_str(),
+                &[first_line, last_line],
+                None,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .await
+    });
+
+    fn named<'a>(rows: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
+        rows.iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("No variable {name} in {rows:?}"))
+    }
+
+    async fn children(
+        sup: &Supervisor,
+        generation: u64,
+        parent: &serde_json::Value,
+        start: u32,
+        count: u32,
+    ) -> Vec<serde_json::Value> {
+        sup.debug_variables(
+            SCRIPT_ID,
+            generation,
+            parent["variablesReference"].as_i64().unwrap(),
+            start,
+            count,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn locals(
+        sup: &Supervisor,
+        pause: &PausedSnapshot,
+        frame: usize,
+    ) -> Vec<serde_json::Value> {
+        let scopes = sup
+            .debug_scopes(SCRIPT_ID, pause.generation, pause.frames[frame].id)
+            .await
+            .unwrap();
+        children(sup, pause.generation, named(&scopes, "Locals"), 0, 100).await
+    }
+
+    let inspection_sup = Arc::clone(&supervisor);
+    let inspection = tokio::spawn(async move {
+        let sup = &inspection_sup;
+        let mut dumps = Vec::new();
+        let mut raw_stops = 0;
+        let paused = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+        assert_eq!(paused.line, Some(first_line));
+        let generation = paused.generation;
+        let current = locals(sup, &paused, 0).await;
+        assert_eq!(named(&current, "value")["value"], "7");
+        assert_eq!(named(&current, "message")["value"], "\"hello\"");
+
+        let nested = children(sup, generation, named(&current, "nested"), 0, 100).await;
+        let inner = children(sup, generation, named(&nested, "Inner"), 0, 100).await;
+        assert!(
+            named(&inner, "Items")["variablesReference"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+
+        let t0 = std::time::Instant::now();
+        let list = children(sup, generation, named(&current, "big"), 0, 100).await;
+        let list_elapsed = t0.elapsed();
+        assert_eq!(named(&list, "_size")["value"], "100000");
+        let backing = named(&list, "_items");
+        assert_eq!(backing["namedVariables"], 100_000);
+        assert!(backing.get("indexedVariables").is_none());
+        let t0 = std::time::Instant::now();
+        let first = children(sup, generation, backing, 0, 100).await;
+        let first_elapsed = t0.elapsed();
+        let t0 = std::time::Instant::now();
+        let last = children(sup, generation, backing, 99_900, 100).await;
+        let last_elapsed = t0.elapsed();
+        assert_eq!(first.len(), 100);
+        assert_eq!(first[0]["name"], "[0]");
+        assert_eq!(first[99]["value"], "99");
+        assert_eq!(last.len(), 100);
+        assert_eq!(last[0]["name"], "[99900]");
+        assert_eq!(last[99]["value"], "99999");
+        eprintln!(
+            "netcoredbg 100,000-item List<int>: {} members in {:.2?}; first 100 in {:.2?}; last 100 in {:.2?}",
+            list.len(), list_elapsed, first_elapsed, last_elapsed,
+        );
+        assert!(sup
+            .debug_variables(
+                SCRIPT_ID,
+                generation,
+                backing["variablesReference"].as_i64().unwrap(),
+                0,
+                100_000
+            )
+            .await
+            .is_err());
+
+        assert_eq!(
+            named(&locals(sup, &paused, 1).await, "outerValue")["value"],
+            "41"
+        );
+        let external = paused
+            .all_frames
+            .iter()
+            .find(|frame| !frame.script)
+            .unwrap();
+        assert!(sup
+            .debug_scopes(SCRIPT_ID, generation, external.id)
+            .await
+            .is_err());
+
+        sup.debug_step_over(SCRIPT_ID, Some(paused.thread_id))
+            .await
+            .unwrap();
+        let stepped = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+        assert_eq!(stepped.line, Some(step_line));
+        assert_ne!(stepped.generation, generation);
+        assert!(sup
+            .debug_scopes(SCRIPT_ID, generation, paused.frames[0].id)
+            .await
+            .is_err());
+        assert!(sup
+            .debug_variables(
+                SCRIPT_ID,
+                generation,
+                backing["variablesReference"].as_i64().unwrap(),
+                0,
+                100
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            named(&locals(sup, &stepped, 0).await, "value")["value"],
+            "12"
+        );
+
+        sup.debug_continue(SCRIPT_ID, Some(stepped.thread_id))
+            .await
+            .unwrap();
+        let continued = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+        assert_eq!(continued.line, Some(last_line));
+        assert_eq!(
+            named(&locals(sup, &continued, 0).await, "value")["value"],
+            "24"
+        );
+        sup.debug_continue(SCRIPT_ID, Some(continued.thread_id))
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_secs(30), run)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .ok
+        );
+    });
+
+    let result = inspection.await;
+    supervisor.shutdown().await;
+    result.unwrap();
 }

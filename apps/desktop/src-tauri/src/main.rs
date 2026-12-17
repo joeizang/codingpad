@@ -431,6 +431,32 @@ async fn debug_set_breakpoints(
 }
 
 #[tauri::command]
+async fn debug_scopes(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    generation: u64,
+    frame_id: i64,
+) -> Result<Vec<serde_json::Value>, String> {
+    supervisor
+        .debug_scopes(&script_id, generation, frame_id)
+        .await
+}
+
+#[tauri::command]
+async fn debug_variables(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    generation: u64,
+    reference: i64,
+    start: u32,
+    count: u32,
+) -> Result<Vec<serde_json::Value>, String> {
+    supervisor
+        .debug_variables(&script_id, generation, reference, start, count)
+        .await
+}
+
+#[tauri::command]
 async fn debug_dap_request(
     supervisor: State<'_, Supervisor>,
     script_id: String,
@@ -834,6 +860,8 @@ fn main() {
             debug_step_into,
             debug_step_out,
             debug_set_breakpoints,
+            debug_scopes,
+            debug_variables,
             debug_dap_request,
             stop_script,
             reset_script,

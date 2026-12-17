@@ -689,6 +689,7 @@ pub struct Supervisor {
     dotnet: Option<PathBuf>,
     bun: Option<PathBuf>,
     data_dir: Option<PathBuf>,
+    resource_dir: Option<PathBuf>,
     kernels: Mutex<HashMap<String, SharedSlot>>,
     debug_sessions: Arc<StdMutex<HashMap<String, Arc<ActiveDebug>>>>,
     shadow_projects: Arc<shadow::ShadowProjects>,
@@ -747,6 +748,7 @@ impl Supervisor {
             dotnet: None,
             bun: None,
             data_dir: None,
+            resource_dir: None,
             kernels: Mutex::new(HashMap::new()),
             debug_sessions: Arc::default(),
             shadow_projects: Arc::default(),
@@ -767,6 +769,7 @@ impl Supervisor {
             dotnet: Some(dotnet),
             bun: None,
             data_dir: None,
+            resource_dir: None,
             kernels: Mutex::new(HashMap::new()),
             debug_sessions: Arc::default(),
             shadow_projects: Arc::default(),
@@ -817,6 +820,12 @@ impl Supervisor {
             secrets: Some(secrets),
             ..Self::with_data_dir(data_dir)
         }
+    }
+
+    /// Look for installed tools in the desktop application's bundle.
+    pub fn with_resource_dir(mut self, resource_dir: Option<PathBuf>) -> Self {
+        self.resource_dir = resource_dir;
+        self
     }
 
     /// Keep Rust values for this host session when script IDs are temporary.
@@ -1338,7 +1347,10 @@ impl Supervisor {
         if language != Language::Csharp {
             return Err("Debugging is currently available for C# scripts.".into());
         }
-        let adapter = csharp::resolve_csharp_debug_adapter(self.data_dir.as_deref())?;
+        let adapter = csharp::resolve_csharp_debug_adapter_with_resources(
+            self.data_dir.as_deref(),
+            self.resource_dir.as_deref(),
+        )?;
 
         let active = Arc::new(ActiveDebug::new(breakpoints));
         let done = Arc::clone(&active.done).lock_owned().await;

@@ -2,6 +2,7 @@ import { act, render, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import type * as monaco from "monaco-editor/editor/editor.api.js";
 import CodeEditor from "./CodeEditor";
+import { MEMBER_HINT } from "./DebugHover";
 // @ts-expect-error Monaco's internal filter has no public type declarations.
 import { fuzzyScore } from "monaco-editor/base/common/filters.js";
 
@@ -359,7 +360,7 @@ test("while paused, a name with a value replaces the language server's hover", a
     if (command === "debug_evaluate") {
       return args.expression === "total"
         ? { kind: "value", type: "int", value: "3", variablesReference: 0 }
-        : { kind: "error", message: `The name '${args.expression}' does not exist in the current context` };
+        : null;
     }
     if (command === "request_language_server") return { contents: "type docs" };
   });
@@ -369,7 +370,7 @@ test("while paused, a name with a value replaces the language server's hover", a
     <CodeEditor id="paused" language="csharp" source="" inspection={inspection}
       onChange={vi.fn()} onRun={vi.fn()} onDiagnostics={diagnostics} />,
   );
-  const source = "total Guid";
+  const source = "total Guid x.total";
   const model = {
     getVersionId: () => 1,
     getValue: () => source,
@@ -385,6 +386,11 @@ test("while paused, a name with a value replaces the language server's hover", a
 
   expect(await hover(1)).toBeNull();
   expect(await hover(7)).toEqual({ contents: [{ value: "type docs" }] });
+  // A member named like the local keeps its documentation, with the hint.
+  expect(await hover(14)).toEqual({
+    contents: [{ value: "type docs" }, { value: MEMBER_HINT }],
+  });
+  expect(invoke.mock.calls.filter(([command]) => command === "debug_evaluate")).toHaveLength(2);
 });
 
 test.each([

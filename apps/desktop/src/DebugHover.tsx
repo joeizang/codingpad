@@ -10,7 +10,11 @@ const OPEN_DELAY = 300;
 const CLOSE_DELAY = 300;
 const HEIGHT = 320;
 
-/** The value of a name in the paused frame, or null when there is nothing to show. */
+/** Shown with the language server's hover: a member's value would take running code. */
+export const MEMBER_HINT =
+  "Hovering doesn't run code, so member values aren't shown. Use the Evaluate box.";
+
+/** The value of a local in the paused frame, or null when there is nothing to show. */
 export type DebugLookup = (expression: string) => Promise<DebugEvaluation | null>;
 
 export function createDebugLookup(inspection: VariableInspection): DebugLookup {
@@ -19,19 +23,11 @@ export function createDebugLookup(inspection: VariableInspection): DebugLookup {
   return (expression) => {
     let reply = recent.get(expression);
     if (!reply) {
-      reply = invoke<DebugEvaluation>("debug_evaluate", {
+      reply = invoke<DebugEvaluation | null>("debug_evaluate", {
         ...inspection,
         expression,
         hover: true,
-      }).then(
-        // Types, namespaces and the like are not values: stay quiet about them.
-        (result) =>
-          result.kind === "message" ||
-          (result.kind === "error" && /^(CS\d{4}|The name )/.test(result.message))
-            ? null
-            : result,
-        (reason): DebugEvaluation => ({ kind: "error", message: String(reason) }),
-      );
+      }).catch((reason): DebugEvaluation => ({ kind: "error", message: String(reason) }));
       recent.set(expression, reply);
       window.setTimeout(() => recent.delete(expression), 2000);
     }
@@ -88,7 +84,8 @@ export function DebugHover({
         position && model && event.target.type === monaco.editor.MouseTargetType.CONTENT_TEXT
           ? debugExpressionAt(model.getValue(), model.getOffsetAt(position))
           : null;
-      if (!position || !found) {
+      // A member has no value here: the language server's hover says why.
+      if (!position || !found || found.member) {
         leave();
         return;
       }

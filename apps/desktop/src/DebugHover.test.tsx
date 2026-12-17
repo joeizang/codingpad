@@ -56,14 +56,17 @@ test("resting on a name shows its value until Escape", async () => {
   invoke.mockResolvedValue(value("3"));
   const { point } = mount();
 
+  // A member is never looked up, not even as a local of the same name.
   point("Count");
+  await wait();
   expect(invoke).not.toHaveBeenCalled();
+  point("people");
   await wait();
 
   expect(invoke).toHaveBeenCalledWith("debug_evaluate", {
-    ...PAUSE, expression: "people.Count", hover: true,
+    ...PAUSE, expression: "people", hover: true,
   });
-  expect(screen.getByRole("tooltip")).toHaveTextContent("people.Count3");
+  expect(screen.getByRole("tooltip")).toHaveTextContent("people3");
   fireEvent.keyDown(window, { key: "Escape" });
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 });
@@ -98,16 +101,20 @@ test("a reply for a name the pointer has left is discarded", async () => {
   expect(screen.getByRole("tooltip")).toHaveTextContent("extra5");
 });
 
-test.each([
-  ["The name 'total' does not exist in the current context", false],
-  ["CS0103: The name 'total' does not exist", false],
-  ["The evaluation took longer than 5 seconds and was stopped.", true],
-])("hover shows the error %j: %j", async (message, shown) => {
-  invoke.mockResolvedValue({ kind: "error", message });
+test("a name that is not a local shows nothing", async () => {
+  invoke.mockResolvedValue(null);
   const { point } = mount();
   point("total");
   await wait();
-  expect(screen.queryByRole("alert") !== null).toBe(shown);
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+});
+
+test("a failed lookup says why", async () => {
+  invoke.mockRejectedValue("The debugger has moved on.");
+  const { point } = mount();
+  point("total");
+  await wait();
+  expect(screen.getByRole("alert")).toHaveTextContent("The debugger has moved on.");
 });
 
 test("a new pause removes the popover and its listeners", async () => {

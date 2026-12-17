@@ -487,11 +487,12 @@ debug run retries it.
 ### Hover and Evaluate (M9.4)
 
 The desktop sends `debug_evaluate({scriptId, generation, frameId, expression,
-hover})` for the selected script frame. The reply is one of:
+hover})` for the selected script frame. The reply is null, when a hover has
+nothing to show, or one of:
 
 | `kind` | Fields | Meaning |
 |---|---|---|
-| `value` | `value`, `type`, `variablesReference`, `namedVariables`, `indexedVariables`, `exception?` | netcoredbg evaluated it. It expands through `debug_variables`, like the Variables view. |
+| `value` | `value`, `type`, `variablesReference`, `namedVariables`, `indexedVariables`, `exception?` | A netcoredbg value. It expands through `debug_variables`, like the Variables view. |
 | `dump` | `node` | The Roslyn helper evaluated it. `node` is a dump node with the usual budgets. |
 | `message` | `message` | It ran and returned no value. |
 | `error` | `message` | It could not be compiled or run. The session continues. |
@@ -501,17 +502,30 @@ frame has gone, or the session has had to end. Lazy members and further pages of
 a `dump` result use `debug_evaluate_expand({scriptId, generation, frameId,
 handle, cursor, limit})`, with `limit` from 1 to 100. Handles last for one pause.
 
-**Routing.** The host asks netcoredbg first (DAP `evaluate`, context `hover` or
-`watch`). Hover and the Evaluate box fall back to the Roslyn helper only when
-netcoredbg could not handle the expression: a `NotImplementedException` (lambdas,
-conditionals, casts, object creation, interpolation and more), `0x80004001`,
-`0x80004005` or `0x80070057` (usually an overload it cannot match), or an
-unresolved dotted name such as `people.Cont` or `Math.PI`. An unknown bare name,
-a syntax error or a runtime error such as division by zero stays a plain error.
-netcoredbg rejects unsupported syntax before running anything; an expression that
-it fails on part-way can run the calls before the failure a second time. Hover
-sends only names and member chains, so its fallback serves cases such as
-`Math.PI`.
+**Hover runs no code.** netcoredbg runs property getters even for a DAP
+`evaluate` with context `hover`, so hover sends none and never uses the Roslyn
+helper. With `hover`, `expression` is one name. The host reads the rows of the
+frame's `Locals` scope and replies with the local, parameter or `this` of that
+name. Anything else, including `a.b`, is null. A hovered value has no
+`exception`. Expanding it is a `debug_variables` request, the same as in the
+Variables view, and expanding an object runs its getters.
+
+**Evaluate routing.** The host asks netcoredbg first (DAP `evaluate`, context
+`watch`). It falls back to the Roslyn helper only when nothing can have run:
+netcoredbg compiles the whole expression before running any of it, and answers
+`NetCoreDbg.Evaluation+SyntaxKindNotImplementedException: ...` for syntax it
+cannot compile (lambdas, conditionals, casts, object creation, interpolation and
+more). Every other failure is a plain error and the expression is not run again.
+
+- `0x80004001`, `0x80004005` and `0x80070057` can follow part of an expression
+  running (`c.Take(c.Bump)` runs the getter, then fails), for example on an
+  overload netcoredbg cannot match or a static call without its namespace, such
+  as `Math.Abs(-1)` or `int.Parse("4")`. The message suggests full type names, or
+  `(object)(...)`: netcoredbg cannot compile a cast, so Roslyn runs it. A cast
+  cannot wrap a `void` call.
+- "The name '...' does not exist" is a plain error, dotted or not. netcoredbg
+  gives it for typos, and also for members it cannot resolve, such as `Math.PI`
+  or `DateTime.Now`.
 
 netcoredbg reports a thrown exception as an ordinary result. When a result's type
 name ends in `Exception`, the host reads its `Message` into `exception`, so a
@@ -534,6 +548,9 @@ without boxing or upcasts, so the host hands over locals one at a time:
    expression against the script's assembly and usings, with the captured values
    as typed locals, and returns base64 JSON holding the dump.
 
+When the script ends, the helper drops the captured values, its dump handles and
+any `Box<T>.Value` that a stopped evaluation left filled.
+
 Expressions can use the script's types, including internal and private members,
 and members of `this` with or without `this.`. They cannot use `await`, and they
 cannot assign to a local, because locals are copies. Other side effects, such as
@@ -545,15 +562,18 @@ pay for Roslyn's start-up.
 
 **Limits and failures.**
 
-- netcoredbg runs an evaluation with the other threads suspended and aborts it
-  after 5 seconds. The first abort returns an error message and the session
-  continues; hovering over members is then off, so that moving the mouse cannot
-  end the session.
-- netcoredbg 3.2.0 hangs on a second abort, and cannot abort some blocked calls
-  (`Thread.Sleep(-1)`, an unset wait handle). The host then ends the debug session
-  and says why in the run output.
-- An evaluation that ends the process (`Environment.Exit`, a stack overflow,
-  which also crashes netcoredbg) ends the session with its own message.
+- netcoredbg runs a function evaluation with the other threads suspended and
+  aborts it after 5 seconds. What it says afterwards cannot be trusted (a looping
+  getter "does not exist"), so the host goes by time: a reply that netcoredbg
+  spent 5 seconds or more on was aborted. Time queued behind another request does
+  not count. The reply is then "The evaluation took too long and was stopped.",
+  and nothing is retried. A page of variables still arrives, with `<error>` for
+  the getter, and counts when it has such a row.
+- A second abort in a session ends it and says why in the run output.
+  netcoredbg 3.2.0 hangs on one. The same happens when netcoredbg cannot abort a
+  blocked call (`Thread.Sleep(-1)`, an unset wait handle).
+- An evaluation that ends the process (`System.Environment.Exit`, a stack
+  overflow, which also crashes netcoredbg) ends the session with its own message.
 - An expression that needs another thread (a contended lock, `Task.Result`,
   `Parallel`) returns an error.
 - While another thread allocates in a tight loop, netcoredbg can reject object
@@ -561,12 +581,15 @@ pay for Roslyn's start-up.
 - netcoredbg cancels a running evaluation when a resume command arrives, so
   Continue and Step wait for it to finish. Stop does not wait.
 
-**In the app.** Resting the pointer on a name or member chain while paused shows
-its value in a popover. Calls, keywords, comments, literals and names that are
-not values are ignored, and the language server's hover shows for those. The
-Evaluate box sits in the debug side panel. A result belongs to the pause and
-frame it was asked in; replies for an earlier one are discarded. Step and
-Continue keys do nothing while the box has focus.
+**In the app.** Resting the pointer on a local, parameter or `this` while paused
+shows its value in a popover. A list or array shows its items at once; other
+values expand on a click. A member (`a.b`, or a name set in an object
+initializer) shows no value: the language server's hover appears with a line
+pointing to the Evaluate box. Calls, keywords, comments, literals and other names
+get the language server's hover alone. The Evaluate box sits in the debug side
+panel. A result belongs to the pause and frame it was asked in; replies for an
+earlier one are discarded. Step and Continue keys do nothing while the box has
+focus.
 
 Directives are parsed before restore/compile, using a shared model intended for
 M2.4's shadow project. Invalid directives send line-based `diagnostics` and an

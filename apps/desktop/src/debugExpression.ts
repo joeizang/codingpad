@@ -1,5 +1,10 @@
-/** The name or member chain to evaluate when the pointer rests on C# source. */
-export type HoverExpression = { text: string; start: number };
+/** The name under the pointer on C# source. */
+export type HoverExpression = {
+  text: string;
+  start: number;
+  /** It names a member of something (`a.b`), so no local of that name is it. */
+  member: boolean;
+};
 
 const IDENTIFIER = /[\p{L}\p{N}\p{M}\p{Pc}@]/u;
 // Reserved words only: `when`, `value` and the like can name a variable.
@@ -12,11 +17,18 @@ const KEYWORDS = new Set(
     "ushort using virtual void volatile while").split(" "),
 );
 
-/** False inside comments and string or char literals. Interpolation holes are code. */
-function isCode(source: string, offset: number): boolean {
+/**
+ * `source` before `offset` with comments, literals and the braces of
+ * interpolation holes blanked, or null when `offset` is in a comment or literal.
+ */
+function codeBefore(source: string, offset: number): string | null {
   type Literal = { quotes: number; verbatim: boolean; dollars: number };
   // Each open literal, with the brace depth of the code around and inside it.
   const stack: { literal?: Literal; braces: number }[] = [{ braces: 0 }];
+  const code = source.slice(0, offset).split("");
+  const blank = (from: number, to: number) => {
+    for (let at = from; at < Math.min(to, offset); at += 1) code[at] = " ";
+  };
   let index = 0;
   while (index <= offset && index < source.length) {
     const top = stack[stack.length - 1];
@@ -45,17 +57,20 @@ function isCode(source: string, offset: number): boolean {
           next = index + braces.length;
         }
       }
-      if (offset < next) return false;
+      if (offset < next) return null;
+      blank(index, next);
     } else if (rest("//") || rest("/*")) {
       const end = source.indexOf(rest("//") ? "\n" : "*/", index + 2);
       next = end < 0 ? source.length : end + (rest("//") ? 0 : 2);
-      if (offset < next) return false;
+      if (offset < next) return null;
+      blank(index, next);
     } else if (rest("'")) {
       while (next < source.length && source[next] !== "'" && source[next] !== "\n") {
         next += source[next] === "\\" ? 2 : 1;
       }
       next += 1;
-      if (offset < next) return false;
+      if (offset < next) return null;
+      blank(index, next);
     } else {
       const opening = /(\$+@?|@\$*)?("{3,}|")/y;
       opening.lastIndex = index;
@@ -69,7 +84,8 @@ function isCode(source: string, offset: number): boolean {
           literal: { quotes, verbatim, dollars: prefix.split("$").length - 1 },
           braces: 0,
         });
-        if (offset < next) return false;
+        if (offset < next) return null;
+        blank(index, next);
       } else if (rest("{")) {
         top.braces += 1;
       } else if (rest("}")) {
@@ -77,12 +93,13 @@ function isCode(source: string, offset: number): boolean {
         else if (stack.length > 1) {
           stack.pop();
           next = index + Math.max(1, stack[stack.length - 1].literal?.dollars ?? 1);
+          blank(index, next);
         }
       }
     }
     index = next;
   }
-  return true;
+  return code.join("");
 }
 
 function identifierStart(source: string, end: number): number {
@@ -91,38 +108,45 @@ function identifierStart(source: string, end: number): number {
   return start;
 }
 
-function skipSpaceBack(source: string, end: number): number {
-  while (end > 0 && /\s/.test(source[end - 1])) end -= 1;
-  return end;
+/** The `{` still open at the end of `code`, or -1. */
+function openBrace(code: string): number {
+  let depth = 0;
+  for (let index = code.length - 1; index >= 0; index -= 1) {
+    if (code[index] === "}") depth += 1;
+    else if (code[index] === "{" && depth-- === 0) return index;
+  }
+  return -1;
+}
+
+/** `new T {`, `new T(…) {`, `new {` and `with {`: what follows sets members. */
+const INITIALIZER = /(\bnew\b\s*[\p{L}\p{N}_.<>[\], ?]*(\([^;{}()]*\))?|\bwith)\s*$/u;
+
+/** Whether the name between `before` and `after` belongs to a member, not a local. */
+function isMember(before: string, after: string): boolean {
+  const code = before.trimEnd();
+  // `a.b`, `a?.b`, `p->b` and `global::b`, but not the range `a..b`.
+  if (/(^|[^.])\.$|->$|::$/.test(code)) return true;
+  // A named argument or a property pattern.
+  if (/^\s*:(?!:)/.test(after)) return /[({,]$/.test(code);
+  if (!/^\s*=(?![=>])/.test(after) || !/[{,]$/.test(code)) return false;
+  const brace = openBrace(code);
+  return brace >= 0 && INITIALIZER.test(code.slice(0, brace));
 }
 
 /**
- * The identifier at `offset`, with the members leading to it (`a.b.c` for `c`).
- * Null for keywords, calls, type arguments, literals and comments, and for a
- * member of something that would have to be run to evaluate (`f().x`).
+ * The name at `offset`. Null for keywords, calls, type arguments, literals and
+ * comments.
  */
 export function debugExpressionAt(source: string, offset: number): HoverExpression | null {
-  if (!IDENTIFIER.test(source[offset] ?? "") || !isCode(source, offset)) return null;
-  let start = identifierStart(source, offset);
+  if (!IDENTIFIER.test(source[offset] ?? "")) return null;
+  const code = codeBefore(source, offset);
+  if (code === null) return null;
+  const start = identifierStart(source, offset);
   let end = offset;
   while (end < source.length && IDENTIFIER.test(source[end])) end += 1;
   const word = source.slice(start, end);
-  if (/^\p{N}/u.test(word) || KEYWORDS.has(word) && word !== "this") return null;
+  if (/^\p{N}/u.test(word) || (KEYWORDS.has(word) && word !== "this")) return null;
   if (source[end] === "<" || /^\s*\(/.test(source.slice(end, end + 100))) return null;
-
-  const parts = [word];
-  for (;;) {
-    let before = skipSpaceBack(source, start);
-    // `..` is a range, not a member access.
-    if (source[before - 1] !== "." || source[before - 2] === ".") break;
-    before -= 1;
-    const conditional = source[before - 1] === "?";
-    if (conditional) before -= 1;
-    before = skipSpaceBack(source, before);
-    start = identifierStart(source, before);
-    const owner = source.slice(start, before);
-    if (!owner || /^\p{N}/u.test(owner)) return null;
-    parts.unshift(owner + (conditional ? "?" : ""));
-  }
-  return { text: parts.join("."), start };
+  const member = isMember(code.slice(0, start), source.slice(end, end + 100));
+  return { text: word, start, member };
 }

@@ -168,6 +168,7 @@ pub(super) fn debug_launch(
             "justMyCode": true,
         }),
         format_script_frame_name: Some(format_csharp_frame_name),
+        watch_reply: Some(crate::csharp_debug_eval::watch_reply),
     }
 }
 

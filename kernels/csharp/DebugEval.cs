@@ -10,7 +10,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace CodingPad.Kernel;
 
-// The Roslyn path of the debugger's hover and Evaluate box (M9.4). The host calls
+// The Roslyn path of the debugger's Evaluate box (M9.4). The host calls
 // these members through netcoredbg function evaluation while the script is paused,
 // for expressions netcoredbg's own evaluator cannot run (lambdas, LINQ, ...).
 // Only the debug kernel configures it; a normal Run never touches this type.
@@ -30,9 +30,18 @@ public sealed class DebugEval : IDebugCarrier
 {
     public static readonly DebugEval Current = new();
 
+    // Empties the slots that would outlive the script. One made for a script type
+    // is unloaded with it, and listing it here would keep the script loaded.
+    private static readonly List<Action> Slots = [];
+
     public static class Box<T>
     {
         public static T? Value;
+
+        static Box()
+        {
+            if (!typeof(T).IsCollectible) Slots.Add(static () => Value = default);
+        }
     }
 
     private const string NoValue = "The expression ran and returned no value.";
@@ -73,6 +82,8 @@ public sealed class DebugEval : IDebugCarrier
     {
         Current.script = null;
         Current.captured.Clear();
+        // An aborted evaluation can stop between filling a slot and `Take<T>`.
+        foreach (var empty in Slots) empty();
         Current.session?.Dispose();
         Current.session = null;
     }

@@ -1822,17 +1822,15 @@ impl Supervisor {
         start: u32,
         count: u32,
     ) -> Result<Vec<Value>, String> {
-        let session = self.active_debug_session(script_id).await?;
-        let rows = session.variables(generation, reference, start, count).await;
-        if let Err(message) = &rows {
-            csharp_debug_eval::end_if_unusable(&session, message);
-        }
-        rows
+        self.active_debug_session(script_id)
+            .await?
+            .variables(generation, reference, start, count)
+            .await
     }
 
-    /// Evaluate a C# expression in a script frame of the current pause, for
-    /// hover (`hover`) or the Evaluate box. Expression errors are results, not
-    /// `Err`.
+    /// Evaluate a C# expression in a script frame of the current pause.
+    /// Expression errors are results, not `Err`. With `hover`, nothing is run:
+    /// the reply is the local, parameter or `this` of that name, or null.
     pub async fn debug_evaluate(
         &self,
         script_id: &str,

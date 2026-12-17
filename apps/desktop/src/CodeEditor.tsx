@@ -13,7 +13,7 @@ import { createSqlCompletions } from "./sqlCompletions";
 import { editorOptionsForLanguage } from "./editorOptions";
 import type { ConnectionSchema } from "./schema";
 import type { CompileDiagnostic, EditorBreakpoint } from "./protocol";
-import { createDebugLookup, DebugHover } from "./DebugHover";
+import { createDebugLookup, DebugHover, MEMBER_HINT } from "./DebugHover";
 import { debugExpressionAt } from "./debugExpression";
 import type { VariableInspection } from "./DebugVariables";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
@@ -883,12 +883,18 @@ export default function CodeEditor({
 
         const hover = monaco.languages.registerHoverProvider(language, {
           provideHover: async (model, position) => {
-            const endpoint = lsp.current;
-            if (!endpoint || model !== editor.getModel()) return null;
+            if (model !== editor.getModel()) return null;
             // While paused, a name with a value shows the value hover instead.
             const lookup = debugLookupRef.current;
             const expression = lookup && debugExpressionAt(model.getValue(), model.getOffsetAt(position));
-            if (lookup && expression && await lookup(expression.text)) return null;
+            if (lookup && expression && !expression.member && await lookup(expression.text)) return null;
+            const hovered = (docs?: string) => {
+              const texts = [docs, expression?.member ? MEMBER_HINT : undefined];
+              const contents = texts.flatMap((value) => (value ? [{ value }] : []));
+              return contents.length > 0 ? { contents } : null;
+            };
+            const endpoint = lsp.current;
+            if (!endpoint) return hovered();
             const version = model.getVersionId();
             await flushChange();
             if (lsp.current !== endpoint || model !== editor.getModel() || model.getVersionId() !== version) return null;
@@ -906,9 +912,8 @@ export default function CodeEditor({
                 },
               },
             ).catch(() => null);
-            const contents = hoverMarkdown(result);
-            if (!contents || lsp.current !== endpoint) return null;
-            return { contents: [{ value: contents }] };
+            if (lsp.current !== endpoint) return null;
+            return hovered(hoverMarkdown(result) ?? undefined);
           },
         });
 

@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{
@@ -51,7 +51,14 @@ pub struct DapAdapterLaunch {
     /// Optional language-specific formatter for script call stack frame names
     /// (e.g. cleaning Roslyn compiler-generated names for C# top-level scripts).
     pub format_script_frame_name: Option<fn(&str) -> String>,
+    /// Sees every reply about a pause before its caller does.
+    pub(crate) watch_reply: Option<ReplyWatcher>,
 }
+
+/// Given the command, the adapter's reply and how long it was busy with the
+/// request, returns the reply the caller should get.
+pub(crate) type ReplyWatcher =
+    fn(&DapSession, &str, Result<Value, String>, Duration) -> Result<Value, String>;
 
 /// One frame from a paused debug thread's call stack.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,7 +224,10 @@ pub(crate) async fn read_dap_message<R: AsyncBufRead + Unpin>(
         .map_err(|error| format!("Invalid DAP JSON payload: {error}"))
 }
 
-type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+/// A response, and how long the adapter was busy with its request. Adapters take
+/// one request at a time, so that starts when the previous response arrived.
+type DapReply = (Result<Value, String>, Duration);
+type PendingRequests = Arc<Mutex<HashMap<u64, (Instant, oneshot::Sender<DapReply>)>>>;
 
 /// Low-level multiplexed DAP client over any `AsyncRead` / `AsyncWrite` transport.
 pub(crate) struct DapClient {
@@ -295,15 +305,19 @@ impl DapClient {
         let pid_reader = Arc::clone(&debuggee_pid);
         tokio::spawn(async move {
             let mut buffered = BufReader::new(reader);
+            let mut answered = Instant::now();
             while let Ok(Some(message)) = read_dap_message(&mut buffered).await {
                 match message.get("type").and_then(Value::as_str) {
                     Some("response") => {
                         if let Some(request_seq) =
                             message.get("request_seq").and_then(Value::as_u64)
                         {
-                            if let Some(sender) = pending_reader.lock().await.remove(&request_seq) {
-                                let result = parse_dap_response(&message);
-                                let _ = sender.send(result);
+                            if let Some((sent, sender)) =
+                                pending_reader.lock().await.remove(&request_seq)
+                            {
+                                let busy = sent.max(answered).elapsed();
+                                answered = Instant::now();
+                                let _ = sender.send((parse_dap_response(&message), busy));
                             }
                         }
                     }
@@ -340,8 +354,9 @@ impl DapClient {
                 }
             }
             let mut remaining = pending_reader.lock().await;
-            for (_, sender) in remaining.drain() {
-                let _ = sender.send(Err("Debug adapter disconnected".into()));
+            for (_, (_, sender)) in remaining.drain() {
+                let reply = Err("Debug adapter disconnected".into());
+                let _ = sender.send((reply, Duration::ZERO));
             }
         });
 
@@ -360,10 +375,10 @@ impl DapClient {
         &self,
         command: &str,
         arguments: Option<Value>,
-    ) -> Result<oneshot::Receiver<Result<Value, String>>, String> {
+    ) -> Result<oneshot::Receiver<DapReply>, String> {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(seq, tx);
+        self.pending.lock().await.insert(seq, (Instant::now(), tx));
         let mut payload = json!({
             "seq": seq,
             "type": "request",
@@ -386,19 +401,22 @@ impl DapClient {
         arguments: Option<Value>,
     ) -> Result<Value, String> {
         let rx = self.send_request(command, arguments).await?;
-        Self::wait_for_response(command, rx, DAP_REQUEST_TIMEOUT).await
+        Self::wait_for_response(command, rx, DAP_REQUEST_TIMEOUT)
+            .await
+            .0
     }
 
     async fn wait_for_response(
         command: &str,
-        rx: oneshot::Receiver<Result<Value, String>>,
+        rx: oneshot::Receiver<DapReply>,
         wait: Duration,
-    ) -> Result<Value, String> {
-        match timeout(wait, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(format!("Debug adapter closed while handling '{command}'")),
-            Err(_) => Err(format!("Debug adapter timed out handling '{command}'")),
-        }
+    ) -> DapReply {
+        let failure = match timeout(wait, rx).await {
+            Ok(Ok(reply)) => return reply,
+            Ok(Err(_)) => format!("Debug adapter closed while handling '{command}'"),
+            Err(_) => format!("Debug adapter timed out handling '{command}'"),
+        };
+        (Err(failure), Duration::ZERO)
     }
 
     pub(crate) async fn initialize(&self, adapter_id: &str) -> Result<Value, String> {
@@ -489,7 +507,7 @@ impl DapClient {
             )
             .await?;
         match timeout(DAP_DISCONNECT_TIMEOUT, rx).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok((result, _))) => result,
             _ => Ok(Value::Null),
         }
     }
@@ -936,21 +954,18 @@ pub(crate) struct DapSession {
     client: DapClient,
     source_path: String,
     format_script_frame_name: Option<fn(&str) -> String>,
+    watch_reply: Option<ReplyWatcher>,
     pause_state: Mutex<PauseState>,
     /// Held across each sequence of requests that evaluates an expression. A
     /// resume command waits for it: netcoredbg aborts a running evaluation when
     /// one arrives, and a second abort hangs the adapter.
-    evaluation: Mutex<EvaluationState>,
+    evaluation: Mutex<()>,
+    /// Whether an evaluation in this session was aborted for taking too long.
+    timed_out: AtomicBool,
     /// Whether the holder of `evaluation` is running code in the debuggee.
     evaluating: AtomicBool,
     /// Why the session can no longer be used, once it can't.
     broken: watch::Sender<Option<&'static str>>,
-}
-
-#[derive(Default)]
-pub(crate) struct EvaluationState {
-    /// An evaluation in this session was aborted for taking too long.
-    pub(crate) timed_out: bool,
 }
 
 impl DapSession {
@@ -963,7 +978,7 @@ impl DapSession {
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(Self, Vec<Value>, mpsc::UnboundedReceiver<Value>), String> {
         let (client, events) = DapClient::spawn(&launch.program, &launch.args)?;
-        Self::handshake(
+        let (mut session, buffered_events, events) = Self::handshake(
             client,
             events,
             &launch.adapter_id,
@@ -973,7 +988,9 @@ impl DapSession {
             breakpoints,
             stop,
         )
-        .await
+        .await?;
+        session.watch_reply = launch.watch_reply;
+        Ok((session, buffered_events, events))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1023,8 +1040,8 @@ impl DapSession {
                 }
                 result = &mut launch_rx, if !launch_done => {
                     match result {
-                        Ok(Ok(_)) => launch_done = true,
-                        Ok(Err(error)) => {
+                        Ok((Ok(_), _)) => launch_done = true,
+                        Ok((Err(error), _)) => {
                             client.terminate().await;
                             return Err(format!("Debug adapter failed to launch target: {error}"));
                         }
@@ -1062,8 +1079,8 @@ impl DapSession {
                 client.configuration_done().await?;
                 if !launch_done {
                     match timeout(DAP_REQUEST_TIMEOUT, launch_rx).await {
-                        Ok(Ok(Ok(_))) => {}
-                        Ok(Ok(Err(error))) => return Err(format!("Debug adapter failed to launch target: {error}")),
+                        Ok(Ok((Ok(_), _))) => {}
+                        Ok(Ok((Err(error), _))) => return Err(format!("Debug adapter failed to launch target: {error}")),
                         Ok(Err(_)) => return Err("Debug adapter exited during launch".into()),
                         Err(_) => return Err("Debug adapter timed out completing launch".into()),
                     }
@@ -1081,8 +1098,10 @@ impl DapSession {
                 client,
                 source_path,
                 format_script_frame_name,
+                watch_reply: None,
                 pause_state: Mutex::new(PauseState::default()),
                 evaluation: Mutex::default(),
+                timed_out: AtomicBool::new(false),
                 evaluating: AtomicBool::new(false),
                 broken: watch::channel(None).0,
             },
@@ -1529,9 +1548,13 @@ impl DapSession {
             self.client.send_request(command, Some(arguments)).await
         };
         // Stepping and the DAP event loop can proceed while the adapter replies.
-        Some(match response {
+        let (reply, busy) = match response {
             Ok(response) => DapClient::wait_for_response(command, response, wait).await,
-            Err(error) => Err(error),
+            Err(error) => (Err(error), Duration::ZERO),
+        };
+        Some(match self.watch_reply {
+            Some(watch) => watch(self, command, reply, busy),
+            None => reply,
         })
     }
 
@@ -1562,8 +1585,13 @@ impl DapSession {
         }
     }
 
-    pub(crate) async fn lock_evaluation(&self) -> tokio::sync::MutexGuard<'_, EvaluationState> {
+    pub(crate) async fn lock_evaluation(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.evaluation.lock().await
+    }
+
+    /// Record an aborted evaluation; true if there was an earlier one.
+    pub(crate) fn record_timeout(&self) -> bool {
+        self.timed_out.swap(true, Ordering::SeqCst)
     }
 
     pub(crate) fn set_evaluating(&self, evaluating: bool) {
@@ -2275,6 +2303,7 @@ mod tests {
             client,
             source_path: "/work/script.cs".into(),
             format_script_frame_name: None,
+            watch_reply: None,
             pause_state: Mutex::new(PauseState {
                 paused_thread: Some(1),
                 generation,
@@ -2283,6 +2312,7 @@ mod tests {
                 ..PauseState::default()
             }),
             evaluation: Mutex::default(),
+            timed_out: AtomicBool::new(false),
             evaluating: AtomicBool::new(false),
             broken: watch::channel(None).0,
         };

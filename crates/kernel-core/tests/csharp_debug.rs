@@ -2143,6 +2143,15 @@ impl Evaluating {
             .unwrap()
     }
 
+    /// A raw adapter request in the top frame, around the app's routing.
+    async fn raw(&self, command: &str, mut arguments: serde_json::Value) -> serde_json::Value {
+        arguments["frameId"] = self.pause.frames[0].id.into();
+        self.supervisor
+            .debug_dap_request(self.id, command, Some(arguments))
+            .await
+            .unwrap_or_else(|error| panic!("{command}: {error}"))
+    }
+
     async fn step_over(&mut self) {
         self.supervisor
             .debug_step_over(self.id, Some(self.pause.thread_id))
@@ -2238,10 +2247,11 @@ class Counter
     assert!(first
         .iter()
         .any(|row| row["name"] == "Name" && row["value"] == "\"Ada\""));
-    assert_eq!(script.hover("people.Count").await["value"], "3");
-    // Hover takes the same Roslyn path for what netcoredbg cannot resolve.
-    let pi = script.hover("Math.PI").await;
-    assert_eq!(pi["node"]["v"], std::f64::consts::PI, "{pi}");
+    // Hover only reads locals.
+    assert!(script.hover("people.Count").await.is_null());
+    assert!(script.hover("Math.PI").await.is_null());
+    assert_eq!(script.hover("threshold").await["value"], "30");
+    assert_eq!(script.hover("@nothing").await["value"], "null");
 
     // Lambdas and LINQ go through Roslyn, against the script's own types.
     let count = script.evaluate("people.Count(p => p.Age > 30)").await;
@@ -2296,7 +2306,7 @@ class Counter
 
     // Errors are messages; the session carries on.
     assert!(script.error("nope").await.contains("nope"));
-    assert!(script.error("people.Cont").await.contains("CS1061"));
+    assert!(script.error("people.Cont").await.contains("does not exist"));
     assert!(script.error("number +").await.contains("CS1733"));
     assert!(script.error("threshold = 1").await.contains("threshold"));
     assert!(script
@@ -2304,7 +2314,7 @@ class Counter
         .await
         .contains("InvalidOperationException"));
     assert!(script
-        .error("int.Parse(\"x\")")
+        .error("(object)(int.Parse(\"x\"))")
         .await
         .contains("FormatException"));
     let thrown = script.evaluate("people[9]").await;
@@ -2313,7 +2323,7 @@ class Counter
         "{thrown}"
     );
     let printed = script
-        .evaluate("Console.WriteLine(\"from evaluate\")")
+        .evaluate("people.ForEach(p => Console.WriteLine(p.Name))")
         .await;
     assert_eq!(printed["kind"], "message", "{printed}");
 
@@ -2354,6 +2364,125 @@ class Counter
 }
 
 #[tokio::test]
+async fn csharp_debug_hover_runs_no_code() {
+    if skip_without_netcoredbg("csharp_debug_hover_runs_no_code") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+using System.Collections.Generic;
+var c = new Counter();
+var people = new List<Counter> { c };
+c.Run();
+
+class Counter
+{
+    public int Calls;
+    public int Bump => ++Calls;
+
+    public void Run()
+    {
+        var here = 1;
+        Console.WriteLine(here);
+    }
+}
+"#;
+
+    let mut script = pause_script(
+        "dbg-hover",
+        SOURCE,
+        &["c.Run();", "Console.WriteLine(here);"],
+    )
+    .await;
+
+    for expression in ["c.Bump", "people[0].Bump", "c.Bump + 1", "Bump"] {
+        assert!(script.hover(expression).await.is_null(), "{expression}");
+    }
+    assert_eq!(script.hover("c").await["type"], "Counter");
+    // What the popover reads to show a list's items at once runs nothing of the
+    // script's.
+    let people = script.hover("people").await;
+    let fields = script.variables(&people["variablesReference"]).await;
+    let items = fields.iter().find(|row| row["name"] == "_items").unwrap();
+    script.variables(&items["variablesReference"]).await;
+    assert_eq!(script.evaluate("c.Calls").await["value"], "0");
+
+    // In a method: `this` and locals have values, its members do not.
+    script.resume().await;
+    for expression in ["Bump", "Calls", "this.Bump"] {
+        assert!(script.hover(expression).await.is_null(), "{expression}");
+    }
+    assert_eq!(script.hover("this").await["type"], "Counter");
+    assert_eq!(script.hover("here").await["value"], "1");
+    assert_eq!(script.evaluate("this.Calls").await["value"], "0");
+
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_evaluation_never_runs_an_expression_twice() {
+    if skip_without_netcoredbg("csharp_debug_evaluation_never_runs_an_expression_twice") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+using System.Collections.Generic;
+var c = new Counter();
+var people = new List<Person> { new("Ada", 36), new("Bo", 12), new("Cy", 51) };
+Console.WriteLine(c.Calls);
+
+record Person(string Name, int Age);
+
+class Counter
+{
+    public int Calls;
+    public int Bump => ++Calls;
+    public int ThrowNI() { Calls += 100; throw new NotImplementedException(); }
+    public int Take(double value) => 1;
+}
+"#;
+
+    let script = pause_script("dbg-once", SOURCE, &["Console.WriteLine(c.Calls);"]).await;
+    let calls = || async { script.evaluate("c.Calls").await["value"].clone() };
+
+    // A compiler error that only mentions NotImplementedException.
+    assert!(script
+        .error("c.Bump + c.ThrowNI()")
+        .await
+        .contains("CS0019"));
+    assert_eq!(calls().await, "101");
+    // netcoredbg fails these after the getter ran.
+    for (expression, code) in [
+        ("c.Take(c.Bump)", "0x80070057"),
+        ("c.Bump + 1 + Math.Abs(1)", "0x80004005"),
+    ] {
+        let message = script.error(expression).await;
+        assert!(message.contains(code), "{message}");
+        assert!(
+            message.contains(&format!("(object)({expression})")),
+            "{message}"
+        );
+    }
+    assert_eq!(calls().await, "103");
+    // The suggested rewrite is syntax netcoredbg cannot compile.
+    assert_eq!(
+        script.evaluate("(object)(Math.Abs(-1));").await["node"]["v"],
+        1
+    );
+    assert_eq!(
+        script.error("nope.Cont").await,
+        "The name 'nope.Cont' does not exist in the current context"
+    );
+    let older = script.evaluate("people.Count(p => p.Age > 30)").await;
+    assert_eq!(older["node"]["v"], 2, "{older}");
+    let mixed = script.evaluate("c.Bump + people.Count(p => true)").await;
+    assert_eq!(mixed["node"]["v"], 107, "{mixed}");
+    assert_eq!(calls().await, "104");
+
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
 async fn csharp_debug_evaluation_timeout_keeps_the_session_and_a_second_ends_it() {
     if skip_without_netcoredbg(
         "csharp_debug_evaluation_timeout_keeps_the_session_and_a_second_ends_it",
@@ -2362,17 +2491,25 @@ async fn csharp_debug_evaluation_timeout_keeps_the_session_and_a_second_ends_it(
     }
 
     const SOURCE: &str = r#"
+var c = new Counter();
 var number = 1;
 number += 1;
 Console.WriteLine(number);
+
+class Counter
+{
+    public int Calls;
+    public int Slow { get { Calls++; while (true) { } } }
+}
 "#;
 
     let mut script = pause_script("dbg-timeout", SOURCE, &["number += 1;"]).await;
-    let endless = "new Func<int>(() => { while (true) { } })()";
-    assert!(script
-        .error(endless)
-        .await
-        .contains("longer than 5 seconds"));
+    // netcoredbg answers that the name does not exist.
+    assert_eq!(
+        script.error("c.Slow").await,
+        "The evaluation took too long and was stopped."
+    );
+    assert_eq!(script.evaluate("c.Calls").await["value"], "1", "no retry");
     assert_eq!(
         script.evaluate("new[] { number }.Sum()").await["node"]["v"],
         1
@@ -2380,13 +2517,14 @@ Console.WriteLine(number);
     script.step_over().await;
     assert_eq!(script.evaluate("number").await["value"], "2");
 
+    // The second abort is one in the Roslyn helper.
     let ended = script
         .supervisor
         .debug_evaluate(
             script.id,
             script.pause.generation,
             script.pause.frames[0].id,
-            endless,
+            "new Func<int>(() => { while (true) { } })()",
             false,
         )
         .await;
@@ -2395,6 +2533,83 @@ Console.WriteLine(number);
     let (result, errors) = script.finish().await;
     assert!(result.stopped && !result.ok);
     assert!(errors.contains("session was ended"), "{errors}");
+}
+
+#[tokio::test]
+async fn csharp_debug_getter_abort_in_variables_counts_as_a_timeout() {
+    if skip_without_netcoredbg("csharp_debug_getter_abort_in_variables_counts_as_a_timeout") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+var c = new Counter();
+Console.WriteLine(c.Number);
+
+class Counter
+{
+    public int Number = 7;
+    public int Slow { get { while (true) { } } }
+}
+"#;
+
+    let script = pause_script("dbg-slow-row", SOURCE, &["Console.WriteLine(c.Number);"]).await;
+    let c = script.hover("c").await;
+    let rows = script.variables(&c["variablesReference"]).await;
+    let value = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap()["value"].clone();
+    assert_eq!(value("Number"), "7");
+    assert_eq!(value("Slow"), "<error>");
+
+    let ended = script
+        .supervisor
+        .debug_evaluate(
+            script.id,
+            script.pause.generation,
+            script.pause.frames[0].id,
+            "c.Slow",
+            false,
+        )
+        .await;
+    assert!(ended.unwrap_err().contains("session was ended"));
+    let (result, errors) = script.finish().await;
+    assert!(result.stopped && !result.ok, "{errors}");
+}
+
+#[tokio::test]
+async fn csharp_debug_helper_reset_empties_its_value_slots() {
+    if skip_without_netcoredbg("csharp_debug_helper_reset_empties_its_value_slots") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+var held = new System.Collections.DictionaryEntry("key", new Thing());
+Console.WriteLine(held.Key);
+
+class Thing { }
+"#;
+
+    let script = pause_script("dbg-slots", SOURCE, &["Console.WriteLine(held.Key);"]).await;
+    const SLOT: &str = "CodingPad.Kernel.DebugEval.Box<System.Collections.DictionaryEntry>.Value";
+    // As after an evaluation that stopped before `Take<T>`.
+    script
+        .raw(
+            "setExpression",
+            serde_json::json!({ "expression": SLOT, "value": "held" }),
+        )
+        .await;
+    let key = serde_json::json!({ "expression": format!("{SLOT}.Key") });
+    assert_eq!(
+        script.raw("evaluate", key.clone()).await["result"],
+        "\"key\""
+    );
+    script
+        .raw(
+            "evaluate",
+            serde_json::json!({ "expression": "CodingPad.Kernel.DebugEval.Reset()" }),
+        )
+        .await;
+    assert_eq!(script.raw("evaluate", key).await["result"], "null");
+
+    script.supervisor.shutdown().await;
 }
 
 #[tokio::test]
@@ -2417,7 +2632,7 @@ Console.WriteLine(number);
             script.id,
             script.pause.generation,
             script.pause.frames[0].id,
-            "Environment.Exit(3)",
+            "System.Environment.Exit(3)",
             false,
         )
         .await;

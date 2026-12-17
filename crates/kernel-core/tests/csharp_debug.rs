@@ -3218,3 +3218,77 @@ Console.WriteLine(number);
     assert!(!result.ok);
     assert!(errors.contains("ended while evaluating"), "{errors}");
 }
+
+/// Issue #196: every module and thread the adapter reported while the kernel was
+/// connecting dropped its socket. The window only opens under CPU pressure, so
+/// run it on few CPUs, as CI has:
+///
+/// ```text
+/// taskset -c 0-3 cargo test -p codingpad-kernel-core --test csharp_debug \
+///     csharp_debug_kernel_connects_under_load -- --ignored --exact --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "slow: 240 debug sessions under CPU load"]
+async fn csharp_debug_kernel_connects_under_load() {
+    if skip_without_netcoredbg("csharp_debug_kernel_connects_under_load") {
+        return;
+    }
+    const ROUNDS: usize = 30;
+    const PARALLEL: usize = 8;
+
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let burners: Vec<_> = (0..std::thread::available_parallelism().unwrap().get())
+        .map(|_| {
+            let busy = Arc::clone(&busy);
+            std::thread::spawn(move || {
+                while busy.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            })
+        })
+        .collect();
+
+    let supervisor = Arc::new(Supervisor::default());
+    let mut failures = Vec::new();
+    for round in 1..=ROUNDS {
+        let sessions: Vec<_> = (0..PARALLEL)
+            .map(|index| {
+                let supervisor = Arc::clone(&supervisor);
+                tokio::spawn(async move {
+                    timeout(
+                        Duration::from_secs(120),
+                        supervisor.debug_language_at_with_data(
+                            &format!("dbg-load-{index}"),
+                            "var x = 1;\n",
+                            Language::Csharp,
+                            None,
+                            &[],
+                            None,
+                            |_| {},
+                        ),
+                    )
+                    .await
+                })
+            })
+            .collect();
+        for session in sessions {
+            match session.await.expect("debug task panicked") {
+                Ok(Ok(result)) if result.ok => {}
+                other => failures.push(format!("round {round}: {other:?}")),
+            }
+        }
+        eprintln!("{} sessions, {} failed", round * PARALLEL, failures.len());
+    }
+
+    busy.store(false, std::sync::atomic::Ordering::Relaxed);
+    for burner in burners {
+        burner.join().unwrap();
+    }
+    supervisor.shutdown().await;
+    assert!(
+        failures.is_empty(),
+        "{} of {} debug sessions failed: {failures:#?}",
+        failures.len(),
+        ROUNDS * PARALLEL
+    );
+}

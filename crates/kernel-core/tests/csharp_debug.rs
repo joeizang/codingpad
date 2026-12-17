@@ -1821,6 +1821,158 @@ async fn csharp_debug_continues_immediately_after_conditional_loop() {
     assert!(result.unwrap().ok);
 }
 
+// Every iteration retires a thread right before the breakpoint: `IsAlive` turns
+// false while the debugger may not have heard of the exit yet. dncdbg 1.4.0
+// fails a resume in that window with CORDBG_E_BAD_THREAD_STATE (0x8013132d).
+const THREAD_CHURN: &str = concat!(
+    "var count = 0;\n",
+    "for (var i = 0; i < 60; i++)\n",
+    "{\n",
+    "    var t = new System.Threading.Thread(() => {}); t.Start(); while (t.IsAlive) { }\n",
+    "    count++;\n",
+    "}\n",
+    "count.Dump();\n",
+);
+
+#[tokio::test]
+async fn csharp_debug_resumes_after_threads_exit() {
+    if skip_without_debug_adapter("csharp_debug_resumes_after_threads_exit") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("churn.cs");
+    std::fs::write(&path, THREAD_CHURN).unwrap();
+    let supervisor = Supervisor::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let reservation = supervisor
+        .reserve_debug_session_with_breakpoints(
+            "thread-churn",
+            Language::Csharp,
+            &[codingpad_kernel_core::DebugBreakpoint::from(5)],
+        )
+        .await
+        .unwrap();
+    let run = supervisor.debug_reserved_language_at_with_data(
+        reservation,
+        THREAD_CHURN,
+        path.to_str(),
+        None,
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+    let check = async {
+        let mut dumps = Vec::new();
+        let mut stops = 0;
+        let mut pause = next_pause(&mut rx, &mut dumps, &mut stops).await;
+        for iteration in 0..60 {
+            assert_eq!(pause.line, Some(5), "iteration {iteration}");
+            // Step over every other pause: a step resumes the threads too.
+            if iteration % 2 == 1 {
+                supervisor
+                    .debug_step_over("thread-churn", Some(pause.thread_id))
+                    .await
+                    .unwrap_or_else(|error| panic!("step {iteration}: {error}"));
+                pause = next_pause(&mut rx, &mut dumps, &mut stops).await;
+                assert_eq!(pause.reason, "step", "iteration {iteration}");
+            }
+            supervisor
+                .debug_continue("thread-churn", Some(pause.thread_id))
+                .await
+                .unwrap_or_else(|error| panic!("continue {iteration}: {error}"));
+            if iteration < 59 {
+                pause = next_pause(&mut rx, &mut dumps, &mut stops).await;
+            }
+        }
+        while let Some(event) = rx.recv().await {
+            match event {
+                DebugEvent::Paused { .. } => panic!("Unexpected pause: {event:?}"),
+                DebugEvent::Kernel {
+                    event: KernelEvent { method, params },
+                } if method == "dump" => dumps.push(params["node"]["v"].clone()),
+                _ => {}
+            }
+        }
+        assert_eq!(dumps, [serde_json::json!(60)]);
+    };
+    let outcome = timeout(Duration::from_secs(120), async { tokio::join!(run, check) }).await;
+    supervisor.shutdown().await;
+    let (result, ()) = outcome.expect("Thread churn run timed out");
+    assert!(result.unwrap().ok);
+}
+
+#[tokio::test]
+async fn csharp_debug_skips_false_conditions_while_threads_exit() {
+    if skip_without_debug_adapter("csharp_debug_skips_false_conditions_while_threads_exit") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("churn.cs");
+    std::fs::write(&path, THREAD_CHURN).unwrap();
+    let supervisor = Supervisor::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let reservation = supervisor
+        .reserve_debug_session_with_breakpoints(
+            "thread-churn",
+            Language::Csharp,
+            &[codingpad_kernel_core::DebugBreakpoint {
+                line: 5,
+                condition: Some("i == 59".into()),
+                revision: Some(1),
+            }],
+        )
+        .await
+        .unwrap();
+    let run = supervisor.debug_reserved_language_at_with_data(
+        reservation,
+        THREAD_CHURN,
+        path.to_str(),
+        None,
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+    let check = async {
+        let mut dumps = Vec::new();
+        let mut stops = 0;
+        let pause = next_pause(&mut rx, &mut dumps, &mut stops).await;
+        let index = supervisor
+            .debug_dap_request(
+                "thread-churn",
+                "evaluate",
+                Some(serde_json::json!({
+                    "expression": "i", "frameId": pause.frames[0].id, "context": "watch",
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            index["result"], "59",
+            "paused while the condition was false"
+        );
+        // The extra evaluate above runs the debuggee, so this resume is safe
+        // either way. The host's resumes before it are what this test covers.
+        supervisor
+            .debug_continue("thread-churn", Some(pause.thread_id))
+            .await
+            .unwrap();
+        while let Some(event) = rx.recv().await {
+            match event {
+                DebugEvent::Paused { .. } => panic!("Unexpected pause: {event:?}"),
+                DebugEvent::Kernel {
+                    event: KernelEvent { method, params },
+                } if method == "dump" => dumps.push(params["node"]["v"].clone()),
+                _ => {}
+            }
+        }
+        assert_eq!(dumps, [serde_json::json!(60)]);
+    };
+    let outcome = timeout(Duration::from_secs(120), async { tokio::join!(run, check) }).await;
+    supervisor.shutdown().await;
+    let (result, ()) = outcome.expect("Thread churn run timed out");
+    assert!(result.unwrap().ok);
+}
+
 #[tokio::test]
 async fn csharp_debug_queued_condition_stops_only_at_iteration_fifty() {
     if skip_without_debug_adapter("csharp_debug_queued_condition_stops_only_at_iteration_fifty") {

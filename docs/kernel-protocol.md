@@ -391,6 +391,20 @@ a thread, the host accepts `debug_step_over` (DAP `next`), `debug_step_into`
 and any supplied `threadId` to match the paused thread, returning
 `"The debugger is not currently paused."` otherwise.
 
+**dncdbg: resuming after a thread has exited.** Before every resume, dncdbg
+1.4.0 sets the debug state of every thread it enumerates, and abandons the
+command if one call fails. A thread that has exited, but whose exit the runtime
+has not reported yet, is still enumerated and fails with
+`CORDBG_E_BAD_THREAD_STATE` (`0x8013132d`), so `continue` or a step is refused.
+The report only arrives while the debuggee runs. On that error the host
+evaluates `""`, which creates a string by function evaluation and so runs the
+debuggee without running script code, then sends the command again. The
+evaluation can finish before the exiting thread has had a turn, so the host
+repeats the pair for up to five seconds. It stops sooner if the evaluation
+fails, and then returns the adapter's error as for any other failed command.
+This covers the user's Continue and steps and the host's own resumes (false
+breakpoint conditions and Just My Code). netcoredbg needs none of it.
+
 Just My Code is enforced across three layers:
 1. The debug adapter is launched with `"justMyCode": true` (keeping its default
    property/operator step filtering).

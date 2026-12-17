@@ -219,6 +219,8 @@ pub(super) fn debug_launch(
         evaluate_conditions_on_stop: adapter.kind == AdapterKind::Dncdbg,
         capture_runtime_type: adapter.kind == AdapterKind::Dncdbg,
         format_variable: Some(format_csharp_variable),
+        // Creating a string takes a func-eval, which a number would not.
+        thread_exit_drain: (adapter.kind == AdapterKind::Dncdbg).then_some("\"\""),
         format_script_frame_name: Some(format_csharp_frame_name),
         watch_reply: Some(crate::csharp_debug_eval::watch_reply),
     }

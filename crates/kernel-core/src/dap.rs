@@ -40,6 +40,9 @@ const VARIABLES_UNAVAILABLE: &str = "Variables are not available for this pause.
 static NEXT_PAUSE_GENERATION: AtomicU64 = AtomicU64::new(1);
 const MAX_JMC_AUTO_STEPS: u32 = 64;
 const JMC_EXTERNAL_PAUSE_NOTE: &str = "Stepped over code outside your script";
+const CORDBG_E_BAD_THREAD_STATE: &str = "0x8013132d";
+/// How long a resume keeps draining thread exits before reporting the failure.
+const THREAD_EXIT_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 /// Language-agnostic launch description for starting a DAP debug adapter.
 #[derive(Clone, Debug)]
@@ -55,6 +58,10 @@ pub struct DapAdapterLaunch {
     pub(crate) evaluate_conditions_on_stop: bool,
     pub(crate) capture_runtime_type: bool,
     pub(crate) format_variable: Option<fn(&mut Value)>,
+    /// For an adapter that can't resume while a thread's exit is still
+    /// unreported: an expression that runs the debuggee, but none of the user's
+    /// code, when evaluated.
+    pub(crate) thread_exit_drain: Option<&'static str>,
     /// Sees every reply about a pause before its caller does.
     pub(crate) watch_reply: Option<ReplyWatcher>,
 }
@@ -238,6 +245,7 @@ pub(crate) struct DapClient {
     tx: mpsc::UnboundedSender<Value>,
     writer_task: tokio::task::AbortHandle,
     evaluate_conditions_on_stop: bool,
+    thread_exit_drain: Option<&'static str>,
     next_seq: AtomicU64,
     pending: PendingRequests,
     child: Arc<Mutex<Option<Child>>>,
@@ -370,6 +378,7 @@ impl DapClient {
             tx: write_tx,
             writer_task: writer_task.abort_handle(),
             evaluate_conditions_on_stop: false,
+            thread_exit_drain: None,
             next_seq: AtomicU64::new(1),
             pending,
             child: Arc::new(Mutex::new(child)),
@@ -493,23 +502,49 @@ impl DapClient {
     }
 
     pub(crate) async fn continue_execution(&self, thread_id: i64) -> Result<Value, String> {
-        self.request("continue", Some(json!({ "threadId": thread_id })))
-            .await
+        self.resume("continue", thread_id).await
     }
 
     pub(crate) async fn next(&self, thread_id: i64) -> Result<Value, String> {
-        self.request("next", Some(json!({ "threadId": thread_id })))
-            .await
+        self.resume("next", thread_id).await
     }
 
     pub(crate) async fn step_in(&self, thread_id: i64) -> Result<Value, String> {
-        self.request("stepIn", Some(json!({ "threadId": thread_id })))
-            .await
+        self.resume("stepIn", thread_id).await
     }
 
     pub(crate) async fn step_out(&self, thread_id: i64) -> Result<Value, String> {
-        self.request("stepOut", Some(json!({ "threadId": thread_id })))
-            .await
+        self.resume("stepOut", thread_id).await
+    }
+
+    /// Send a command that resumes the debuggee.
+    ///
+    /// dncdbg 1.4.0 marks every thread as running before it resumes, and gives
+    /// up if one has exited while the debugger has yet to hear of it. The exit
+    /// is only reported once the debuggee runs again, so each further attempt
+    /// follows an evaluation that runs it. A short evaluation can finish before
+    /// the exiting thread has had a turn, so this may take several.
+    /// See docs/kernel-protocol.md.
+    async fn resume(&self, command: &str, thread_id: i64) -> Result<Value, String> {
+        let arguments = json!({ "threadId": thread_id });
+        let began = Instant::now();
+        loop {
+            let result = self.request(command, Some(arguments.clone())).await;
+            let Some(expression) = self.thread_exit_drain.filter(|_| {
+                began.elapsed() < THREAD_EXIT_DRAIN_LIMIT
+                    && result
+                        .as_ref()
+                        .is_err_and(|error| error.contains(CORDBG_E_BAD_THREAD_STATE))
+            }) else {
+                return result;
+            };
+            // Without a frameId, dncdbg evaluates on the stopped thread. A
+            // failed evaluation ran nothing, so another attempt would be blind.
+            let drain = json!({ "expression": expression, "context": "watch" });
+            if self.request("evaluate", Some(drain)).await.is_err() {
+                return result;
+            }
+        }
     }
 
     pub(crate) async fn disconnect(&self, terminate_debuggee: bool) -> Result<Value, String> {
@@ -1194,6 +1229,7 @@ impl DapSession {
     ) -> Result<(Self, Vec<Value>, mpsc::UnboundedReceiver<Value>), String> {
         let (mut client, events) = DapClient::spawn(&launch.program, &launch.args)?;
         client.evaluate_conditions_on_stop = launch.evaluate_conditions_on_stop;
+        client.thread_exit_drain = launch.thread_exit_drain;
         let (mut session, buffered_events, events) = Self::handshake(
             client,
             events,

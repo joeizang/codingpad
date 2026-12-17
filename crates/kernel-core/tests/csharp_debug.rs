@@ -1,13 +1,13 @@
 use codingpad_kernel_core::{
     canonical_script_path, resolve_csharp_debug_adapter,
     secrets::{SecretStore, Vault},
-    DebugEvent, DebugStackFrame, KernelEvent, Language, Supervisor,
+    DebugEvent, DebugStackFrame, KernelEvent, Language, RunResult, Supervisor,
 };
 use std::{
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{process::Command, sync::mpsc, task::JoinHandle, time::timeout};
 
 fn skip_without_debug_adapter(test_name: &str) -> bool {
     match resolve_csharp_debug_adapter(None) {
@@ -209,9 +209,19 @@ async fn csharp_debug_unsaved_script_stop_while_paused_keeps_warm_kernel_intact(
         return;
     }
 
-    let supervisor = Arc::new(Supervisor::default());
+    assert_stop_keeps_warm_kernel_intact(true).await;
+}
 
-    // Prime the warm kernel's cache via normal Run.
+#[tokio::test]
+async fn csharp_debug_stop_while_running_keeps_warm_kernel_intact() {
+    if skip_without_debug_adapter("csharp_debug_stop_while_running_keeps_warm_kernel_intact") {
+        return;
+    }
+    assert_stop_keeps_warm_kernel_intact(false).await;
+}
+
+async fn assert_stop_keeps_warm_kernel_intact(paused: bool) {
+    let supervisor = Arc::new(Supervisor::default());
     let mut warm_events = Vec::new();
     let warm = timeout(
         Duration::from_secs(30),
@@ -230,49 +240,18 @@ async fn csharp_debug_unsaved_script_stop_while_paused_keeps_warm_kernel_intact(
         .iter()
         .any(|event| event.method == "dump" && event.params["node"]["v"] == "warm-value"));
 
-    // Start a Debug session on an unsaved script (path = None) and stop while paused.
-    let source = "var x = 1;\nvar y = x + 1;\ny.Dump();\n";
-    let (tx, mut rx) = mpsc::unbounded_channel::<DebugEvent>();
-    let sup = Arc::clone(&supervisor);
-    let handle = tokio::spawn(async move {
-        reported(sup.debug_language_at_with_data(
-            "dbg-warm",
-            source,
-            Language::Csharp,
-            None,
-            &[2],
-            None,
-            move |event| {
-                let _ = tx.send(event);
-            },
-        ))
-        .await
-    });
-
-    let paused_line = timeout(Duration::from_secs(30), async {
-        while let Some(event) = rx.recv().await {
-            if let DebugEvent::Paused { line, .. } = event {
-                return line;
-            }
-        }
-        None
+    let (run, processes) = start_debug_session(&supervisor, "dbg-warm", paused).await;
+    // One deadline covers Stop and the debug invocation returning to the tab.
+    let debug_result = timeout(Duration::from_secs(2), async {
+        supervisor.stop("dbg-warm").await;
+        run.await.unwrap().unwrap()
     })
     .await
-    .expect("Timed out waiting for pause on unsaved script");
-    assert_eq!(paused_line, Some(2));
-
-    // Stop while paused must end cleanly without hanging.
-    timeout(Duration::from_secs(10), supervisor.stop("dbg-warm"))
-        .await
-        .expect("Stop while paused hung");
-
-    let debug_result = timeout(Duration::from_secs(10), handle)
-        .await
-        .expect("Debug task did not finish after Stop")
-        .expect("Debug task panicked")
-        .expect("Stop should return RunResult, not Err");
+    .expect("Debug run did not return within 2 seconds of Stop");
     assert!(debug_result.stopped);
     assert!(!debug_result.ok);
+    assert!(!debug_result.cache_cleared);
+    processes.assert_exited().await;
 
     // Warm kernel cache from normal Run must remain completely untouched.
     let mut after_events = Vec::new();
@@ -294,6 +273,151 @@ async fn csharp_debug_unsaved_script_stop_while_paused_keeps_warm_kernel_intact(
         .any(|event| event.method == "dump" && event.params["node"]["v"] == "warm-value"));
 
     supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_close_while_paused_reaps_session_processes() {
+    if skip_without_debug_adapter("csharp_debug_close_while_paused_reaps_session_processes") {
+        return;
+    }
+
+    let supervisor = Arc::new(Supervisor::default());
+    let (run, processes) = start_debug_session(&supervisor, "dbg-close", true).await;
+    let result = timeout(Duration::from_secs(2), async {
+        supervisor.close("dbg-close").await;
+        run.await.unwrap()
+    })
+    .await
+    .expect("Closing the paused tab hung");
+
+    assert_eq!(result.unwrap_err(), "Script was closed");
+    processes.assert_exited().await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_shutdown_reaps_active_session_processes() {
+    if skip_without_debug_adapter("csharp_debug_shutdown_reaps_active_session_processes") {
+        return;
+    }
+
+    let supervisor = Arc::new(Supervisor::default());
+    let (paused, paused_processes) = start_debug_session(&supervisor, "dbg-paused", true).await;
+    let (running, running_processes) = start_debug_session(&supervisor, "dbg-running", false).await;
+    timeout(Duration::from_secs(2), async {
+        supervisor.shutdown().await;
+        assert!(paused.await.unwrap().unwrap().stopped);
+        assert!(running.await.unwrap().unwrap().stopped);
+    })
+    .await
+    .expect("Shutting down with active debug sessions hung");
+    paused_processes.assert_exited().await;
+    running_processes.assert_exited().await;
+}
+
+async fn start_debug_session(
+    supervisor: &Arc<Supervisor>,
+    script_id: &'static str,
+    paused: bool,
+) -> (JoinHandle<Result<RunResult, String>>, DebugProcesses) {
+    let source = "Environment.ProcessId.Dump();\nSystem.Threading.Thread.Sleep(Timeout.Infinite);";
+    let breakpoints: &[u32] = if paused { &[2] } else { &[] };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let supervisor = Arc::clone(supervisor);
+    let run = tokio::spawn(async move {
+        reported(supervisor.debug_language_at_with_data(
+            script_id,
+            source,
+            Language::Csharp,
+            None,
+            breakpoints,
+            None,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        ))
+        .await
+    });
+
+    let kernel = timeout(Duration::from_secs(30), async {
+        let mut kernel = None;
+        let mut ready = !paused;
+        while let Some(event) = rx.recv().await {
+            match event {
+                DebugEvent::Kernel { event } if event.method == "dump" => {
+                    kernel = Some(event.params["node"]["v"].as_u64().unwrap() as u32);
+                }
+                DebugEvent::Paused { line, .. } if paused => {
+                    assert_eq!(line, Some(2));
+                    ready = true;
+                }
+                _ => {}
+            }
+            // DAP and kernel notifications arrive over different channels.
+            if let Some(pid) = kernel.filter(|_| ready) {
+                return pid;
+            }
+        }
+        panic!("Debug run ended before reaching its expected state");
+    })
+    .await
+    .expect("Timed out waiting for the debug session");
+
+    let adapter = parent_process_id(kernel)
+        .await
+        .expect("Debug kernel must be alive");
+    assert_eq!(
+        parent_process_id(adapter).await,
+        Some(std::process::id()),
+        "Debug kernel's parent must be the adapter started by this test process"
+    );
+    (run, DebugProcesses { adapter, kernel })
+}
+
+struct DebugProcesses {
+    adapter: u32,
+    kernel: u32,
+}
+
+impl DebugProcesses {
+    async fn assert_exited(self) {
+        for (name, pid) in [("adapter", self.adapter), ("debug kernel", self.kernel)] {
+            assert_eq!(
+                parent_process_id(pid).await,
+                None,
+                "{name} (PID {pid}) survived session teardown"
+            );
+        }
+    }
+}
+
+async fn parent_process_id(pid: u32) -> Option<u32> {
+    #[cfg(unix)]
+    let mut command = Command::new("ps");
+    #[cfg(unix)]
+    command.args(["-o", "ppid=", "-p", &pid.to_string()]);
+    #[cfg(windows)]
+    let mut command = Command::new("powershell.exe");
+    #[cfg(windows)]
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').ParentProcessId"),
+    ]);
+    let output = command
+        .output()
+        .await
+        .expect("Could not query process tree");
+    let parent = std::str::from_utf8(&output.stdout).unwrap().trim();
+    #[cfg(unix)]
+    if !output.status.success() {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(parent.is_empty() && output.stderr.is_empty());
+    }
+    #[cfg(windows)]
+    assert!(output.status.success(), "{:?}", output.stderr);
+    (!parent.is_empty()).then(|| parent.parse().expect("Invalid parent process ID"))
 }
 
 #[tokio::test]

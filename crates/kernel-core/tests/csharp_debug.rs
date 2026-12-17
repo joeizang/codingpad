@@ -2723,6 +2723,42 @@ class Work
 }
 
 #[tokio::test]
+async fn csharp_debug_unreadable_this_is_named_only_for_bare_members() {
+    if skip_without_netcoredbg("csharp_debug_unreadable_this_is_named_only_for_bare_members") {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+var buffer = new Buffer { Size = 3 };
+buffer.Read();
+
+ref struct Buffer
+{
+    public int Size;
+    public int Read()
+    {
+        Console.WriteLine(Size);
+        return Size;
+    }
+}
+"#;
+
+    let script = pause_script("dbg-ref-this", SOURCE, &["Console.WriteLine(Size);"]).await;
+    const NOTE: &str = "Could not read the local 'this'";
+
+    // A member written bare is where the missing `this` matters.
+    let message = script.error("Size").await;
+    assert!(message.contains("CS0103"), "{message}");
+    assert_eq!(message.matches(NOTE).count(), 1, "{message}");
+    // Other failures say nothing about it, and a written `this` says it once.
+    let message = script.error("1 +").await;
+    assert!(!message.contains(NOTE), "{message}");
+    let message = script.error("this.ToString()").await;
+    assert_eq!(message.matches(NOTE).count(), 1, "{message}");
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
 async fn csharp_debug_evaluation_refuses_writes_that_would_only_change_a_copy() {
     if skip_without_netcoredbg(
         "csharp_debug_evaluation_refuses_writes_that_would_only_change_a_copy",

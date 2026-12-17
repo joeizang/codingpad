@@ -204,9 +204,10 @@ public sealed class DebugEval : IDebugCarrier
             return Reply(() =>
             {
                 var program = compiled;
-                compiled = null;
+                // A stale handle must not discard the current one.
                 if (program is null || program.Handle != handle)
                     throw new Unavailable("That evaluation is no longer available. Evaluate the expression again.");
+                compiled = null;
                 var value = program.Method.Invoke(null, [program.Values]);
                 return program.IsVoid
                     ? new { ok = true, message = NoValue }

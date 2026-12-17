@@ -307,7 +307,10 @@ impl<'a> Evaluator<'a> {
             Err(message) => message,
         };
         // Members written bare need `this`, which the expression does not name.
-        Ok(error(&if this_unreadable {
+        // They fail as unknown names (CS0103); the helper already explains a
+        // written `this`.
+        let bare_member = message.contains("CS0103") && !message.contains("'this'");
+        Ok(error(&if this_unreadable && bare_member {
             format!("{message}\nCould not read the local 'this'.")
         } else {
             message

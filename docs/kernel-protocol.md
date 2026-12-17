@@ -613,7 +613,8 @@ pay for Roslyn's start-up.
 - Use a method's type parameter, such as `typeof(T)`.
 - Tell whether a method that is not `readonly` changes its struct, so it refuses
   some that don't. It can't see a change made through an interface, a delegate
-  or a `ref` local inside a lambda, which only the copy gets.
+  or a `ref` local inside a lambda, or through a `ref` that a static method
+  returns (`Unsafe.AsRef(in point).X = 5`), which only the copy gets.
 - Read object locals after the script itself unloads a module (a collectible
   `AssemblyLoadContext`), because of the netcoredbg limit above.
 

@@ -1,6 +1,7 @@
 //! Desktop-independent supervisor for one warm kernel process per script.
 pub mod crash;
 mod csharp;
+mod csharp_debug_connect;
 mod csharp_debug_eval;
 pub mod dap;
 pub mod data_context;
@@ -1521,54 +1522,42 @@ impl Supervisor {
 
         // Wait for the debugged C# kernel to authenticate on the loopback socket.
         let mut extra_events = buffered_events;
-        let connect_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        let stream = loop {
-            tokio::select! {
-                biased;
-                _ = closed.changed() => {
-                    session.terminate().await;
-                    return Err("Script was closed".into());
-                }
-                _ = stop_rx.changed() => {
-                    session.terminate().await;
-                    emit(DebugEvent::Kernel {
-                        event: KernelEvent {
-                            method: "run_finished".into(),
-                            params: json!({"runId": 1, "ok": false}),
-                        },
-                    });
-                    return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
-                }
-                accepted = accept_kernel(&listener, &token) => {
-                    match accepted {
-                        Ok(stream) => break stream,
-                        Err(error) => {
-                            session.terminate().await;
-                            return Err(format!("Could not accept debug kernel connection: {error}"));
-                        }
-                    }
-                }
-                maybe_dap = dap_events.recv() => {
-                    match maybe_dap {
-                        Some(message) => {
-                            let name = message.get("event").and_then(Value::as_str);
-                            if matches!(name, Some("terminated" | "exited")) {
-                                session.terminate().await;
-                                return Err("C# debug kernel exited before connecting.".into());
-                            }
-                            extra_events.push(message);
-                        }
-                        None => {
-                            session.terminate().await;
-                            return Err("Debug adapter exited before the C# kernel connected.".into());
-                        }
-                    }
-                }
-                _ = tokio::time::sleep_until(connect_deadline) => {
-                    session.terminate().await;
-                    return Err("Timed out waiting for the C# debug kernel to connect.".into());
-                }
+        let stream = tokio::select! {
+            biased;
+            _ = closed.changed() => {
+                session.terminate().await;
+                return Err("Script was closed".into());
             }
+            _ = stop_rx.changed() => {
+                session.terminate().await;
+                emit(DebugEvent::Kernel {
+                    event: KernelEvent {
+                        method: "run_finished".into(),
+                        params: json!({"runId": 1, "ok": false}),
+                    },
+                });
+                return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
+            }
+            connected = csharp_debug_connect::wait_for_kernel(
+                &listener,
+                &token,
+                &mut dap_events,
+                &mut extra_events,
+                |thread| {
+                    let session = Arc::clone(&session);
+                    async move {
+                        let _ = session
+                            .request("continue", Some(json!({ "threadId": thread })))
+                            .await;
+                    }
+                },
+            ) => match connected {
+                Ok(stream) => stream,
+                Err(error) => {
+                    session.terminate().await;
+                    return Err(error);
+                }
+            },
         };
         drop(listener);
 

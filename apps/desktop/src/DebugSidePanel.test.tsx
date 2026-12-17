@@ -288,6 +288,30 @@ test("pages the backing array of a 2,000-entry Dictionary in bounded requests", 
   ])).toEqual([[1, 0, 1], [2, 0, 28], [3, 2300, 33]]);
 });
 
+test("shows a collection proxy's total while loading its next page", async () => {
+  const list = "System.Collections.Generic.List<int>";
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "debug_scopes") return [localsScope];
+    if (args.reference === 1) return [{
+      name: "big", value: "Count = 100000", type: list, variablesReference: 2,
+      indexedVariables: 100_000, continuationPaging: true,
+    }];
+    if (args.reference === 2 && args.count === 100 && [0, 100].includes(args.start)) {
+      return Array.from({ length: 100 }, (_, offset) => ({
+        name: `[${args.start + offset}]`, value: String(args.start + offset), variablesReference: 0,
+      }));
+    }
+    throw new Error(`Unexpected variables request ${JSON.stringify(args)}`);
+  });
+  render(pausedPanel());
+  await variablesPanel().findByText("big");
+  fireEvent.click(variableRow("big").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("(100 of 100000)")).toBeInTheDocument();
+  fireEvent.click(variablesPanel().getByRole("button", { name: "Show more" }));
+  expect(await variablesPanel().findByText("(200 of 100000)")).toBeInTheDocument();
+  expect(variablesPanel().getByText("[199]")).toBeInTheDocument();
+});
+
 test.each(["_size", "_items"])("uses the generic bounded path when a List lacks %s", async (missing) => {
   const list = "System.Collections.Generic.List<int>";
   invoke.mockImplementation(async (command, args) => {

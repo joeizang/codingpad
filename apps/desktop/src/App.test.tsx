@@ -2411,7 +2411,7 @@ test("Results labels what the Evaluate box wrote", async () => {
 test("missing C# debugger shows a clear message without crashing", async () => {
   invoke.mockImplementation(async (command: string) => {
     if (command === "debug_script") {
-      throw "C# debugger not found. Run `just fetch-netcoredbg` to install netcoredbg for development.";
+      throw "C# debugger not found. Run `just fetch-dncdbg` to install it for development.";
     }
     return undefined;
   });

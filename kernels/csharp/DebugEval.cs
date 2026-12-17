@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Collections;
+using System.Reflection.Emit;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
@@ -11,7 +13,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace CodingPad.Kernel;
 
 // The debugger's Evaluate box (M9.4). While the script is paused the host calls
-// these members through netcoredbg function evaluation, and Roslyn compiles each
+// these members through DAP function evaluation, and Roslyn compiles each
 // expression here. Only the debug kernel configures it; a normal Run never
 // touches this type.
 //
@@ -101,6 +103,7 @@ public sealed class DebugEval : IDebugCarrier
     {
         Current.script = null;
         Current.captured.Clear();
+        Current.captureSlots.Clear();
         Current.compiled = null;
         EvaluationOrigin.Active = false;
         // An aborted evaluation can stop between filling a slot and `Take<T>`.
@@ -129,7 +132,7 @@ public sealed class DebugEval : IDebugCarrier
     }
 
     /// Compile and run one expression so that the first evaluation at a
-    /// breakpoint does not pay for Roslyn's start-up inside netcoredbg's 5s limit.
+    /// breakpoint does not pay for Roslyn's start-up inside the adapter's 5s limit.
     internal static void Warm(IEnumerable<MetadataReference> references, CSharpCompilationOptions options, CSharpParseOptions parseOptions)
     {
         var tree = CSharpSyntaxTree.ParseText(
@@ -161,6 +164,57 @@ public sealed class DebugEval : IDebugCarrier
         return captured.Count;
     }
 
+    // dncdbg cannot name some generated CLR types in its expression parser.
+    // Give it a field with a simple name whose signature has the exact type.
+    private readonly Dictionary<Type, FieldInfo> captureSlots = [];
+    private int nextCaptureSlot;
+
+    public string PrepareCaptureSlot<T>() => PrepareCaptureSlot(typeof(T));
+
+    public string PrepareThisSlot(string encodedType)
+    {
+        var type = script?.Assembly.GetType(Decode(encodedType));
+        return type is not null ? PrepareCaptureSlot(type) : "";
+    }
+
+    private string PrepareCaptureSlot(Type type)
+    {
+        if (type.IsByRef) type = type.GetElementType()!;
+        if (type.IsByRefLike || type.IsPointer) return "";
+        if (!captureSlots.TryGetValue(type, out var field))
+        {
+            var name = "CodingPad.Kernel.CodingPadCaptureSlot" + ++nextCaptureSlot;
+            var assembly = new PersistedAssemblyBuilder(new AssemblyName(name), typeof(object).Assembly);
+            var module = assembly.DefineDynamicModule(name);
+            if (!type.IsVisible)
+            {
+                var constructor = typeof(IgnoresAccessChecksToAttribute).GetConstructor([typeof(string)])!;
+                assembly.SetCustomAttribute(new CustomAttributeBuilder(constructor, [type.Assembly.GetName().Name!]));
+            }
+            var container = module.DefineType(name, TypeAttributes.Public);
+            container.DefineField("Value", type, FieldAttributes.Public | FieldAttributes.Static);
+            container.CreateType();
+            using var image = new MemoryStream();
+            assembly.Save(image);
+            image.Position = 0;
+            var owner = script?.Context ?? throw new Unavailable("Evaluation is not available here.");
+            field = owner.LoadFromStream(image).GetType(name)!.GetField("Value")!;
+            field.SetValue(null, null);
+            captureSlots.Add(type, field);
+        }
+        return field.DeclaringType!.FullName + ".Value";
+    }
+
+    public int CaptureSlot(string name)
+    {
+        var field = captureSlots.Values.First(field => field.DeclaringType!.FullName + ".Value" == name);
+        var value = field.GetValue(null);
+        field.SetValue(null, null);
+        return Hold(value);
+    }
+
+    public int Capture<T>(T value) => Hold(value);
+
     public int Take<T>()
     {
         var count = Hold(Box<T>.Value);
@@ -168,7 +222,7 @@ public sealed class DebugEval : IDebugCarrier
         return count;
     }
 
-    // Compiling and running are separate function evaluations, so that netcoredbg's
+    // Compiling and running are separate function evaluations, so that the adapter's
     // 5s limit on the script's code does not include Roslyn's time.
 
     /// Compile `expression` over the captured locals, running none of the
@@ -186,9 +240,9 @@ public sealed class DebugEval : IDebugCarrier
             session = new DumpSession(long.Parse(pause, System.Globalization.CultureInfo.InvariantCulture), false, current.SourcePath);
             generation = pause;
         }
-        var (parameters, unreadable) = Parameters(current, locals);
+        var (parameters, unreadable) = Parameters(current, Decode(locals));
         Unwrap(current, parameters);
-        var (method, values, isVoid) = Build(current, expression, parameters, unreadable, Enclosing(current, frame));
+        var (method, values, isVoid) = Build(current, Decode(expression), parameters, unreadable, Enclosing(current, Decode(frame)));
         var handle = $"{pause}:{++compilations}";
         compiled = new(handle, method, values, isVoid, session);
         return new { ok = true, handle };
@@ -220,10 +274,14 @@ public sealed class DebugEval : IDebugCarrier
     /// Expand a lazy node or page of an earlier result from the same pause.
     public string Expand(string pause, string handle, string cursor, int limit) => Reply(() =>
     {
+        handle = Decode(handle);
+        cursor = Decode(cursor);
         if (session is null || generation != pause || !session.Contains(handle))
             throw new Unavailable("That result is no longer available. Evaluate the expression again.");
         return new { ok = true, node = session.Expand(handle, cursor.Length == 0 ? null : cursor, limit) };
     });
+
+    private static string Decode(string encoded) => Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
 
     private string Reply(Func<object> action)
     {
@@ -754,6 +812,8 @@ public static class DebugCarrierExtensions
     public static int Stash(this IDebugCarrier carrier, string value) => Hold(carrier, value);
     public static int Stash(this IDebugCarrier carrier, object[] value) => Hold(carrier, value);
     public static int Stash(this IDebugCarrier carrier, int[,] value) => Hold(carrier, value);
+
+    public static int CodingPadCapture(this IEnumerable value) => DebugEval.Current.Hold(value);
 
     private static int Hold(IDebugCarrier carrier, object? value) => ((DebugEval)carrier).Hold(value);
 }

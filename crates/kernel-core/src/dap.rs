@@ -1,7 +1,7 @@
 //! Generic Debug Adapter Protocol (DAP) client and session plumbing.
 //!
 //! This module is intentionally language-agnostic so Python (debugpy), Rust
-//! (LLDB), and TypeScript (Bun) can reuse it alongside C# (netcoredbg).
+//! (LLDB), and TypeScript (Bun) can reuse it alongside C#.
 //! Language-specific adapter discovery and launch configuration live in their
 //! own modules.
 
@@ -9,7 +9,7 @@ use crate::{kill_process_tree, KernelEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -34,7 +34,7 @@ const DAP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const DAP_DISCONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const DAP_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(800);
 const STACK_TRACE_MAX_LEVELS: u32 = 64;
-const MAX_VARIABLE_PAGE: u32 = 100;
+pub(crate) const MAX_VARIABLE_PAGE: u32 = 100;
 const VARIABLES_UNAVAILABLE: &str = "Variables are not available for this pause.";
 // A delayed request can reach a replacement session for the same script.
 static NEXT_PAUSE_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -51,6 +51,10 @@ pub struct DapAdapterLaunch {
     /// Optional language-specific formatter for script call stack frame names
     /// (e.g. cleaning Roslyn compiler-generated names for C# top-level scripts).
     pub format_script_frame_name: Option<fn(&str) -> String>,
+    pub(crate) continuation_paging: bool,
+    pub(crate) evaluate_conditions_on_stop: bool,
+    pub(crate) capture_runtime_type: bool,
+    pub(crate) format_variable: Option<fn(&mut Value)>,
     /// Sees every reply about a pause before its caller does.
     pub(crate) watch_reply: Option<ReplyWatcher>,
 }
@@ -232,6 +236,8 @@ type PendingRequests = Arc<Mutex<HashMap<u64, (Instant, oneshot::Sender<DapReply
 /// Low-level multiplexed DAP client over any `AsyncRead` / `AsyncWrite` transport.
 pub(crate) struct DapClient {
     tx: mpsc::UnboundedSender<Value>,
+    writer_task: tokio::task::AbortHandle,
+    evaluate_conditions_on_stop: bool,
     next_seq: AtomicU64,
     pending: PendingRequests,
     child: Arc<Mutex<Option<Child>>>,
@@ -292,7 +298,7 @@ impl DapClient {
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let debuggee_pid = Arc::new(AtomicU32::new(0));
 
-        tokio::spawn(async move {
+        let writer_task = tokio::spawn(async move {
             while let Some(message) = write_rx.recv().await {
                 if write_dap_message(&mut writer, &message).await.is_err() {
                     break;
@@ -362,6 +368,8 @@ impl DapClient {
 
         let client = Self {
             tx: write_tx,
+            writer_task: writer_task.abort_handle(),
+            evaluate_conditions_on_stop: false,
             next_seq: AtomicU64::new(1),
             pending,
             child: Arc::new(Mutex::new(child)),
@@ -514,12 +522,14 @@ impl DapClient {
 
     /// Wait briefly for a clean exit (after target EOF), then force-terminate if needed.
     pub(crate) async fn shutdown_graceful(&self) {
+        self.writer_task.abort(); // Release stdin so adapters waiting for EOF can exit.
         let exited = {
             let mut guard = self.child.lock().await;
             if let Some(child) = guard.as_mut() {
-                let done = timeout(DAP_GRACEFUL_EXIT_TIMEOUT, child.wait())
-                    .await
-                    .is_ok();
+                let done = matches!(
+                    timeout(DAP_GRACEFUL_EXIT_TIMEOUT, child.wait()).await,
+                    Ok(Ok(_))
+                );
                 if done {
                     *guard = None;
                     self.debuggee_pid.store(0, Ordering::SeqCst);
@@ -531,13 +541,18 @@ impl DapClient {
             }
         };
         if !exited {
-            self.terminate().await;
+            self.kill().await;
         }
     }
 
     /// Forcefully end the adapter and debuggee without hanging or leaking processes.
     pub(crate) async fn terminate(&self) {
         let _ = self.disconnect(true).await;
+        self.writer_task.abort();
+        self.kill().await;
+    }
+
+    async fn kill(&self) {
         let pid = self.debuggee_pid.swap(0, Ordering::SeqCst);
         if pid != 0 {
             kill_pid(pid);
@@ -552,6 +567,7 @@ impl DapClient {
     /// Synchronous best-effort teardown for `Drop` paths so neither the adapter
     /// nor the debuggee can be orphaned if a session is dropped without awaiting.
     pub(crate) fn terminate_sync(&self) {
+        self.writer_task.abort();
         let pid = self.debuggee_pid.swap(0, Ordering::SeqCst);
         if pid != 0 {
             kill_pid(pid);
@@ -627,6 +643,14 @@ pub(crate) struct ConditionFailure {
     line: Option<u32>,
     version: u64,
     competing_breakpoint: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct HostConditionStop {
+    pub(crate) errors: Vec<DebugEvent>,
+    pub(crate) resumed: bool,
+    pub(crate) note: Option<String>,
+    pub(crate) interrupted_step: bool,
 }
 
 pub(crate) struct ConditionStop<'a> {
@@ -742,7 +766,8 @@ impl BreakpointState {
                             .iter()
                             .filter(|applied| applied.requested.line == breakpoint.line)
                     };
-                    let reset = bindings().nth(1).is_some()
+                    let reset = !client.evaluate_conditions_on_stop
+                        && bindings().nth(1).is_some()
                         && bindings().any(|applied| {
                             inner.disabled.contains(&applied.requested)
                                 || !inner.latest.contains(&applied.requested)
@@ -752,15 +777,33 @@ impl BreakpointState {
                 });
                 (enabled, (!removed_line).then_some(inner.version))
             };
-            let response = client.set_breakpoints(source_path, &breakpoints).await?;
+            let mut wire = breakpoints.clone();
+            if client.evaluate_conditions_on_stop {
+                let mut lines = HashSet::new();
+                wire.retain(|breakpoint| lines.insert(breakpoint.line));
+                for breakpoint in &mut wire {
+                    breakpoint.condition = None;
+                }
+            }
+            let response = client.set_breakpoints(source_path, &wire).await?;
             let mut inner = self.inner.lock().await;
             let results = response["breakpoints"]
                 .as_array()
-                .filter(|results| results.len() == breakpoints.len());
+                .filter(|results| results.len() == wire.len());
+            let positions: HashMap<_, _> = wire
+                .iter()
+                .enumerate()
+                .map(|(index, breakpoint)| (breakpoint.line, index))
+                .collect();
             inner.applied = breakpoints
                 .into_iter()
                 .enumerate()
                 .map(|(index, requested)| {
+                    let index = if client.evaluate_conditions_on_stop {
+                        positions[&requested.line]
+                    } else {
+                        index
+                    };
                     let result = results.map_or(&Value::Null, |results| &results[index]);
                     AppliedBreakpoint {
                         requested,
@@ -817,7 +860,11 @@ impl BreakpointState {
             id,
             line,
             version: inner.version,
-            competing_breakpoint: inner.has_enabled_breakpoint_at(line),
+            competing_breakpoint: inner.has_enabled_breakpoint_at(line)
+                || inner
+                    .latest
+                    .iter()
+                    .any(|other| other.line == breakpoint.line && !inner.disabled.contains(other)),
         };
         Some((
             failure,
@@ -826,6 +873,132 @@ impl BreakpointState {
                 message,
             },
         ))
+    }
+
+    /// Check conditions through DAP evaluate for adapters whose breakpoint
+    /// callbacks can exit on an unresolved name. A shared source binding can
+    /// represent multiple logical breakpoints on the same line.
+    pub(crate) async fn check_conditions_on_stop(
+        &self,
+        session: &DapSession,
+        thread_id: i64,
+        body: &Value,
+    ) -> HostConditionStop {
+        let mut outcome = HostConditionStop::default();
+        if !session.client.evaluate_conditions_on_stop || body["reason"] != "breakpoint" {
+            return outcome;
+        }
+        let Some(ids) = body["hitBreakpointIds"]
+            .as_array()
+            .filter(|ids| !ids.is_empty())
+        else {
+            return outcome;
+        };
+        let applicable = {
+            let inner = self.inner.lock().await;
+            inner
+                .applied
+                .iter()
+                .filter(|applied| {
+                    applied
+                        .id
+                        .is_some_and(|id| ids.iter().any(|hit| hit.as_i64() == Some(id)))
+                        && inner.latest.contains(&applied.requested)
+                        && !inner.disabled.contains(&applied.requested)
+                })
+                .map(|applied| applied.requested.clone())
+                .collect::<Vec<_>>()
+        };
+        if applicable.is_empty()
+            || applicable
+                .iter()
+                .all(|breakpoint| breakpoint.condition.is_none())
+        {
+            return outcome;
+        }
+        let Ok(stack) = session.client.stack_trace(thread_id, 0, 1).await else {
+            return outcome;
+        };
+        let Some(frame_id) = stack.pointer("/stackFrames/0/id").and_then(Value::as_i64) else {
+            return outcome;
+        };
+
+        let mut stop = false;
+        for breakpoint in &applicable {
+            let Some(condition) = &breakpoint.condition else {
+                stop = true;
+                continue;
+            };
+            let result = session
+                .client
+                .request(
+                    "evaluate",
+                    Some(json!({
+                        "expression": condition,
+                        "frameId": frame_id,
+                        "context": "watch",
+                    })),
+                )
+                .await;
+            let error = match result {
+                Ok(value) if value["type"] == "bool" => {
+                    stop |= value["result"] == "true";
+                    continue;
+                }
+                Ok(_) => "The breakpoint condition must evaluate to a boolean.".into(),
+                Err(message) if message.starts_with("can't parse: vector::_M_range_check") => {
+                    "A name in the breakpoint condition could not be resolved.".into()
+                }
+                Err(message) => message,
+            };
+            let mut inner = self.inner.lock().await;
+            if inner.latest.contains(breakpoint) && inner.disabled.insert(breakpoint.clone()) {
+                inner.version = inner.version.wrapping_add(1);
+                outcome.errors.push(DebugEvent::BreakpointError {
+                    breakpoint: breakpoint.clone(),
+                    message: error,
+                });
+            }
+        }
+
+        if !outcome.errors.is_empty() {
+            if let Err(error) = self.apply(&session.client, &session.source_path).await {
+                outcome.note = Some(format!(
+                    "Could not update breakpoints after a condition error: {error}"
+                ));
+                return outcome;
+            }
+            // A failure at a shared location leaves the user at that location.
+            // Any surviving conditions are still checked on subsequent hits.
+            if applicable.len() > 1 {
+                return outcome;
+            }
+        }
+        if stop {
+            return outcome;
+        }
+        let step = session
+            .pause_state
+            .lock()
+            .await
+            .jmc
+            .origin
+            .as_ref()
+            .map(|origin| origin.action);
+        if let Some(step) = step {
+            if outcome.errors.is_empty() {
+                outcome.resumed = session.send_step_action(step, thread_id).await.is_ok();
+            } else {
+                outcome.interrupted_step = true;
+            }
+        } else {
+            outcome.resumed = session.client.continue_execution(thread_id).await.is_ok();
+            if outcome.resumed && !outcome.errors.is_empty() {
+                outcome.note =
+                    Some("Resumed after disabling a breakpoint with a condition error".into());
+            }
+        }
+        outcome
     }
 
     async fn resume_after_condition_error(
@@ -911,6 +1084,7 @@ struct PauseState {
     /// Each script frame's id and displayed name.
     script_frames: HashMap<i64, String>,
     variable_references: HashSet<i64>,
+    variable_pages: HashMap<i64, BTreeMap<u64, i64>>,
     jmc: JmcState,
 }
 
@@ -920,6 +1094,7 @@ impl PauseState {
         self.generation = NEXT_PAUSE_GENERATION.fetch_add(1, Ordering::Relaxed);
         self.script_frames.clear();
         self.variable_references.clear();
+        self.variable_pages.clear();
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -956,6 +1131,9 @@ pub(crate) struct DapSession {
     source_path: String,
     format_script_frame_name: Option<fn(&str) -> String>,
     watch_reply: Option<ReplyWatcher>,
+    continuation_paging: bool,
+    capture_runtime_type: bool,
+    format_variable: Option<fn(&mut Value)>,
     pause_state: Mutex<PauseState>,
     /// Held across each sequence of requests that evaluates an expression. A
     /// resume command waits for it: netcoredbg aborts a running evaluation when
@@ -978,7 +1156,8 @@ impl DapSession {
         breakpoints: &BreakpointState,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(Self, Vec<Value>, mpsc::UnboundedReceiver<Value>), String> {
-        let (client, events) = DapClient::spawn(&launch.program, &launch.args)?;
+        let (mut client, events) = DapClient::spawn(&launch.program, &launch.args)?;
+        client.evaluate_conditions_on_stop = launch.evaluate_conditions_on_stop;
         let (mut session, buffered_events, events) = Self::handshake(
             client,
             events,
@@ -991,6 +1170,9 @@ impl DapSession {
         )
         .await?;
         session.watch_reply = launch.watch_reply;
+        session.continuation_paging = launch.continuation_paging;
+        session.capture_runtime_type = launch.capture_runtime_type;
+        session.format_variable = launch.format_variable;
         Ok((session, buffered_events, events))
     }
 
@@ -1100,6 +1282,9 @@ impl DapSession {
                 source_path,
                 format_script_frame_name,
                 watch_reply: None,
+                continuation_paging: false,
+                capture_runtime_type: false,
+                format_variable: None,
                 pause_state: Mutex::new(PauseState::default()),
                 evaluation: Mutex::default(),
                 timed_out: AtomicBool::new(false),
@@ -1480,6 +1665,11 @@ impl DapSession {
                 "Request between 1 and {MAX_VARIABLE_PAGE} variables at a time."
             ));
         }
+        if self.continuation_paging {
+            return self
+                .continuation_variables(generation, reference, start, count)
+                .await;
+        }
         self.inspect_pause(
             generation,
             "variables",
@@ -1487,6 +1677,77 @@ impl DapSession {
             |state| state.variable_references.contains(&reference),
         )
         .await
+    }
+
+    /// Adapt a chain of [More] references to the offset-based Variables API.
+    /// Remember the offsets reached in this pause so loading the next page
+    /// never replays the previous ones. Scope rows arrive as a single array.
+    async fn continuation_variables(
+        &self,
+        generation: u64,
+        reference: i64,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<Value>, String> {
+        let start = u64::from(start);
+        let end = start + u64::from(count);
+        let (mut offset, mut page) = {
+            let state = self.pause_state.lock().await;
+            if !state.is_current(generation) || !state.variable_references.contains(&reference) {
+                return Err(VARIABLES_UNAVAILABLE.into());
+            }
+            state
+                .variable_pages
+                .get(&reference)
+                .and_then(|pages| pages.range(..=start).next_back())
+                .map_or((0, reference), |(&offset, &page)| (offset, page))
+        };
+        let mut result = Vec::new();
+        while offset < end && page > 0 {
+            let mut rows = self
+                .inspect_pause(
+                    generation,
+                    "variables",
+                    json!({ "variablesReference": page }),
+                    |state| state.variable_references.contains(&page),
+                )
+                .await?;
+            let next = rows
+                .iter()
+                .position(|row| {
+                    row["name"] == "[More]"
+                        && row["value"] == ""
+                        && row["variablesReference"]
+                            .as_i64()
+                            .is_some_and(|next| next > 0)
+                })
+                .and_then(|index| rows.remove(index)["variablesReference"].as_i64());
+            let next_offset = offset + rows.len() as u64;
+            if let Some(next) = next {
+                if next_offset == offset || next == page {
+                    return Err(
+                        "The debug adapter returned an invalid variables continuation.".into(),
+                    );
+                }
+                let mut state = self.pause_state.lock().await;
+                if !state.is_current(generation) {
+                    return Err(VARIABLES_UNAVAILABLE.into());
+                }
+                state
+                    .variable_pages
+                    .entry(reference)
+                    .or_default()
+                    .insert(next_offset, next);
+            }
+            result.extend(
+                rows.into_iter()
+                    .skip(start.saturating_sub(offset) as usize)
+                    .take((end - offset.max(start)) as usize),
+            );
+            offset = next_offset;
+            page = next.unwrap_or(0);
+        }
+        Ok(result)
     }
 
     async fn inspect_pause(
@@ -1512,7 +1773,7 @@ impl DapSession {
             return Err(VARIABLES_UNAVAILABLE.into());
         }
         let mut body = result?;
-        let Some(Value::Array(rows)) = body.get_mut(command).map(Value::take) else {
+        let Some(Value::Array(mut rows)) = body.get_mut(command).map(Value::take) else {
             return Err(format!(
                 "Invalid '{command}' response from the debug adapter."
             ));
@@ -1527,6 +1788,11 @@ impl DapSession {
                     .as_i64()
                     .filter(|reference| *reference > 0)
             }));
+        if command == "variables" {
+            if let Some(format) = self.format_variable {
+                rows.iter_mut().for_each(format);
+            }
+        }
         Ok(rows)
     }
 
@@ -1584,6 +1850,10 @@ impl DapSession {
 
     pub(crate) async fn is_current(&self, generation: u64) -> bool {
         self.pause_state.lock().await.is_current(generation)
+    }
+
+    pub(crate) fn captures_runtime_type(&self) -> bool {
+        self.capture_runtime_type
     }
 
     pub(crate) async fn lock_evaluation(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -2305,6 +2575,9 @@ mod tests {
             source_path: "/work/script.cs".into(),
             format_script_frame_name: None,
             watch_reply: None,
+            continuation_paging: false,
+            capture_runtime_type: false,
+            format_variable: None,
             pause_state: Mutex::new(PauseState {
                 paused_thread: Some(1),
                 generation,

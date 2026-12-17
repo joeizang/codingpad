@@ -1,13 +1,6 @@
-//! Hover and Evaluate for the C# debugger (M9.4).
-//!
-//! Hover runs no code: netcoredbg runs property getters even for a hover, so it
-//! only reads the frame's locals. Every expression in the Evaluate box is
-//! compiled by Roslyn inside the paused kernel and run once: the frame's locals
-//! are handed to `CodingPad.Kernel.DebugEval` one at a time through netcoredbg
-//! function evaluation, one more evaluation compiles, another runs what was
-//! compiled, and the result comes back as a dump. netcoredbg never evaluates the
-//! expression itself: it can run part of one before failing, and it does not know
-//! the script's usings.
+//! Hover reads the selected frame's locals. Evaluate hands the selected locals
+//! to `CodingPad.Kernel.DebugEval` through DAP function evaluation. Roslyn
+//! compiles the expression in the paused kernel, runs it once and returns a dump.
 
 use crate::dap::DapSession;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -16,14 +9,14 @@ use std::{collections::HashSet, time::Duration};
 use tokio::sync::MutexGuard;
 
 const HELPER: &str = "CodingPad.Kernel.DebugEval";
-/// netcoredbg gives up on a command after 15 seconds itself.
+/// Both adapters give up on a command after 15 seconds.
 const TIMEOUT: Duration = Duration::from_secs(20);
 const PAGE: u32 = 100;
 const MAX_LOCALS: u32 = 1_000;
 const MAX_EXPRESSION_BYTES: usize = 4_000;
-/// netcoredbg aborts a function evaluation after 5 seconds. What it says then is
-/// unreliable (a looping getter "does not exist"), so only the time counts.
-const ABORT_AFTER: Duration = Duration::from_secs(5);
+/// Both adapters abort function evaluation after 5 seconds. For netcoredbg a
+/// timeout can look like a missing getter, so use the time spent in the request.
+pub(crate) const ABORT_AFTER: Duration = Duration::from_secs(5);
 const UNAVAILABLE: &str = "The debugger has moved on. Evaluate the expression again.";
 const BROKEN: &str = "An evaluation could not be stopped and left the debugger unusable, so the \
      debug session was ended.";
@@ -38,7 +31,7 @@ const CROSS_THREAD: &str = "This expression waits for another thread (a lock, Ta
      Parallel), which can't run while the debugger is paused.";
 
 /// Check every reply about a pause: an expression's, or a property getter's in
-/// the Variables view. netcoredbg is stuck, or has left the program unfit to
+/// the Variables view. The adapter may get stuck or leave the program unfit to
 /// continue, after it fails to abort an evaluation or has to abort a second one.
 /// Only ending the session recovers.
 pub(crate) fn watch_reply(
@@ -58,7 +51,7 @@ pub(crate) fn watch_reply(
     if busy < ABORT_AFTER {
         return reply;
     }
-    // A page of variables still arrives when netcoredbg gives up on a getter,
+    // A page of variables can still arrive when the adapter aborts a getter,
     // with "<error>" for it. It can also be slow only because it has many.
     let aborts = match &reply {
         Ok(body) if command == "variables" => body["variables"]
@@ -152,7 +145,7 @@ async fn locals(
     Ok(rows)
 }
 
-/// A netcoredbg evaluation or variable row, which the Variables adapter expands.
+/// A DAP variable row, which the Variables tree expands.
 fn presented(body: &Value, value_key: &str) -> Map<String, Value> {
     let mut result = Map::new();
     result.insert("kind".into(), "value".into());
@@ -162,6 +155,7 @@ fn presented(body: &Value, value_key: &str) -> Map<String, Value> {
         "variablesReference",
         "namedVariables",
         "indexedVariables",
+        "continuationPaging",
     ] {
         if let Some(value) = body.get(key) {
             result.insert(key.into(), value.clone());
@@ -184,10 +178,10 @@ pub(crate) async fn expand(
     }
     let mut evaluator = Evaluator::lock(session, generation, frame_id).await?;
     let call = format!(
-        "{HELPER}.Current.Expand({}, {}, {}, {limit})",
-        literal(&generation.to_string()),
-        literal(handle),
-        literal(cursor.unwrap_or_default()),
+        "{HELPER}.Current.Expand(\"{}\", {}, {}, {limit})",
+        generation,
+        encoded_literal(handle),
+        encoded_literal(cursor.unwrap_or_default()),
     );
     evaluator.helper(&call).await
 }
@@ -290,17 +284,17 @@ impl<'a> Evaluator<'a> {
             }
         }
         let call = format!(
-            "{HELPER}.Current.Compile({}, {}, {}, {})",
-            literal(&self.generation.to_string()),
-            literal(expression),
-            literal(&Value::Array(locals).to_string()),
-            literal(&frame),
+            "{HELPER}.Current.Compile(\"{}\", {}, {}, {})",
+            self.generation,
+            encoded_literal(expression),
+            encoded_literal(&Value::Array(locals).to_string()),
+            encoded_literal(&frame),
         );
         let message = match self.reply(&call).await? {
             Ok(reply) => {
-                let handle = literal(reply["handle"].as_str().unwrap_or_default());
+                let handle = reply["handle"].as_str().unwrap_or_default();
                 return self
-                    .helper(&format!("{HELPER}.Current.Run({handle})"))
+                    .helper(&format!("{HELPER}.Current.Run(\"{handle}\")"))
                     .await;
             }
             Err(message) if message == TIMED_OUT => COMPILE_TIMED_OUT.into(),
@@ -326,20 +320,63 @@ impl<'a> Evaluator<'a> {
         } else {
             name.to_owned()
         };
+        let bare = type_name.trim_end_matches('?');
+        let boxed = qualified(bare);
+        let source = if bare.len() < type_name.len() {
+            format!("{code}.GetValueOrDefault()")
+        } else {
+            code.clone()
+        };
+        if self.session.captures_runtime_type() {
+            // Keep native integers in the same unsupported category on both adapters.
+            if matches!(bare, "nint" | "nuint") {
+                return Ok(false);
+            }
+            let value = if bare.len() < type_name.len() {
+                format!("{code}.Value")
+            } else {
+                code.clone()
+            };
+            if self
+                .counted(&format!("{HELPER}.Current.Capture<{value}>({value})"))
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        if self.session.captures_runtime_type() {
+            if self.counted(&format!("{code}.CodingPadCapture()")).await? {
+                return Ok(true);
+            }
+            let prepare = if name == "this" {
+                format!(
+                    "{HELPER}.Current.PrepareThisSlot({})",
+                    encoded_literal(type_name)
+                )
+            } else {
+                format!("{HELPER}.Current.PrepareCaptureSlot<{code}>()")
+            };
+            if let Ok(body) = self.run(&prepare).await? {
+                let slot = body["result"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_matches('"');
+                if slot.starts_with("CodingPad.Kernel.CodingPadCaptureSlot")
+                    && self.assign_slot(slot, &code).await?
+                {
+                    return self
+                        .counted(&format!("{HELPER}.Current.CaptureSlot(\"{slot}\")"))
+                        .await;
+                }
+            }
+        }
         if self
             .counted(&format!("{HELPER}.Current.Stash({code})"))
             .await?
         {
             return Ok(true);
         }
-        let bare = type_name.trim_end_matches('?');
-        let boxed = qualified(bare);
         let boxed = boxed.as_str();
-        let source = if bare.len() < type_name.len() {
-            format!("{code}.GetValueOrDefault()")
-        } else {
-            code.clone()
-        };
         let mut assigned = self.assign(boxed, &source).await?;
         if !assigned && is_primitive(boxed) {
             if let Ok(body) = self.run(&format!("{code}.ToString()")).await? {
@@ -363,8 +400,13 @@ impl<'a> Evaluator<'a> {
     }
 
     async fn assign(&mut self, type_name: &str, value: &str) -> Result<bool, String> {
+        self.assign_slot(&format!("{HELPER}.Box<{type_name}>.Value"), value)
+            .await
+    }
+
+    async fn assign_slot(&mut self, slot: &str, value: &str) -> Result<bool, String> {
         let arguments = json!({
-            "expression": format!("{HELPER}.Box<{type_name}>.Value"),
+            "expression": slot,
             "value": value,
             "frameId": self.frame_id,
         });
@@ -445,7 +487,7 @@ fn error(message: &str) -> Value {
     json!({ "kind": "error", "message": message })
 }
 
-/// The HRESULT netcoredbg answers with when it has nothing more to say.
+/// A bare HRESULT from a failed DAP evaluation.
 fn bare_code(message: &str) -> Option<&str> {
     let detail = message.strip_prefix("error: ").unwrap_or(message).trim();
     detail.starts_with("0x").then_some(detail)
@@ -464,13 +506,9 @@ fn describe(message: &str) -> String {
     }
 }
 
-/// A C# string literal. JSON's escapes are valid C#, but JSON leaves the line
-/// separators that C# rejects in a literal.
-fn literal(text: &str) -> String {
-    Value::from(text)
-        .to_string()
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+/// Encode the payload in an ASCII literal with no escapes for DAP evaluators.
+fn encoded_literal(text: &str) -> String {
+    format!("\"{}\"", STANDARD.encode(text))
 }
 
 fn identifiers(expression: &str) -> HashSet<&str> {
@@ -522,7 +560,13 @@ mod tests {
     }
 
     #[test]
-    fn literals_survive_csharp_parsing() {
-        assert_eq!(literal("a\"b\\c\n\u{2028}"), r#""a\"b\\c\n\u2028""#);
+    fn evaluator_arguments_round_trip_without_escapes() {
+        let input = "a\"b\\c\n\u{2028}";
+        let literal = encoded_literal(input);
+        assert!(!literal.contains('\\'));
+        assert_eq!(
+            STANDARD.decode(literal.trim_matches('"')).unwrap(),
+            input.as_bytes()
+        );
     }
 }

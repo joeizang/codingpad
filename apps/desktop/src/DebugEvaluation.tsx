@@ -6,7 +6,7 @@ import type { DumpNode } from "./protocol";
 
 /** The host's answer to `debug_evaluate` and `debug_evaluate_expand`. */
 export type DebugEvaluation =
-  /** A hovered local, read by netcoredbg; expands through DAP variables. */
+  /** A hovered local, read by the debug adapter; expands through DAP variables. */
   | (Omit<DapVariable, "name" | "variablesReference"> & {
       kind: "value";
       variablesReference?: number;

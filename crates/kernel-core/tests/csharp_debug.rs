@@ -1,5 +1,5 @@
 use codingpad_kernel_core::{
-    canonical_script_path, resolve_netcoredbg,
+    canonical_script_path, resolve_csharp_debug_adapter,
     secrets::{SecretStore, Vault},
     DebugEvent, DebugStackFrame, KernelEvent, Language, Supervisor,
 };
@@ -9,10 +9,14 @@ use std::{
 };
 use tokio::{sync::mpsc, time::timeout};
 
-fn skip_without_netcoredbg(test_name: &str) -> bool {
-    match resolve_netcoredbg(None) {
+fn skip_without_debug_adapter(test_name: &str) -> bool {
+    match resolve_csharp_debug_adapter(None) {
         Ok(_) => false,
         Err(reason) => {
+            assert!(
+                std::env::var("CODINGPAD_REQUIRE_CSHARP_DEBUGGER").as_deref() != Ok("1"),
+                "{test_name}: {reason}"
+            );
             eprintln!("SKIPPING {test_name}: {reason}");
             true
         }
@@ -21,7 +25,7 @@ fn skip_without_netcoredbg(test_name: &str) -> bool {
 
 #[tokio::test]
 async fn csharp_debug_pauses_at_two_breakpoints_continues_and_run_ignores_breakpoints() {
-    if skip_without_netcoredbg(
+    if skip_without_debug_adapter(
         "csharp_debug_pauses_at_two_breakpoints_continues_and_run_ignores_breakpoints",
     ) {
         return;
@@ -199,7 +203,7 @@ async fn csharp_debug_pauses_at_two_breakpoints_continues_and_run_ignores_breakp
 
 #[tokio::test]
 async fn csharp_debug_unsaved_script_stop_while_paused_keeps_warm_kernel_intact() {
-    if skip_without_netcoredbg(
+    if skip_without_debug_adapter(
         "csharp_debug_unsaved_script_stop_while_paused_keeps_warm_kernel_intact",
     ) {
         return;
@@ -350,7 +354,7 @@ async fn csharp_saved_script_errors_preserve_real_path_and_script_flag() {
 
 #[tokio::test]
 async fn csharp_debug_retains_kernel_for_expand_paging_export_and_returns_to_warm_on_run() {
-    if skip_without_netcoredbg(
+    if skip_without_debug_adapter(
         "csharp_debug_retains_kernel_for_expand_paging_export_and_returns_to_warm_on_run",
     ) {
         return;
@@ -580,7 +584,7 @@ async fn csharp_debug_retains_kernel_for_expand_paging_export_and_returns_to_war
 
 #[tokio::test]
 async fn csharp_debug_applies_breakpoints_toggled_during_startup() {
-    if skip_without_netcoredbg("csharp_debug_applies_breakpoints_toggled_during_startup") {
+    if skip_without_debug_adapter("csharp_debug_applies_breakpoints_toggled_during_startup") {
         return;
     }
 
@@ -695,7 +699,7 @@ async fn csharp_debug_applies_breakpoints_toggled_during_startup() {
 
 #[tokio::test]
 async fn csharp_debug_matches_run_working_directory_and_script_nuget_discovery() {
-    if skip_without_netcoredbg(
+    if skip_without_debug_adapter(
         "csharp_debug_matches_run_working_directory_and_script_nuget_discovery",
     ) {
         return;
@@ -805,7 +809,7 @@ async fn csharp_debug_matches_run_working_directory_and_script_nuget_discovery()
 
 #[tokio::test]
 async fn csharp_debug_applies_breakpoints_toggled_during_reserved_preparation() {
-    if skip_without_netcoredbg(
+    if skip_without_debug_adapter(
         "csharp_debug_applies_breakpoints_toggled_during_reserved_preparation",
     ) {
         return;
@@ -911,7 +915,7 @@ async fn csharp_debug_applies_breakpoints_toggled_during_reserved_preparation() 
 
 #[tokio::test]
 async fn csharp_debug_reservation_clears_on_drop_and_stop_during_preparation() {
-    if skip_without_netcoredbg(
+    if skip_without_debug_adapter(
         "csharp_debug_reservation_clears_on_drop_and_stop_during_preparation",
     ) {
         return;
@@ -1049,8 +1053,9 @@ async fn next_pause(
 
 #[tokio::test]
 async fn csharp_debug_step_over_into_out_jmc_dump_bcl_and_top_level_finish() {
-    if skip_without_netcoredbg("csharp_debug_step_over_into_out_jmc_dump_bcl_and_top_level_finish")
-    {
+    if skip_without_debug_adapter(
+        "csharp_debug_step_over_into_out_jmc_dump_bcl_and_top_level_finish",
+    ) {
         return;
     }
 
@@ -1299,7 +1304,7 @@ fn local_package(root: &std::path::Path, id: &str, code: &str) {
 
 #[tokio::test]
 async fn csharp_debug_step_into_nuget_package_with_pdb_stays_in_script() {
-    if skip_without_netcoredbg("csharp_debug_step_into_nuget_package_with_pdb_stays_in_script") {
+    if skip_without_debug_adapter("csharp_debug_step_into_nuget_package_with_pdb_stays_in_script") {
         return;
     }
 
@@ -1442,7 +1447,7 @@ async fn csharp_debug_step_into_nuget_package_with_pdb_stays_in_script() {
 
 #[tokio::test]
 async fn csharp_debug_async_await_and_lambda_stepping() {
-    if skip_without_netcoredbg("csharp_debug_async_await_and_lambda_stepping") {
+    if skip_without_debug_adapter("csharp_debug_async_await_and_lambda_stepping") {
         return;
     }
 
@@ -1620,7 +1625,7 @@ async fn check_conditional_loop(
     initial: &str,
     queued: bool,
     edited: Option<&str>,
-    error: Option<&str>,
+    error: Option<&[&str]>,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("conditional.cs");
@@ -1722,7 +1727,11 @@ async fn check_conditional_loop(
         if let Some(expected) = error {
             assert_eq!(errors.len(), 1);
             assert_eq!(resume_notes, 1);
-            assert!(errors[0].contains(expected), "{}", errors[0]);
+            assert!(
+                expected.iter().any(|text| errors[0].contains(text)),
+                "{}",
+                errors[0]
+            );
         } else {
             assert!(errors.is_empty(), "{errors:?}");
             assert_eq!(resume_notes, 0);
@@ -1737,7 +1746,7 @@ async fn check_conditional_loop(
 
 #[tokio::test]
 async fn csharp_debug_queued_condition_stops_only_at_iteration_fifty() {
-    if skip_without_netcoredbg("csharp_debug_queued_condition_stops_only_at_iteration_fifty") {
+    if skip_without_debug_adapter("csharp_debug_queued_condition_stops_only_at_iteration_fifty") {
         return;
     }
     check_conditional_loop("i == 50", true, None, None).await;
@@ -1745,7 +1754,7 @@ async fn csharp_debug_queued_condition_stops_only_at_iteration_fifty() {
 
 #[tokio::test]
 async fn csharp_debug_condition_can_change_while_paused() {
-    if skip_without_netcoredbg("csharp_debug_condition_can_change_while_paused") {
+    if skip_without_debug_adapter("csharp_debug_condition_can_change_while_paused") {
         return;
     }
     check_conditional_loop("i == 20", false, Some("i == 80"), None).await;
@@ -1753,14 +1762,23 @@ async fn csharp_debug_condition_can_change_while_paused() {
 
 #[tokio::test]
 async fn csharp_debug_reports_invalid_conditions_once_and_resumes() {
-    if skip_without_netcoredbg("csharp_debug_reports_invalid_conditions_once_and_resumes") {
+    if skip_without_debug_adapter("csharp_debug_reports_invalid_conditions_once_and_resumes") {
         return;
     }
     for (condition, error) in [
-        ("i ==", "Expected expression"),
-        ("missingName", "does not exist in the current context"),
-        ("i", "must evaluate to a boolean"),
-        ("x => x == 1", "not implemented"),
+        (
+            "i ==",
+            &["Expected expression", "malformed or incomplete syntax"][..],
+        ),
+        (
+            "missingName",
+            &[
+                "does not exist in the current context",
+                "could not be resolved",
+            ][..],
+        ),
+        ("i", &["must evaluate to a boolean"][..]),
+        ("x => x == 1", &["not implemented"][..]),
     ] {
         check_conditional_loop(condition, false, None, Some(error)).await;
     }
@@ -1768,7 +1786,7 @@ async fn csharp_debug_reports_invalid_conditions_once_and_resumes() {
 
 #[tokio::test]
 async fn csharp_debug_preserves_valid_condition_on_the_failed_breakpoints_line() {
-    if skip_without_netcoredbg(
+    if skip_without_debug_adapter(
         "csharp_debug_preserves_valid_condition_on_the_failed_breakpoints_line",
     ) {
         return;
@@ -1828,7 +1846,7 @@ async fn csharp_debug_preserves_valid_condition_on_the_failed_breakpoints_line()
 
 #[tokio::test]
 async fn csharp_debug_inspects_script_frames_and_pages_large_lists() {
-    if skip_without_netcoredbg("csharp_debug_inspects_script_frames_and_pages_large_lists") {
+    if skip_without_debug_adapter("csharp_debug_inspects_script_frames_and_pages_large_lists") {
         return;
     }
 
@@ -1940,29 +1958,28 @@ class InnerObject { public System.Collections.Generic.List<int> Items = new(); }
                 > 0
         );
 
-        let t0 = std::time::Instant::now();
-        let list = children(sup, generation, named(&current, "big"), 0, 100).await;
-        let list_elapsed = t0.elapsed();
-        assert_eq!(named(&list, "_size")["value"], "100000");
-        let backing = named(&list, "_items");
-        assert_eq!(backing["namedVariables"], 100_000);
-        assert!(backing.get("indexedVariables").is_none());
-        let t0 = std::time::Instant::now();
-        let first = children(sup, generation, backing, 0, 100).await;
-        let first_elapsed = t0.elapsed();
-        let t0 = std::time::Instant::now();
-        let last = children(sup, generation, backing, 99_900, 100).await;
-        let last_elapsed = t0.elapsed();
+        let list = named(&current, "big");
+        let fields = children(sup, generation, list, 0, 100).await;
+        let (backing, first, next_offset) =
+            if let Some(backing) = fields.iter().find(|row| row["name"] == "_items") {
+                assert_eq!(named(&fields, "_size")["value"], "100000");
+                assert_eq!(backing["namedVariables"], 100_000);
+                (
+                    backing.clone(),
+                    children(sup, generation, backing, 0, 100).await,
+                    99_900,
+                )
+            } else {
+                assert_eq!(list["indexedVariables"], 100_000);
+                (list.clone(), fields, 100)
+            };
+        let next = children(sup, generation, &backing, next_offset, 100).await;
         assert_eq!(first.len(), 100);
         assert_eq!(first[0]["name"], "[0]");
         assert_eq!(first[99]["value"], "99");
-        assert_eq!(last.len(), 100);
-        assert_eq!(last[0]["name"], "[99900]");
-        assert_eq!(last[99]["value"], "99999");
-        eprintln!(
-            "netcoredbg 100,000-item List<int>: {} members in {:.2?}; first 100 in {:.2?}; last 100 in {:.2?}",
-            list.len(), list_elapsed, first_elapsed, last_elapsed,
-        );
+        assert_eq!(next.len(), 100);
+        assert_eq!(next[0]["name"], format!("[{next_offset}]"));
+        assert_eq!(next[99]["value"], (next_offset + 99).to_string());
         assert!(sup
             .debug_variables(
                 SCRIPT_ID,
@@ -2253,8 +2270,63 @@ impl Evaluating {
 }
 
 #[tokio::test]
+async fn csharp_debug_uses_collection_proxy_views_when_available() {
+    if skip_without_debug_adapter("csharp_debug_uses_collection_proxy_views_when_available") {
+        return;
+    }
+    const SOURCE: &str = r#"
+var map = new Dictionary<string, int> { ["answer"] = 42 };
+var set = new HashSet<int> { 7, 11 };
+Console.WriteLine(map.Count + set.Count);
+"#;
+    let script = pause_script(
+        "dbg-collection-proxies",
+        SOURCE,
+        &["Console.WriteLine(map.Count + set.Count);"],
+    )
+    .await;
+    let map = script.hover("map").await;
+    let set = script.hover("set").await;
+    let map_rows = script.variables(&map["variablesReference"]).await;
+    let set_rows = script.variables(&set["variablesReference"]).await;
+    if resolve_csharp_debug_adapter(None).unwrap().is_dncdbg() {
+        assert_eq!(map["indexedVariables"], 1);
+        assert!(
+            map_rows
+                .iter()
+                .any(|row| row["name"] == "[0]" && row["value"] == "42"),
+            "{map_rows:?}"
+        );
+        assert_eq!(set["indexedVariables"], 2);
+        assert_eq!(set_rows[0]["name"], "[0]");
+        assert_eq!(set_rows[0]["value"], "7");
+        assert_eq!(set_rows[1]["value"], "11");
+    } else {
+        assert!(map_rows.iter().any(|row| row["name"] == "_entries"));
+        assert!(set_rows.iter().any(|row| row["name"] == "_entries"));
+    }
+    script.supervisor.shutdown().await;
+}
+
+async fn list_items(
+    script: &Evaluating,
+    list: &serde_json::Value,
+    size: u32,
+) -> Vec<serde_json::Value> {
+    let rows = script.variables(&list["variablesReference"]).await;
+    if let Some(items) = rows.iter().find(|row| row["name"] == "_items") {
+        assert!(rows.iter().any(|row| row["name"] == "_size"
+            && row["value"].as_str().and_then(|value| value.parse().ok()) == Some(size)));
+        script.variables(&items["variablesReference"]).await
+    } else {
+        assert_eq!(list["indexedVariables"], size);
+        rows
+    }
+}
+
+#[tokio::test]
 async fn csharp_debug_hovers_and_evaluates_in_the_paused_frame() {
-    if skip_without_netcoredbg("csharp_debug_hovers_and_evaluates_in_the_paused_frame") {
+    if skip_without_debug_adapter("csharp_debug_hovers_and_evaluates_in_the_paused_frame") {
         return;
     }
 
@@ -2312,12 +2384,7 @@ class Counter
     let people = script.hover("people").await;
     assert_eq!(people["kind"], "value");
     assert_eq!(people["type"], "System.Collections.Generic.List<Person>");
-    let fields = script.variables(&people["variablesReference"]).await;
-    let field = |name: &str| fields.iter().find(|row| row["name"] == name).unwrap();
-    assert_eq!(field("_size")["value"], "3");
-    let items = script
-        .variables(&field("_items")["variablesReference"])
-        .await;
+    let items = list_items(&script, &people, 3).await;
     let first = script.variables(&items[0]["variablesReference"]).await;
     assert!(first
         .iter()
@@ -2461,7 +2528,7 @@ class Counter
 
 #[tokio::test]
 async fn csharp_debug_hover_runs_no_code() {
-    if skip_without_netcoredbg("csharp_debug_hover_runs_no_code") {
+    if skip_without_debug_adapter("csharp_debug_hover_runs_no_code") {
         return;
     }
 
@@ -2475,6 +2542,7 @@ class Counter
 {
     public int Calls;
     public int Bump => ++Calls;
+    public override string ToString() => (++Calls).ToString();
 
     public void Run()
     {
@@ -2498,9 +2566,7 @@ class Counter
     // What the popover reads to show a list's items at once runs nothing of the
     // script's.
     let people = script.hover("people").await;
-    let fields = script.variables(&people["variablesReference"]).await;
-    let items = fields.iter().find(|row| row["name"] == "_items").unwrap();
-    script.variables(&items["variablesReference"]).await;
+    assert_eq!(list_items(&script, &people, 1).await[0]["name"], "[0]");
     assert_eq!(script.value("c.Calls").await, 0);
 
     // In a method: `this` and locals have values, its members do not.
@@ -2517,7 +2583,7 @@ class Counter
 
 #[tokio::test]
 async fn csharp_debug_evaluation_runs_an_expression_exactly_once() {
-    if skip_without_netcoredbg("csharp_debug_evaluation_runs_an_expression_exactly_once") {
+    if skip_without_debug_adapter("csharp_debug_evaluation_runs_an_expression_exactly_once") {
         return;
     }
 
@@ -2571,7 +2637,7 @@ class Counter
 
 #[tokio::test]
 async fn csharp_debug_first_slow_evaluation_has_the_whole_time_limit() {
-    if skip_without_netcoredbg("csharp_debug_first_slow_evaluation_has_the_whole_time_limit") {
+    if skip_without_debug_adapter("csharp_debug_first_slow_evaluation_has_the_whole_time_limit") {
         return;
     }
 
@@ -2595,7 +2661,7 @@ class Counter
 
 #[tokio::test]
 async fn csharp_debug_a_slow_compile_runs_nothing() {
-    if skip_without_netcoredbg("csharp_debug_a_slow_compile_runs_nothing") {
+    if skip_without_debug_adapter("csharp_debug_a_slow_compile_runs_nothing") {
         return;
     }
 
@@ -2627,7 +2693,8 @@ class Counter
 
 #[tokio::test]
 async fn csharp_debug_evaluation_refuses_only_real_uses_of_frame_locals() {
-    if skip_without_netcoredbg("csharp_debug_evaluation_refuses_only_real_uses_of_frame_locals") {
+    if skip_without_debug_adapter("csharp_debug_evaluation_refuses_only_real_uses_of_frame_locals")
+    {
         return;
     }
 
@@ -2724,7 +2791,7 @@ class Work
 
 #[tokio::test]
 async fn csharp_debug_unreadable_this_is_named_only_for_bare_members() {
-    if skip_without_netcoredbg("csharp_debug_unreadable_this_is_named_only_for_bare_members") {
+    if skip_without_debug_adapter("csharp_debug_unreadable_this_is_named_only_for_bare_members") {
         return;
     }
 
@@ -2760,7 +2827,7 @@ ref struct Buffer
 
 #[tokio::test]
 async fn csharp_debug_evaluation_refuses_writes_that_would_only_change_a_copy() {
-    if skip_without_netcoredbg(
+    if skip_without_debug_adapter(
         "csharp_debug_evaluation_refuses_writes_that_would_only_change_a_copy",
     ) {
         return;
@@ -2938,7 +3005,7 @@ static class Extensions
 
 #[tokio::test]
 async fn csharp_debug_labels_what_an_evaluation_writes() {
-    if skip_without_netcoredbg("csharp_debug_labels_what_an_evaluation_writes") {
+    if skip_without_debug_adapter("csharp_debug_labels_what_an_evaluation_writes") {
         return;
     }
 
@@ -2986,7 +3053,7 @@ class Counter
 
 #[tokio::test]
 async fn csharp_debug_evaluates_in_every_kind_of_script_frame() {
-    if skip_without_netcoredbg("csharp_debug_evaluates_in_every_kind_of_script_frame") {
+    if skip_without_debug_adapter("csharp_debug_evaluates_in_every_kind_of_script_frame") {
         return;
     }
 
@@ -3065,7 +3132,7 @@ static class Util
 
 #[tokio::test]
 async fn csharp_debug_evaluation_timeout_keeps_the_session_and_a_second_ends_it() {
-    if skip_without_netcoredbg(
+    if skip_without_debug_adapter(
         "csharp_debug_evaluation_timeout_keeps_the_session_and_a_second_ends_it",
     ) {
         return;
@@ -3114,7 +3181,7 @@ class Counter
 
 #[tokio::test]
 async fn csharp_debug_getter_abort_in_variables_counts_as_a_timeout() {
-    if skip_without_netcoredbg("csharp_debug_getter_abort_in_variables_counts_as_a_timeout") {
+    if skip_without_debug_adapter("csharp_debug_getter_abort_in_variables_counts_as_a_timeout") {
         return;
     }
 
@@ -3153,7 +3220,7 @@ class Counter
 
 #[tokio::test]
 async fn csharp_debug_helper_reset_empties_its_value_slots() {
-    if skip_without_netcoredbg("csharp_debug_helper_reset_empties_its_value_slots") {
+    if skip_without_debug_adapter("csharp_debug_helper_reset_empties_its_value_slots") {
         return;
     }
 
@@ -3191,7 +3258,7 @@ class Thing { }
 
 #[tokio::test]
 async fn csharp_debug_evaluation_that_ends_the_process_ends_the_session_cleanly() {
-    if skip_without_netcoredbg(
+    if skip_without_debug_adapter(
         "csharp_debug_evaluation_that_ends_the_process_ends_the_session_cleanly",
     ) {
         return;

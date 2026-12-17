@@ -14,7 +14,8 @@ use crate::{
 include!(concat!(env!("OUT_DIR"), "/csharp_assets.rs"));
 
 pub(crate) const NOT_FOUND: &str = ".NET was not found.";
-pub const NETCOREDBG_ENV: &str = "CODINGPAD_NETCOREDBG";
+const NETCOREDBG_ENV: &str = "CODINGPAD_NETCOREDBG";
+const DNCDBG_ENV: &str = "CODINGPAD_DNCDBG";
 
 pub(super) struct Installation {
     executable: PathBuf,
@@ -66,20 +67,37 @@ pub(super) async fn command(
     Ok((command, prepared.files))
 }
 
-fn netcoredbg_executable_name() -> &'static str {
-    if cfg!(windows) {
-        "netcoredbg.exe"
-    } else {
-        "netcoredbg"
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdapterKind {
+    Dncdbg,
+    Netcoredbg,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsharpDebugAdapter {
+    pub executable: PathBuf,
+    pub(crate) kind: AdapterKind,
+}
+
+impl CsharpDebugAdapter {
+    pub fn is_dncdbg(&self) -> bool {
+        self.kind == AdapterKind::Dncdbg
     }
 }
 
-/// Locate the netcoredbg executable for C# debugging:
-/// 1. `CODINGPAD_NETCOREDBG` environment variable (explicit override)
-/// 2. Dev location `target/tools/netcoredbg/netcoredbg[.exe]` (populated by `just fetch-netcoredbg`)
-/// 3. Optional app data directory `tools/netcoredbg/netcoredbg[.exe]`
-pub fn resolve_netcoredbg(data_dir: Option<&Path>) -> Result<PathBuf, String> {
-    let override_path = std::env::var_os(NETCOREDBG_ENV).map(PathBuf::from);
+fn dncdbg_executable_name() -> &'static str {
+    if cfg!(windows) {
+        "dncdbg.exe"
+    } else {
+        "dncdbg"
+    }
+}
+
+/// Locate the C# adapter, preferring explicit overrides, then development
+/// tools, then tools in the app data directory.
+pub fn resolve_csharp_debug_adapter(data_dir: Option<&Path>) -> Result<CsharpDebugAdapter, String> {
+    let netcoredbg = std::env::var_os(NETCOREDBG_ENV);
+    let dncdbg = std::env::var_os(DNCDBG_ENV);
     let mut roots = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         roots.push(exe);
@@ -87,88 +105,136 @@ pub fn resolve_netcoredbg(data_dir: Option<&Path>) -> Result<PathBuf, String> {
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd);
     }
-    resolve_netcoredbg_from(override_path.as_deref(), &roots, data_dir)
+    resolve_csharp_debug_adapter_from(
+        netcoredbg.as_deref().map(Path::new),
+        dncdbg.as_deref().map(Path::new),
+        &roots,
+        data_dir,
+    )
 }
 
-fn resolve_netcoredbg_from(
-    env_override: Option<&Path>,
+fn resolve_csharp_debug_adapter_from(
+    netcoredbg: Option<&Path>,
+    dncdbg: Option<&Path>,
     search_roots: &[PathBuf],
     data_dir: Option<&Path>,
-) -> Result<PathBuf, String> {
-    let exe_name = netcoredbg_executable_name();
-    if let Some(path) = env_override.filter(|value| !value.as_os_str().is_empty()) {
-        if path.is_file() {
-            return Ok(path.to_path_buf());
+) -> Result<CsharpDebugAdapter, String> {
+    let exe_name = dncdbg_executable_name();
+    for (path, env, kind) in [
+        (netcoredbg, NETCOREDBG_ENV, AdapterKind::Netcoredbg),
+        (dncdbg, DNCDBG_ENV, AdapterKind::Dncdbg),
+    ] {
+        if let Some(path) = path {
+            if path.is_file() {
+                return Ok(CsharpDebugAdapter {
+                    executable: path.to_path_buf(),
+                    kind,
+                });
+            }
+            return Err(format!(
+                "C# debugger not found at {env} ({}). Set {env} to a valid adapter executable or unset it and run `just fetch-dncdbg`.",
+                path.display()
+            ));
         }
-        return Err(format!(
-            "C# debugger not found at {NETCOREDBG_ENV} ({}). Set {NETCOREDBG_ENV} to a valid {exe_name} executable or unset it and run `just fetch-netcoredbg`.",
-            path.display()
-        ));
     }
 
+    let default_adapter = |executable| CsharpDebugAdapter {
+        executable,
+        kind: AdapterKind::Dncdbg,
+    };
     for root in search_roots {
         for ancestor in root.ancestors() {
             let candidate = ancestor
                 .join("target")
                 .join("tools")
-                .join("netcoredbg")
+                .join("dncdbg")
                 .join(exe_name);
             if candidate.is_file() {
-                return Ok(candidate);
+                return Ok(default_adapter(candidate));
             }
             if ancestor.file_name().is_some_and(|name| name == "target") {
-                let sibling = ancestor.join("tools").join("netcoredbg").join(exe_name);
+                let sibling = ancestor.join("tools").join("dncdbg").join(exe_name);
                 if sibling.is_file() {
-                    return Ok(sibling);
+                    return Ok(default_adapter(sibling));
                 }
             }
         }
     }
 
     if let Some(data_dir) = data_dir {
-        let candidate = data_dir.join("tools").join("netcoredbg").join(exe_name);
+        let candidate = data_dir.join("tools").join("dncdbg").join(exe_name);
         if candidate.is_file() {
-            return Ok(candidate);
+            return Ok(default_adapter(candidate));
         }
     }
 
     Err(format!(
-        "C# debugger not found. Run `just fetch-netcoredbg` to install netcoredbg for development, or set {NETCOREDBG_ENV} to the {exe_name} executable."
+        "C# debugger not found. Run `just fetch-dncdbg` to install it for development, or set {DNCDBG_ENV} to the {exe_name} executable."
     ))
 }
 
 /// Build the generic DAP adapter launch description for starting a fresh C#
-/// kernel under netcoredbg, communicating kernel JSON-RPC over a separate
+/// kernel under the adapter, communicating kernel JSON-RPC over a separate
 /// authenticated loopback TCP socket.
 pub(super) fn debug_launch(
-    netcoredbg: PathBuf,
+    adapter: CsharpDebugAdapter,
     prepared: &PreparedLaunch,
     port: u16,
     token_hex: &str,
     cwd: &Path,
 ) -> DapAdapterLaunch {
+    let mut launch_arguments = json!({
+        "program": prepared.executable.to_string_lossy(),
+        "args": ["exec", "--fx-version", prepared.version, prepared.kernel_dll.to_string_lossy()],
+        "cwd": cwd.to_string_lossy(),
+        "env": {
+            "CODINGPAD_KERNEL_PORT": port.to_string(),
+            "CODINGPAD_KERNEL_TOKEN": token_hex,
+        },
+        "stopAtEntry": false,
+        "justMyCode": true,
+    });
+    if adapter.kind == AdapterKind::Dncdbg {
+        launch_arguments["env"]["DNCDBG_MEMBERS_PER_PAGE_LIMIT"] =
+            json!(crate::dap::MAX_VARIABLE_PAGE.to_string());
+        launch_arguments["env"]["DNCDBG_NORMAL_EVAL_TIMEOUT"] =
+            json!(crate::csharp_debug_eval::ABORT_AFTER
+                .as_millis()
+                .to_string());
+        // Scope reads also serve hover. Avoid calling user-defined ToString overrides.
+        launch_arguments["expressionEvaluationOptions"] = json!({ "allowToString": false });
+    }
     DapAdapterLaunch {
-        program: netcoredbg,
+        program: adapter.executable,
         args: vec!["--interpreter=vscode".into()],
         adapter_id: "coreclr".into(),
-        launch_arguments: json!({
-            "program": prepared.executable.to_string_lossy(),
-            "args": [
-                "exec",
-                "--fx-version",
-                prepared.version,
-                prepared.kernel_dll.to_string_lossy(),
-            ],
-            "cwd": cwd.to_string_lossy(),
-            "env": {
-                "CODINGPAD_KERNEL_PORT": port.to_string(),
-                "CODINGPAD_KERNEL_TOKEN": token_hex,
-            },
-            "stopAtEntry": false,
-            "justMyCode": true,
-        }),
+        launch_arguments,
+        continuation_paging: adapter.kind == AdapterKind::Dncdbg,
+        evaluate_conditions_on_stop: adapter.kind == AdapterKind::Dncdbg,
+        capture_runtime_type: adapter.kind == AdapterKind::Dncdbg,
+        format_variable: Some(format_csharp_variable),
         format_script_frame_name: Some(format_csharp_frame_name),
         watch_reply: Some(crate::csharp_debug_eval::watch_reply),
+    }
+}
+
+/// dncdbg reports logical collection sizes in the runtime's DebuggerDisplay
+/// summary. Expose those to the Variables tree as DAP counts.
+fn format_csharp_variable(row: &mut serde_json::Value) {
+    let ty = row["type"].as_str().unwrap_or_default();
+    if ["List", "Dictionary", "HashSet"].iter().any(|kind| {
+        ty.strip_prefix("System.Collections.Generic.")
+            .and_then(|ty| ty.strip_prefix(kind))
+            .is_some_and(|ty| ty.starts_with('<'))
+    }) {
+        if let Some(count) = row["value"]
+            .as_str()
+            .and_then(|value| value.strip_prefix("Count = "))
+            .and_then(|count| count.parse::<u32>().ok())
+        {
+            row["indexedVariables"] = json!(count);
+            row["continuationPaging"] = json!(true);
+        }
     }
 }
 
@@ -176,11 +242,7 @@ pub(super) fn debug_launch(
 /// statements, local functions, async state machines, and lambdas are readable
 /// in the call stack.
 pub(crate) fn format_csharp_frame_name(raw: &str) -> String {
-    let params = raw
-        .rfind('(')
-        .filter(|_| raw.ends_with(')'))
-        .map(|start| &raw[start..])
-        .unwrap_or("()");
+    let raw = raw.split_once('(').map_or(raw, |(name, _)| name);
 
     // Local functions (sync or async): e.g.
     // `Program.<<Main>$>g__Add|0_0()` -> `Add()`
@@ -196,12 +258,10 @@ pub(crate) fn format_csharp_frame_name(raw: &str) -> String {
                 .next()
                 .unwrap_or("")
                 .trim_end_matches('.');
-            let is_async = raw.ends_with(".MoveNext()");
-            let display_params = if is_async { "()" } else { params };
             if prefix.is_empty() || prefix == "Program" {
-                return format!("{local_name}{display_params}");
+                return format!("{local_name}()");
             }
-            return format!("{prefix}.{local_name}{display_params}");
+            return format!("{prefix}.{local_name}()");
         }
     }
 
@@ -237,7 +297,7 @@ pub(crate) fn format_csharp_frame_name(raw: &str) -> String {
     }
 
     // Async state machine on a script type: `Helper.<ComputeAsync>d__2.MoveNext()` -> `Helper.ComputeAsync()`
-    if let Some(before_move_next) = raw.strip_suffix(".MoveNext()") {
+    if let Some(before_move_next) = raw.strip_suffix(".MoveNext") {
         if let Some(d_pos) = before_move_next.rfind(">d__") {
             let before = &before_move_next[..d_pos];
             if let Some(open) = before.rfind('<') {
@@ -253,7 +313,11 @@ pub(crate) fn format_csharp_frame_name(raw: &str) -> String {
         }
     }
 
-    raw.to_owned()
+    if raw.starts_with('<') && raw.ends_with('>') {
+        // dncdbg already labels anonymous functions.
+        return raw.to_owned();
+    }
+    format!("{raw}()")
 }
 
 async fn prepare(executable: PathBuf) -> Result<Installation, String> {
@@ -312,42 +376,43 @@ mod tests {
     }
 
     #[test]
-    fn resolve_netcoredbg_prefers_env_then_dev_folder_and_reports_clear_error() {
+    fn resolves_adapter_overrides_before_dev_then_app_data() {
+        use super::{resolve_csharp_debug_adapter_from as resolve, AdapterKind};
         let root = tempfile::tempdir().unwrap();
-        let exe_name = super::netcoredbg_executable_name();
+        let exe_name = super::dncdbg_executable_name();
+        let roots = [root.path().join("target/debug/deps")];
+        let data = root.path().join("data");
+        let app_exe = data.join("tools/dncdbg").join(exe_name);
+        let dev_exe = root.path().join("target/tools/dncdbg").join(exe_name);
 
-        let missing =
-            super::resolve_netcoredbg_from(None, &[root.path().to_path_buf()], None).unwrap_err();
-        assert!(missing.starts_with("C# debugger not found."));
-
-        let bad_env = root.path().join("does-not-exist");
-        let missing_env =
-            super::resolve_netcoredbg_from(Some(&bad_env), &[root.path().to_path_buf()], None)
-                .unwrap_err();
-        assert!(missing_env.starts_with("C# debugger not found"));
-
-        let dev_exe = root
-            .path()
-            .join("target")
-            .join("tools")
-            .join("netcoredbg")
-            .join(exe_name);
-        std::fs::create_dir_all(dev_exe.parent().unwrap()).unwrap();
-        std::fs::write(&dev_exe, b"").unwrap();
-        let nested = root.path().join("target").join("debug").join("deps");
-        std::fs::create_dir_all(&nested).unwrap();
-        assert_eq!(
-            super::resolve_netcoredbg_from(None, &[nested], None).unwrap(),
-            dev_exe
-        );
+        let missing = resolve(None, None, &roots, Some(&data)).unwrap_err();
+        assert!(missing.contains("just fetch-dncdbg"));
+        for path in [&app_exe, &dev_exe] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+            assert_eq!(
+                resolve(None, None, &roots, Some(&data)).unwrap().executable,
+                *path
+            );
+        }
 
         let override_exe = root.path().join(exe_name);
         std::fs::write(&override_exe, b"").unwrap();
-        assert_eq!(
-            super::resolve_netcoredbg_from(Some(&override_exe), &[root.path().to_path_buf()], None)
-                .unwrap(),
-            override_exe
+        let adapter = resolve(None, Some(&override_exe), &roots, Some(&data)).unwrap();
+        assert_eq!(adapter.executable, override_exe);
+        assert_eq!(adapter.kind, AdapterKind::Dncdbg);
+        let adapter = resolve(Some(&app_exe), Some(&override_exe), &roots, Some(&data)).unwrap();
+        assert_eq!(adapter.executable, app_exe);
+        assert_eq!(adapter.kind, AdapterKind::Netcoredbg);
+        let missing = root.path().join("missing");
+        assert!(
+            resolve(Some(&missing), Some(&override_exe), &roots, Some(&data))
+                .unwrap_err()
+                .contains("CODINGPAD_NETCOREDBG")
         );
+        assert!(resolve(None, Some(&missing), &roots, Some(&data))
+            .unwrap_err()
+            .contains("CODINGPAD_DNCDBG"));
     }
 
     #[test]

@@ -14,6 +14,7 @@ type DapContainer = {
   variablesReference: number;
   namedVariables?: number;
   indexedVariables?: number;
+  continuationPaging?: boolean;
 };
 
 type DapScope = DapContainer & { name: string; expensive: boolean };
@@ -61,7 +62,7 @@ function stringNode(value: string): DumpNode {
   return dumpString(value);
 }
 
-/** netcoredbg values and containers as DumpTree nodes, for one paused frame. */
+/** DAP values and containers as DumpTree nodes, for one paused frame. */
 export function variableTree(inspection: VariableInspection, signal: AbortSignal) {
   const loaders = new Map<string, () => Promise<DumpNode>>();
   const { scriptId, generation, frameId } = inspection;
@@ -127,13 +128,16 @@ export function variableTree(inspection: VariableInspection, signal: AbortSignal
     inspectList = false,
   ): Promise<DumpNode> {
     if (count === 0 || container.variablesReference <= 0) return object(type, []);
-    if (count !== undefined && count > PAGE_SIZE) {
+    if (!container.continuationPaging && count !== undefined && count > PAGE_SIZE) {
       return object(type, ranges(container, start, count), count);
     }
+    const pageSize = container.continuationPaging && count !== undefined
+      ? Math.min(count - start, PAGE_SIZE)
+      : count ?? PAGE_SIZE;
     const variables = await request<DapVariable[]>("debug_variables", {
       reference: container.variablesReference,
       start,
-      count: count ?? PAGE_SIZE,
+      count: pageSize,
     });
     // netcoredbg exposes List<T> as CLR members. Its backing array can have
     // spare capacity, so inspect only the logical items identified by _size.
@@ -153,12 +157,13 @@ export function variableTree(inspection: VariableInspection, signal: AbortSignal
     const node = object(type, variables.filter(isVisibleVariable).map((variable) => ({
       name: variable.name,
       value: variableNode(variable),
-    })));
-    if (count === undefined && variables.length === PAGE_SIZE) {
+    })), container.continuationPaging ? count : undefined);
+    const next = start + variables.length;
+    if (variables.length === PAGE_SIZE && (count === undefined || next < count)) {
       return {
         ...node,
-        handle: register(() => loadChildren(container, type, start + PAGE_SIZE, undefined)),
-        next: String(start + PAGE_SIZE),
+        handle: register(() => loadChildren(container, type, next, count)),
+        next: String(next),
       };
     }
     return node;

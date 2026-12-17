@@ -646,7 +646,8 @@ export default function App() {
     if (
       installingToolchain.current ||
       running.current.has(script.id) ||
-      script.controlling
+      script.controlling ||
+      closing
     )
       return;
     if (scriptLanguage(script) === "plaintext") {
@@ -798,7 +799,8 @@ export default function App() {
     if (
       installingToolchain.current ||
       running.current.has(script.id) ||
-      script.controlling
+      script.controlling ||
+      closing
     )
       return;
     if (scriptLanguage(script) !== "csharp") return;
@@ -1837,10 +1839,11 @@ export default function App() {
     selectedDebugFrame.line !== active.debug?.pausedLine
       ? selectedDebugFrame.line
       : null;
+  // A run started while a tab closes could outlive the tab.
   const runDisabled =
-    !runnable || active.running || active.controlling || installProgress !== null;
+    !runnable || active.running || active.controlling || closing || installProgress !== null;
   const debugDisabled =
-    !debuggable || active.running || active.controlling || installProgress !== null;
+    !debuggable || active.running || active.controlling || closing || installProgress !== null;
   const sidebarToggleLabel = sidebarCollapsed ? "Show sidebar" : "Hide sidebar";
 
   return (

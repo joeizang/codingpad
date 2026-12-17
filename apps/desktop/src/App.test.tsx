@@ -407,6 +407,31 @@ test("tabs preserve source and close their kernel", async () => {
   );
 });
 
+test("Run and Debug wait while a tab is closing", async () => {
+  let finishClose!: () => void;
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "close_script") {
+      return await new Promise<void>((resolve) => {
+        finishClose = resolve;
+      });
+    }
+    return undefined;
+  });
+  render(<App />);
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: "Close Scratch 1.py" }));
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("close_script", expect.anything()),
+  );
+  expect(screen.getByRole("button", { name: /^Run/ })).toBeDisabled();
+  expect(screen.getByRole("button", { name: /^Debug/ })).toBeDisabled();
+  await act(async () => finishClose());
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: /^Run/ })).toBeEnabled(),
+  );
+  expect(invoke).not.toHaveBeenCalledWith("run_script", expect.anything());
+});
+
 test("running script cannot be submitted twice", async () => {
   let finish!: (value: { ok: boolean }) => void;
   invoke.mockReturnValue(
@@ -2406,6 +2431,7 @@ test.each(["paused", "running"])("Stop clears %s debug state and ignores a late 
   await screen.findByText("Stopped");
 
   act(() => debugChannel!.onmessage({ ...pause, generation: 2 }));
+  act(() => debugChannel!.onmessage({ kind: "continued", threadId: 7 }));
   expect(within(screen.getByRole("region", { name: "Results" })).getByRole("status")).toHaveTextContent(/^Stopped$/);
   expect(screen.getByRole("button", { name: /^Run/ })).toBeEnabled();
   expect(screen.queryByRole("complementary", { name: "Debugger" })).not.toBeInTheDocument();

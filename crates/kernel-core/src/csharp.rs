@@ -201,10 +201,12 @@ pub(super) fn debug_launch(
             json!(crate::csharp_debug_eval::ABORT_AFTER
                 .as_millis()
                 .to_string());
-        // dncdbg 1.4.0 tries to set THREAD_RUN on every enumerated CLR
-        // thread, including a retiring idle worker still on the debugger's
-        // list. Keep the debug kernel's pool workers alive until it exits.
+        // dncdbg 1.4.0 sets THREAD_RUN on every enumerated CLR thread.
+        // A worker that exits before the CLR dispatches its exit callback
+        // makes Continue fail. Retain idle pool workers and avoid the
+        // short-lived background JIT worker for this debug kernel.
         launch_arguments["env"]["DOTNET_ThreadPool_ThreadTimeoutMs"] = json!("-1");
+        launch_arguments["env"]["DOTNET_TieredCompilation"] = json!("0");
         // Scope reads also serve hover. Avoid calling user-defined ToString overrides.
         launch_arguments["expressionEvaluationOptions"] = json!({ "allowToString": false });
     }

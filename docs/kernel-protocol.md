@@ -585,8 +585,19 @@ filled.
 
 Expressions cannot use `await`, and cannot assign to one of the frame's locals or
 pass one as `ref` or `out`, because locals are copies. A lambda's own locals and
-parameters can be changed, even under the same name. Other side effects, such as
-adding to a list, do happen. The helper and the generated code are
+parameters can be changed, even under the same name. A struct local is a copy
+throughout, so the same goes for its fields and properties and for structs nested
+in them (`pair.Item1 = 5`, `outer.Inner.X++`, and `this.X = 1` in a struct's
+method): nothing is run, and the reply says the change would only affect a copy.
+Calling a method that could change such a struct is refused too: one that is not
+`readonly`, or a `this ref` extension. `ToString`, `Equals`, `GetHashCode` and
+`CompareTo` run, as does a call on a cast, `((Point)point).Length()`, which asks
+for a copy. A `readonly` setter runs: it can't change the struct, only what the
+struct refers to, as `ArraySegment<T>`'s indexer does. Anything reached through a
+reference (`person.Age = 31`, `points[0].X = 1`) really changes the paused
+script, as do other side effects, such as adding to a list.
+
+The helper and the generated code are
 `[DebuggerNonUserCode]`, emit no symbols, and are never stopping points.
 netcoredbg ignores breakpoints during an evaluation. The debug kernel compiles a
 small expression at start-up, so the first evaluation at a breakpoint does not
@@ -600,6 +611,9 @@ pay for Roslyn's start-up.
   for (a capture that no lambda or `async` method shares).
 - Use a tuple's element names: write `Item1`.
 - Use a method's type parameter, such as `typeof(T)`.
+- Tell whether a method that is not `readonly` changes its struct, so it refuses
+  some that don't. It can't see a change made through an interface, a delegate
+  or a `ref` local inside a lambda, which only the copy gets.
 - Read object locals after the script itself unloads a module (a collectible
   `AssemblyLoadContext`), because of the netcoredbg limit above.
 

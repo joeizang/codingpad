@@ -458,7 +458,7 @@ public sealed class DebugEval : IDebugCarrier
         for (var attempt = 0; ; attempt++)
         {
             var (compilation, method) = Generate(current, expression, parameters, missing, scoped ? enclosing : [], isVoid);
-            CheckLocals(compilation, method, parameters.Count);
+            CheckLocals(compilation, method, parameters);
             using var image = new MemoryStream();
             var result = compilation.Emit(image);
             if (result.Success)
@@ -596,7 +596,7 @@ public sealed class DebugEval : IDebugCarrier
     /// Refuse what the generated locals cannot stand in for. Names are resolved by
     /// Roslyn, so a lambda's own local, a member or a string is not mistaken for
     /// one of the frame's.
-    private static void CheckLocals(CSharpCompilation compilation, MethodDeclarationSyntax method, int readable)
+    private static void CheckLocals(CSharpCompilation compilation, MethodDeclarationSyntax method, List<Parameter> parameters)
     {
         var model = compilation.GetSemanticModel(method.SyntaxTree);
         // The frame's locals: first those with a value, then the unreadable ones.
@@ -604,22 +604,50 @@ public sealed class DebugEval : IDebugCarrier
             .Select(statement => model.GetDeclaredSymbol(statement.Declaration.Variables[0]))
             .ToList();
         var expression = method.Body.Statements.Last();
-        int Local(SyntaxNode node)
+        ISymbol? Symbol(SyntaxNode node)
         {
             var info = model.GetSymbolInfo(node);
-            var symbol = info.Symbol ?? info.CandidateSymbols.FirstOrDefault();
+            return info.Symbol ?? info.CandidateSymbols.FirstOrDefault();
+        }
+        int Local(SyntaxNode node)
+        {
+            var symbol = Symbol(node);
             return locals.FindIndex(local => SymbolEqualityComparer.Default.Equals(local, symbol));
         }
 
         foreach (var name in expression.DescendantNodes().OfType<IdentifierNameSyntax>())
-            if (Local(name) >= readable)
+            if (Local(name) >= parameters.Count)
                 throw new Unavailable($"Could not read the local '{Spelled(name)}', so nothing was run. " +
                     "Span<T> and other ref structs, and nint, can't be read while debugging.");
 
-        // Locals are passed by value, so writing one would look like it worked
-        // and change nothing in the paused script.
+        // The frame local whose copy `value` is stored in: a local holding a
+        // value, or a struct reached from one without passing through a
+        // reference. Writing there never reaches the paused script.
+        IdentifierNameSyntax? CopyOf(ExpressionSyntax value)
+        {
+            value = Unwrapped(value);
+            if (value is IdentifierNameSyntax name)
+            {
+                var index = Local(name);
+                // The value decides: its static type may be `dynamic`.
+                return index >= 0 && parameters[index].Value is ValueType ? name : null;
+            }
+            if (model.GetTypeInfo(value).Type?.IsValueType != true) return null;
+            // A static or `ref` member is stored somewhere else.
+            if (Symbol(value) is { IsStatic: true } or IFieldSymbol { RefKind: not RefKind.None } or
+                IPropertySymbol { RefKind: not RefKind.None }) return null;
+            return Receiver(value) is { } receiver ? CopyOf(receiver) : null;
+        }
+
+        // Locals are passed by value, so writing one, or part of one, would look
+        // like it worked and change nothing in the paused script.
         foreach (var node in expression.DescendantNodes())
         {
+            if (node is InvocationExpressionSyntax invocation)
+            {
+                CheckCall(invocation);
+                continue;
+            }
             var target = node switch
             {
                 AssignmentExpressionSyntax assignment => assignment.Left,
@@ -630,8 +658,48 @@ public sealed class DebugEval : IDebugCarrier
             };
             if (target is null) continue;
             foreach (var written in Targets(target))
-                if (Local(written) >= 0)
-                    throw new Unavailable($"Changing the local variable '{Spelled(written)}' isn't supported while paused.");
+            {
+                if (written is IdentifierNameSyntax)
+                {
+                    if (Local(written) >= 0)
+                        throw new Unavailable($"Changing the local variable '{Spelled(written)}' isn't supported while paused.");
+                    continue;
+                }
+                if (Receiver(written) is not { } receiver || CopyOf(receiver) is not { } local) continue;
+                var stored = Symbol(written) switch
+                {
+                    IFieldSymbol field => !field.IsStatic && field.RefKind == RefKind.None,
+                    // A `readonly` setter can't change the struct itself, so it
+                    // writes through to something shared, as `ArraySegment<T>` does.
+                    IPropertySymbol property => !property.IsStatic && property.SetMethod is { IsReadOnly: false },
+                    IEventSymbol @event => !@event.IsStatic,
+                    // An inline array's element, or a member bound at run time.
+                    null => written is ElementAccessExpressionSyntax ||
+                        model.GetTypeInfo(receiver).Type?.TypeKind == TypeKind.Dynamic,
+                    _ => false
+                };
+                if (stored)
+                    throw new Unavailable($"Changing '{Source(written)}' would only affect a copy of '{Spelled(local)}', so nothing was run.");
+            }
+        }
+
+        // A method that isn't `readonly` may change the struct it is called on.
+        void CheckCall(InvocationExpressionSyntax invocation)
+        {
+            if (invocation.Expression is not (MemberAccessExpressionSyntax or MemberBindingExpressionSyntax) ||
+                Symbol(invocation.Expression) is not IMethodSymbol called ||
+                Receiver(invocation.Expression) is not { } receiver)
+                return;
+            var mutates = called.ReducedFrom is { } extension
+                ? extension.Parameters[0].RefKind == RefKind.Ref
+                : !called.IsStatic && !called.IsReadOnly && called.ContainingType.IsValueType &&
+                    // Not marked `readonly` on tuples and most structs, but by
+                    // contract they change nothing.
+                    called.Name is not ("ToString" or "Equals" or "GetHashCode" or "CompareTo");
+            if (mutates && CopyOf(receiver) is { } local)
+                throw new Unavailable($"'{called.Name}' could change '{Source(receiver)}', but it would only affect a copy of " +
+                    $"'{Spelled(local)}', so nothing was run. If it changes nothing, cast to run it on the copy: " +
+                    $"(({called.ReceiverType!.ToMinimalDisplayString(model, invocation.SpanStart)}){Source(receiver)}).{called.Name}(…)");
         }
 
         static string Spelled(SyntaxNode node)
@@ -640,14 +708,32 @@ public sealed class DebugEval : IDebugCarrier
             return name == ThisName ? "this" : name;
         }
 
-        // `x`, `(x)`, `x!` and each part of `(x, y)`.
-        static IEnumerable<ExpressionSyntax> Targets(ExpressionSyntax target) => target switch
+        static string Source(SyntaxNode node) => node.ToString().Replace(ThisName, "this");
+
+        // What a member or element is taken from, including after `?.`.
+        static ExpressionSyntax? Receiver(ExpressionSyntax member) => member switch
         {
-            ParenthesizedExpressionSyntax parentheses => Targets(parentheses.Expression),
-            PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } suppressed => Targets(suppressed.Operand),
+            MemberAccessExpressionSyntax access => access.Expression,
+            ElementAccessExpressionSyntax element => element.Expression,
+            MemberBindingExpressionSyntax or ElementBindingExpressionSyntax => member.Ancestors()
+                .OfType<ConditionalAccessExpressionSyntax>()
+                .FirstOrDefault(access => access.WhenNotNull.Span.Contains(member.Span))?.Expression,
+            _ => null
+        };
+
+        // `x`, `(x)` and `x!`.
+        static ExpressionSyntax Unwrapped(ExpressionSyntax value) => value switch
+        {
+            ParenthesizedExpressionSyntax parentheses => Unwrapped(parentheses.Expression),
+            PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } suppressed => Unwrapped(suppressed.Operand),
+            _ => value
+        };
+
+        // What is written: the target, or each part of `(x, y.z)`.
+        static IEnumerable<ExpressionSyntax> Targets(ExpressionSyntax target) => Unwrapped(target) switch
+        {
             TupleExpressionSyntax tuple => tuple.Arguments.SelectMany(argument => Targets(argument.Expression)),
-            IdentifierNameSyntax => [target],
-            _ => []
+            var single => [single]
         };
     }
 

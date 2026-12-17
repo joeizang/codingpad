@@ -2723,6 +2723,184 @@ class Work
 }
 
 #[tokio::test]
+async fn csharp_debug_evaluation_refuses_writes_that_would_only_change_a_copy() {
+    if skip_without_netcoredbg(
+        "csharp_debug_evaluation_refuses_writes_that_would_only_change_a_copy",
+    ) {
+        return;
+    }
+
+    const SOURCE: &str = r#"
+using System.Collections.Generic;
+var pair = (1, "one");
+var point = new Point { X = 1 };
+var outer = new Outer();
+var person = new Person { Age = 30 };
+var holder = new Holder();
+var points = new[] { new Point() };
+var segment = new ArraySegment<int>(new[] { 1, 2 });
+var buffer = new Buffer();
+var numbers = new List<int> { 1, 2 }.GetEnumerator();
+object boxed = new Point { X = 1 };
+Point? maybe = new Point { X = 1 };
+var when = new DateTime(2026, 1, 2);
+Console.WriteLine(pair.Item1 + point.X + outer.Inner.X + person.Age + holder.Point.X);
+Console.WriteLine(string.Concat(points.Length, segment.Count, buffer[0], numbers.Current, boxed, maybe, when));
+point.Inside();
+
+struct Point
+{
+    public int X;
+    public int Count { get; set; }
+    public void Move() => X++;
+    public readonly int Twice() => X * 2;
+    public int Length() => X;
+    public void Inside()
+    {
+        Console.WriteLine(X);
+    }
+}
+struct Outer
+{
+    public Point Inner;
+    public Holder Held;
+    public Outer() => Held = new Holder();
+}
+class Person
+{
+    public int Age { get; set; }
+}
+class Holder
+{
+    public Point Point;
+    public int Touched;
+    public int Touch() => ++Touched;
+}
+[System.Runtime.CompilerServices.InlineArray(2)]
+struct Buffer
+{
+    private int element;
+}
+static class Extensions
+{
+    public static void Reset(this ref Point point) => point.X = 0;
+}
+"#;
+
+    let mut script = pause_script(
+        "dbg-copies",
+        SOURCE,
+        &[
+            "Console.WriteLine(pair.Item1 + point.X + outer.Inner.X + person.Age + holder.Point.X);",
+            "Console.WriteLine(string.Concat(points.Length, segment.Count, buffer[0], numbers.Current, boxed, maybe, when));",
+            "Console.WriteLine(X);",
+        ],
+    )
+    .await;
+
+    for (expression, target, local) in [
+        ("pair.Item1 = 5", "pair.Item1", "pair"),
+        ("point.X = 5", "point.X", "point"),
+        ("point.X += 1", "point.X", "point"),
+        ("point.X++", "point.X", "point"),
+        ("--(point).X", "(point).X", "point"),
+        ("point.Count = 5", "point.Count", "point"),
+        ("outer.Inner.X = 1", "outer.Inner.X", "outer"),
+        ("outer.Held = null", "outer.Held", "outer"),
+        ("int.TryParse(\"5\", out point.X)", "point.X", "point"),
+        ("Interlocked.Increment(ref point.X)", "point.X", "point"),
+        ("(person.Age, pair.Item1) = (1, 2)", "pair.Item1", "pair"),
+        ("buffer[0] = 1", "buffer[0]", "buffer"),
+        ("boxed.X = 5", "boxed.X", "boxed"),
+        // The paused script's code must not run before the refusal.
+        ("holder.Touch() + (point.X = 5)", "point.X", "point"),
+    ] {
+        assert_eq!(
+            script.error(expression).await,
+            format!(
+                "Changing '{target}' would only affect a copy of '{local}', so nothing was run."
+            ),
+            "{expression}"
+        );
+    }
+    assert_eq!(script.value("holder.Touched").await, 0);
+
+    for (expression, method, receiver, local) in [
+        ("point.Move()", "Move", "point", "point"),
+        ("outer.Inner.Move()", "Move", "outer.Inner", "outer"),
+        ("point.Reset()", "Reset", "point", "point"),
+        ("numbers.MoveNext()", "MoveNext", "numbers", "numbers"),
+        ("maybe?.Move()", "Move", "maybe", "maybe"),
+        ("point.Length()", "Length", "point", "point"),
+    ] {
+        let message = script.error(expression).await;
+        assert!(
+            message.starts_with(&format!(
+                "'{method}' could change '{receiver}', but it would only affect a copy of '{local}', so nothing was run."
+            )),
+            "{expression}: {message}"
+        );
+    }
+
+    // Calls that can't change the copy, or that ask for one.
+    assert_eq!(script.value("((Point)point).Length()").await, 1);
+    assert_eq!(script.value("point.Twice()").await, 2);
+    assert_eq!(script.value("pair.ToString()").await, "(1, one)");
+    assert_eq!(script.value("point.Equals(point)").await, true);
+    assert_eq!(script.value("when.AddDays(1).Day").await, 3);
+    assert_eq!(script.value("maybe.GetValueOrDefault().X").await, 1);
+    // A value that isn't a frame local's is nobody's to keep.
+    assert_eq!(script.value("new Point { X = 4 }.X").await, 4);
+    assert_eq!(script.value("(pair with { Item1 = 7 }).Item1").await, 7);
+
+    // Writes that reach the heap change the paused script.
+    assert_eq!(script.value("outer.Held.Point.X = 3").await, 3);
+    assert_eq!(script.value("holder.Point.X = 8").await, 8);
+    assert_eq!(script.value("points[0].X = 9").await, 9);
+    assert_eq!(script.value("segment[0] = 6").await, 6);
+    assert_eq!(script.value("person.Age = 31").await, 31);
+
+    script.step_over().await;
+    let person = script.hover("person").await;
+    let fields = script.variables(&person["variablesReference"]).await;
+    assert!(
+        fields
+            .iter()
+            .any(|row| row["name"] == "Age" && row["value"] == "31"),
+        "{fields:?}"
+    );
+    assert_eq!(script.value("holder.Point.X").await, 8);
+    assert_eq!(script.value("points[0].X").await, 9);
+    assert_eq!(script.value("segment.Array[0]").await, 6);
+    assert_eq!(
+        script.value("point.X + pair.Item1 + outer.Inner.X").await,
+        2
+    );
+
+    // In a struct's method `this` is a copy too, also when written bare.
+    script.resume().await;
+    for (expression, target) in [("this.X = 5", "this.X"), ("X++", "this.X")] {
+        assert_eq!(
+            script.error(expression).await,
+            format!("Changing '{target}' would only affect a copy of 'this', so nothing was run.")
+        );
+    }
+    assert!(script
+        .error("Move()")
+        .await
+        .starts_with("'Move' could change 'this', but it would only affect a copy of 'this'"));
+    assert_eq!(script.value("X + Twice()").await, 3);
+
+    script
+        .supervisor
+        .debug_continue(script.id, None)
+        .await
+        .unwrap();
+    let (result, errors) = script.finish().await;
+    assert!(result.ok, "{errors}");
+}
+
+#[tokio::test]
 async fn csharp_debug_labels_what_an_evaluation_writes() {
     if skip_without_netcoredbg("csharp_debug_labels_what_an_evaluation_writes") {
         return;

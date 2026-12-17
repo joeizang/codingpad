@@ -1995,15 +1995,31 @@ impl Supervisor {
 
     pub async fn close(&self, script_id: &str) {
         let active_debug = self.lock_debug_sessions().get(script_id).cloned();
+        let slot = self.kernels.lock().await.get(script_id).cloned();
+        if let Some(slot) = &slot {
+            slot.closed.send_replace(true);
+        }
         if let Some(debug) = active_debug {
+            // A reservation or adapter handshake may only watch the stop
+            // signal. A running script can observe closure first.
             debug.stop.send_replace(true);
             drop(debug.done.lock().await);
         }
-        let slot = self.kernels.lock().await.get(script_id).cloned();
+        let slot = match slot {
+            Some(slot) => Some(slot),
+            None => {
+                // A reserved debug session may have created its slot while
+                // close was cancelling it.
+                let slot = self.kernels.lock().await.get(script_id).cloned();
+                if let Some(slot) = &slot {
+                    slot.closed.send_replace(true);
+                }
+                slot
+            }
+        };
         let mut retired = None;
         let mut old_debug = None;
         if let Some(slot) = slot {
-            slot.closed.send_replace(true);
             {
                 let mut guard = slot.state.lock().await;
                 old_debug = guard.debug_kernel.take();

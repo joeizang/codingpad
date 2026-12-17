@@ -192,20 +192,30 @@ fn kill_process_tree(child: &mut Child) {
     let _ = child.start_kill();
 }
 
+/// Accept connections until one presents the token. Each connection is read on
+/// its own task, so a silent stranger cannot hold up the kernel, and the kernel
+/// is never dropped for being slow to send the token on a loaded machine.
+///
+/// Not cancel-safe: dropping the future closes connections it already accepted,
+/// so pin it once and keep polling it. The caller bounds the wait.
 async fn accept_kernel(listener: &TcpListener, token: &[u8; 32]) -> std::io::Result<TcpStream> {
+    let mut handshakes = tokio::task::JoinSet::new();
     loop {
-        let (mut stream, _) = listener.accept().await?;
-        let mut received = [0u8; 32];
-        if matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                stream.read_exact(&mut received),
-            )
-            .await,
-            Ok(Ok(_))
-        ) && &received == token
-        {
-            return Ok(stream);
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (mut stream, _) = accepted?;
+                let token = *token;
+                handshakes.spawn(async move {
+                    let mut received = [0u8; 32];
+                    stream.read_exact(&mut received).await.ok()?;
+                    (received == token).then_some(stream)
+                });
+            }
+            Some(handshake) = handshakes.join_next() => {
+                if let Ok(Some(stream)) = handshake {
+                    return Ok(stream);
+                }
+            }
         }
     }
 }

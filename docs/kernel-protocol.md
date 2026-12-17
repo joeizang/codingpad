@@ -441,9 +441,10 @@ collections into lazy ranges and shows their logical totals where known. A
 100,000-item collection has 1,000-item groups containing 100-item pages, and
 only opening a page requests its entries. For `List<T>`, the view uses `_size`
 and `_items` to page the backing array up to the list's logical size when both
-members are usable. Otherwise it pages the adapter's members. Dictionary,
-HashSet and LINQ iterator views show the adapter's CLR members, with the same
-bounded paging for arrays such as a Dictionary's `_entries`.
+members are usable, and an empty list shows no members. Otherwise it pages the
+adapter's members. Dictionary, HashSet and LINQ iterator views show the
+adapter's CLR members, with the same bounded paging for arrays such as a
+Dictionary's `_entries`.
 
 A DAP value of `null` is a leaf even when the adapter supplies a reference.
 String previews use the dump tree's 10,000-character cap and truncation marker.

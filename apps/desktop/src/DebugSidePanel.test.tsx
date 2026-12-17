@@ -203,6 +203,31 @@ test("shows the list total and reaches the last item in two range expansions", a
   });
 });
 
+test("shows an empty List without its CLR members", async () => {
+  const list = "System.Collections.Generic.List<int>";
+  // netcoredbg 3.2.0 gives the empty backing array of `new List<int>()` no reference.
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "debug_scopes") return [{ ...localsScope, namedVariables: 1 }];
+    if (args.reference === 1) return [
+      { name: "empty", value: `{${list}}`, type: list, variablesReference: 2 },
+    ];
+    if (args.reference === 2) return [
+      { name: "_items", value: "{int[0]}", type: "int[]", variablesReference: 0 },
+      { name: "_size", value: "0", type: "int", variablesReference: 0 },
+      { name: "Count", value: "0", type: "int", variablesReference: 0 },
+    ];
+    throw new Error(`Unexpected variables request ${JSON.stringify(args)}`);
+  });
+  render(pausedPanel());
+  await variablesPanel().findByText("empty");
+  fireEvent.click(variableRow("empty").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("(0)")).toBeInTheDocument();
+  for (const name of ["_items", "_size", "Count"]) {
+    expect(variablesPanel().queryByText(name)).not.toBeInTheDocument();
+  }
+  expect(invoke).toHaveBeenCalledTimes(3);
+});
+
 test("caps long strings at the dump limit and displays the original length", async () => {
   const text = "x".repeat(1_000_000);
   invoke.mockImplementation(async (command) => command === "debug_scopes" ? [localsScope] : [
@@ -290,8 +315,13 @@ test("filters debugger artifacts and keeps captured fields and the collapsed sta
   const exception = "{System.Reflection.TargetParameterCountException}";
   const rows = [
     { name: "<temporary>", value: "1", variablesReference: 0 },
-    { name: "closure__DisplayClass0_0", value: "{}", variablesReference: 2 },
-    { name: "frame.<>8__locals1", value: "{}", variablesReference: 3 },
+    { name: "<>8__locals1", value: "{}", variablesReference: 2 },
+    { name: "<>4__this", value: "{}", variablesReference: 3 },
+    { name: "CS$<>8__locals1", value: "{}", variablesReference: 7 },
+    { name: "My__DisplayClass", value: "5", variablesReference: 0 },
+    { name: "__DisplayClass", value: "7", variablesReference: 0 },
+    { name: "Item1", value: "1", variablesReference: 0 },
+    { name: "Item2", value: "2", variablesReference: 0 },
     { name: "captured", value: "42", variablesReference: 0 },
     { name: "Item", value: exception, variablesReference: 4 },
     { name: "System.Collections.IList.Item", value: exception, variablesReference: 5 },
@@ -311,7 +341,10 @@ test("filters debugger artifacts and keeps captured fields and the collapsed sta
   await variablesPanel().findByText("captured");
   expect(variableRow("captured").getByText("42")).toBeInTheDocument();
   expect(variableRow("Item").getByText("12")).toBeInTheDocument();
-  for (const name of ["<temporary>", "closure__DisplayClass0_0", "frame.<>8__locals1", "System.Collections.IList.Item", "Shared"]) {
+  for (const [name, value] of [["My__DisplayClass", "5"], ["__DisplayClass", "7"], ["Item1", "1"], ["Item2", "2"]]) {
+    expect(variableRow(name).getByText(value)).toBeInTheDocument();
+  }
+  for (const name of ["<temporary>", "<>8__locals1", "<>4__this", "CS$<>8__locals1", "System.Collections.IList.Item", "Shared"]) {
     expect(variablesPanel().queryByText(name)).not.toBeInTheDocument();
   }
   expect(invoke).toHaveBeenCalledTimes(2);

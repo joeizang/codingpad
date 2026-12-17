@@ -27,8 +27,9 @@ function object(type: string, fields: Fields, total?: number): Extract<DumpNode,
 }
 
 function isVisibleVariable({ name, value }: DapVariable): boolean {
-  // netcoredbg also returns captured locals under their source names.
-  if (name.startsWith("<") || name.includes("__DisplayClass") || name.includes("<>8__locals")) {
+  // These prefixes cannot start a user's identifier. netcoredbg also returns
+  // captured locals under their source names.
+  if (name.startsWith("<") || name.startsWith("CS$<")) {
     return false;
   }
   const indexer = name === "Item" || name.endsWith(".Item");
@@ -139,9 +140,13 @@ function variableTree(inspection: VariableInspection, signal: AbortSignal) {
       const items = variables.find((variable) => variable.name === "_items");
       const sizeText = variables.find((variable) => variable.name === "_size")?.value ?? "";
       const size = Number(sizeText);
-      if (items && items.variablesReference > 0 && items.variablesReference !== container.variablesReference &&
-          /^\d+$/.test(sizeText) && Number.isSafeInteger(size) && size <= (childCount(items) ?? size)) {
-        return loadChildren(items, type, 0, size);
+      if (items && /^\d+$/.test(sizeText) && Number.isSafeInteger(size)) {
+        // An empty list's backing array has no reference, so check the size first.
+        if (size === 0) return object(type, [], 0);
+        if (items.variablesReference > 0 && items.variablesReference !== container.variablesReference &&
+            size <= (childCount(items) ?? size)) {
+          return loadChildren(items, type, 0, size);
+        }
       }
     }
     const node = object(type, variables.filter(isVisibleVariable).map((variable) => ({

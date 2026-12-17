@@ -27,7 +27,8 @@ run:
 # Build this platform's installer under target/release/bundle (D29, D39).
 bundle:
     npm --prefix apps/desktop ci
-    npm --prefix apps/desktop run tauri -- build
+    {{if os() == "windows" { "python" } else { "python3" }}} tools/fetch-dncdbg.py --bundle-config
+    npm --prefix apps/desktop run tauri -- build --config "{{justfile_directory()}}/target/bundle-tools/tauri.conf.json"
 
 # Measure performance targets (D38, D48, D55). Needs a desktop session; Windows skips app metrics.
 bench:

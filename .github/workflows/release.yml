@@ -9,7 +9,13 @@ on:
     branches: [master]
     paths:
       - .github/workflows/release.yml
-      - apps/desktop/src-tauri/tauri.macos.conf.json
+      - apps/desktop/src-tauri/tauri*.conf.json
+      - apps/desktop/src-tauri/src/main.rs
+      - crates/kernel-core/src/csharp.rs
+      - crates/kernel-core/src/lib.rs
+      - justfile
+      - THIRD_PARTY_NOTICES.md
+      - tools/fetch-dncdbg.py
       - apps/desktop/src-tauri/icons/icon.icns
       - tools/github/render-homebrew-cask.sh
   push:
@@ -90,7 +96,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config \
-            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm2cpio cpio
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -101,6 +107,12 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
+
+      - name: Set up Python on Windows
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
         with:
@@ -116,7 +128,47 @@ jobs:
       - name: just bundle
         run: just bundle
 
-      - name: Verify the macOS bundle
+      - name: Verify the Linux installers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bundle="$PWD/target/release/bundle"
+          unpacked=$(mktemp -d)
+          trap 'rm -rf "$unpacked"' EXIT
+
+          check_resources() {
+            local resources="$1/usr/lib/CodingPad"
+            test -x "$resources/tools/dncdbg/dncdbg"
+            test -f "$resources/tools/dncdbg/libdbgshim.so"
+            cmp THIRD_PARTY_NOTICES.md "$resources/THIRD_PARTY_NOTICES.md"
+            ls -l "$resources/tools/dncdbg"
+          }
+
+          dpkg-deb -x "$bundle"/deb/*.deb "$unpacked/deb"
+          check_resources "$unpacked/deb"
+
+          mkdir "$unpacked/rpm"
+          rpm2cpio "$bundle"/rpm/*.rpm | (cd "$unpacked/rpm" && cpio -id --quiet)
+          check_resources "$unpacked/rpm"
+
+          (cd "$unpacked" && "$bundle"/appimage/*.AppImage --appimage-extract > /dev/null)
+          check_resources "$unpacked/squashfs-root"
+
+      - name: Verify the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem target/release/bundle/nsis/*-setup.exe
+          $unpacked = Join-Path $env:RUNNER_TEMP 'codingpad-nsis'
+          & "$env:ProgramFiles/7-Zip/7z.exe" x $installer.FullName "-o$unpacked" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract the NSIS installer' }
+          foreach ($resource in @('tools/dncdbg/dncdbg.exe', 'tools/dncdbg/dbgshim.dll', 'THIRD_PARTY_NOTICES.md')) {
+            $path = Join-Path $unpacked $resource
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing NSIS resource $resource" }
+            Get-Item -LiteralPath $path
+          }
+
+      - name: Verify the macOS installer
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -126,8 +178,30 @@ jobs:
             X64) arch=x64 ;;
             *) echo "Unsupported macOS runner architecture $RUNNER_ARCH" >&2; exit 1 ;;
           esac
-          codesign --verify --deep --strict target/release/bundle/macos/CodingPad.app
-          hdiutil verify "target/release/bundle/dmg/CodingPad_${version}_${arch}.dmg"
+          dmg="target/release/bundle/dmg/CodingPad_${version}_${arch}.dmg"
+          hdiutil verify "$dmg"
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount" && rmdir "$mount"' EXIT
+          app="$mount/CodingPad.app"
+          resources="$app/Contents/Resources"
+          codesign --verify --deep --strict "$app"
+          cmp THIRD_PARTY_NOTICES.md "$resources/THIRD_PARTY_NOTICES.md"
+          if [ "$RUNNER_ARCH" = ARM64 ]; then
+            adapter="$resources/tools/dncdbg"
+            test -x "$adapter/dncdbg"
+            for binary in "$adapter/dncdbg" "$adapter/libdbgshim.dylib"; do
+              codesign --verify --strict "$binary"
+            done
+            ls -l "$adapter"
+          else
+            unexpected=$(find "$app" \( -name 'dncdbg*' -o -name 'libdbgshim.dylib' \) -print)
+            if [ -n "$unexpected" ]; then
+              echo "::error::Unexpected dncdbg payload in Intel DMG: $unexpected"
+              exit 1
+            fi
+            echo "Intel DMG omits dncdbg"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -453,6 +453,37 @@ expanded, hides compiler-generated names and indexers that return
 `TargetParameterCountException`, and displays captures exposed under their
 source names.
 
+For conditional breakpoints (M9.5), the desktop sends C# breakpoints as
+`{ line, condition?, revision? }` objects when starting Debug and when editing
+an active session. These edits use the same startup queue as plain breakpoints.
+The host sends `line` and optional `condition` in DAP
+`setBreakpoints.arguments.breakpoints[]`. An empty condition in the editor
+clears it. Adding a conditional breakpoint creates nothing until Save: the draft
+is never sent to the adapter, and Cancel or Escape leaves no breakpoint.
+Breakpoints and their conditions live only while the tab is open (D79).
+
+Conditions must evaluate to a Boolean in netcoredbg's expression evaluator,
+which does not support lambdas or LINQ. netcoredbg 3.2.0 verifies the source
+location independently of the condition. If evaluation fails on a hit, it
+emits a `breakpoint` changed event with the evaluation error and then sends an
+ordinary `stopped` event. The host recognizes the condition-error messages
+from netcoredbg and dncdbg. It matches the adapter breakpoint ID and the
+echoed condition against the current request before emitting
+`{ kind: "breakpointError", breakpoint, message }` with the requested line,
+condition, and editor revision. The editor marks the breakpoint and displays
+the error. The host disables the failed condition for the current run.
+
+The following breakpoint stop can resume automatically when its top frame
+is in the script on the failed breakpoint's bound line and no other enabled
+breakpoint is bound there. If the stop includes `hitBreakpointIds`, they
+must identify only the failed breakpoint. An intervening breakpoint edit or
+an interrupted step keeps the stop visible. The host writes a one-line note
+to stderr when it resumes. Like any resume, this ends the pause, so earlier
+`generation` values and variable references are rejected. A matched
+condition-error stop that interrupts a step or fails to resume can pause with
+reason `breakpointConditionError`. Editing the condition or starting another
+debug run retries it.
+
 Directives are parsed before restore/compile, using a shared model intended for
 M2.4's shadow project. Invalid directives send line-based `diagnostics` and an
 error node without executing source. NuGet restore uses the bundled client

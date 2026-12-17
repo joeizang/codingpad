@@ -9,7 +9,7 @@ import {
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App from "./App";
 import { resetPendingCrashForTests } from "./crash";
-import type { DebugEvent, KernelEvent } from "./protocol";
+import type { DebugEvent, EditorBreakpoint, KernelEvent } from "./protocol";
 import { resetUpdateCheckForTests } from "./updates";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -46,13 +46,15 @@ vi.mock("./CodeEditor", () => ({
     pausedLine,
     inspectedLine,
     onToggleBreakpoint,
+    onEditBreakpoint,
   }: {
     toolchainVersion?: number;
     compileDiagnostics?: { message: string }[];
-    breakpoints?: number[];
+    breakpoints?: EditorBreakpoint[];
     pausedLine?: number | null;
     inspectedLine?: number | null;
     onToggleBreakpoint?: (line: number) => void;
+    onEditBreakpoint?: (line: number) => void;
     source: string;
     onChange: (source: string) => void;
     onDiagnostics?: (summary: {
@@ -63,7 +65,7 @@ vi.mock("./CodeEditor", () => ({
   }) => (
     <div>
       <span data-testid="compiler-diagnostics">{compileDiagnostics?.map((d) => d.message).join(";")}</span>
-      <span data-testid="editor-breakpoints">{(breakpoints ?? []).join(",")}</span>
+      <span data-testid="editor-breakpoints">{breakpoints?.map(({ line }) => line).join(",")}</span>
       <span data-testid="editor-paused-line">{pausedLine ?? ""}</span>
       <span data-testid="editor-inspected-line">{inspectedLine ?? ""}</span>
       {onToggleBreakpoint && (
@@ -79,6 +81,13 @@ vi.mock("./CodeEditor", () => ({
             onClick={() => onToggleBreakpoint(4)}
           />
         </>
+      )}
+      {onEditBreakpoint && (
+        <button type="button" onClick={() => onEditBreakpoint(2)}>
+          {breakpoints?.some(({ line }) => line === 2)
+            ? "Edit breakpoint line 2"
+            : "Add conditional breakpoint line 2"}
+        </button>
       )}
       <textarea
         aria-label="Code"
@@ -2283,7 +2292,7 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
       "debug_script",
       expect.objectContaining({
         language: "csharp",
-        breakpoints: [2, 4],
+        breakpoints: [{ line: 2 }, { line: 4 }],
       }),
     ),
   );
@@ -2614,4 +2623,156 @@ test("F10 does nothing while the New Script menu is open", async () => {
     resolveDebug?.({ ok: true });
     await Promise.resolve();
   });
+});
+
+
+test("adds, edits, clears and removes conditions and guards debugger shortcuts and stale errors", async () => {
+  let channel: { onmessage: (event: DebugEvent) => void } | undefined;
+  let finish: (value: { ok: boolean }) => void = () => {};
+  let finishBreakpointUpdate: () => void = () => {};
+  let delayBreakpointUpdate = false;
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_script") {
+      channel = args?.onEvent as typeof channel;
+      return new Promise<{ ok: boolean }>((resolve) => { finish = resolve; });
+    }
+    if (command === "debug_set_breakpoints" && delayBreakpointUpdate) {
+      return new Promise<void>((resolve) => { finishBreakpointUpdate = resolve; });
+    }
+    return undefined;
+  });
+  render(<App />);
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: "Add conditional breakpoint line 2" }));
+  const input = () => screen.getByRole("textbox", { name: "C# condition" });
+  const dialog = () => screen.getByRole("dialog", { name: "Breakpoint on line 2" });
+  expect(input()).toHaveFocus();
+  fireEvent.change(input(), { target: { value: "i == 50" } });
+  fireEvent.keyDown(input(), { key: "F5" });
+  expect(invoke).not.toHaveBeenCalledWith("debug_script", expect.anything());
+  fireEvent.submit(dialog());
+  const edit = screen.getByRole("button", { name: "Edit breakpoint line 2" });
+  fireEvent.keyDown(window, { key: "F5" });
+  expect(invoke).toHaveBeenCalledWith("debug_script", expect.objectContaining({
+    breakpoints: [{ line: 2, condition: "i == 50", revision: 1 }],
+  }));
+
+  // Edit again while the adapter is starting.
+  fireEvent.click(edit);
+  expect(input()).toHaveValue("i == 50");
+  fireEvent.change(input(), { target: { value: "missingName" } });
+  fireEvent.submit(dialog());
+  expect(invoke).toHaveBeenCalledWith("debug_set_breakpoints", expect.objectContaining({
+    breakpoints: [{ line: 2, condition: "missingName", revision: 2 }],
+  }));
+  act(() => channel?.onmessage({
+    kind: "paused", generation: 1, line: 4, threadId: 1, source: "script.cs", reason: "breakpoint",
+  }));
+  fireEvent.click(edit);
+  act(() => channel?.onmessage({
+    kind: "breakpointError",
+    breakpoint: { line: 2, condition: "missingName", revision: 2 },
+    message: "Unknown name",
+  }));
+  expect(within(dialog()).getByRole("alert")).toHaveTextContent("Unknown name");
+  fireEvent.keyDown(input(), { key: "F5" });
+  fireEvent.keyDown(input(), { key: "F10" });
+  fireEvent.keyDown(input(), { key: "F11" });
+  expect(invoke).not.toHaveBeenCalledWith("debug_continue", expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith("debug_step_over", expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith("debug_step_into", expect.anything());
+  fireEvent.change(input(), { target: { value: "discarded" } });
+  fireEvent.keyDown(input(), { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(edit);
+  expect(input()).toHaveValue("missingName");
+  fireEvent.change(input(), { target: { value: "  " } });
+  delayBreakpointUpdate = true;
+  fireEvent.submit(dialog());
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("debug_set_breakpoints", expect.objectContaining({
+    breakpoints: [{ line: 2, revision: 3 }],
+  })));
+  fireEvent.keyDown(window, { key: "F5" });
+  expect(invoke).not.toHaveBeenCalledWith("debug_continue", expect.anything());
+  delayBreakpointUpdate = false;
+  await act(async () => finishBreakpointUpdate());
+  expect(invoke).toHaveBeenLastCalledWith("debug_continue", expect.objectContaining({ threadId: 1 }));
+  act(() => channel?.onmessage({
+    kind: "breakpointError", breakpoint: { line: 2, condition: "missingName", revision: 2 },
+    message: "Stale condition error",
+  }));
+  fireEvent.click(edit);
+  expect(within(dialog()).queryByRole("alert")).toBeNull();
+  fireEvent.click(within(dialog()).getByRole("button", { name: "Remove breakpoint" }));
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("debug_set_breakpoints", expect.objectContaining({
+    breakpoints: [],
+  })));
+  await act(async () => finish({ ok: true }));
+});
+
+test.each(["Escape", "Cancel", "backdrop"])(
+  "%s on a new conditional breakpoint leaves no breakpoint and sends nothing to the debugger",
+  async (dismissal) => {
+    let finish: (value: { ok: boolean }) => void = () => {};
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "debug_script") {
+        return new Promise<{ ok: boolean }>((resolve) => { finish = resolve; });
+      }
+      return undefined;
+    });
+    render(<App />);
+    createScript("C#");
+    fireEvent.keyDown(window, { key: "F5" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add conditional breakpoint line 2" }));
+    const dialog = screen.getByRole("dialog", { name: "Breakpoint on line 2" });
+    const input = within(dialog).getByRole("textbox", { name: "C# condition" });
+    expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("");
+    expect(within(dialog).queryByRole("button", { name: "Remove breakpoint" })).toBeNull();
+    fireEvent.change(input, { target: { value: "i == 50" } });
+    if (dismissal === "Escape") fireEvent.keyDown(input, { key: "Escape" });
+    else if (dismissal === "Cancel") fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    else fireEvent.mouseDown(dialog.parentElement!);
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("");
+    expect(screen.getByRole("button", { name: "Add conditional breakpoint line 2" })).toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("debug_set_breakpoints", expect.anything());
+    await act(async () => finish({ ok: true }));
+  },
+);
+
+test("saving a new conditional breakpoint creates it, and cancelling an edit keeps the old condition", async () => {
+  let finish: (value: { ok: boolean }) => void = () => {};
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "debug_script") {
+      return new Promise<{ ok: boolean }>((resolve) => { finish = resolve; });
+    }
+    return undefined;
+  });
+  render(<App />);
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 4" }));
+  fireEvent.keyDown(window, { key: "F5" });
+  const input = () => screen.getByRole("textbox", { name: "C# condition" });
+
+  fireEvent.click(screen.getByRole("button", { name: "Add conditional breakpoint line 2" }));
+  fireEvent.change(input(), { target: { value: "i == 50" } });
+  expect(invoke).not.toHaveBeenCalledWith("debug_set_breakpoints", expect.anything());
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save" }));
+  const saved = { line: 2, condition: "i == 50", revision: 1 };
+  expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2,4");
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("debug_set_breakpoints", expect.objectContaining({
+    breakpoints: [saved, { line: 4 }],
+  })));
+
+  invoke.mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "Edit breakpoint line 2" }));
+  fireEvent.change(input(), { target: { value: "discarded" } });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2,4");
+  expect(invoke).not.toHaveBeenCalledWith("debug_set_breakpoints", expect.anything());
+  fireEvent.click(screen.getByRole("button", { name: "Edit breakpoint line 2" }));
+  expect(input()).toHaveValue("i == 50");
+  await act(async () => finish({ ok: true }));
 });

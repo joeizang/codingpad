@@ -649,7 +649,7 @@ async fn csharp_debug_applies_breakpoints_toggled_during_startup() {
         .unwrap()
         .expect("debug startup never entered secret resolution");
     supervisor
-        .debug_set_breakpoints("dbg-queued", &[2])
+        .debug_set_breakpoints("dbg-queued", &[2.into()])
         .await
         .expect("debug_set_breakpoints during startup should succeed");
     let _ = release_tx.send(());
@@ -861,7 +861,7 @@ async fn csharp_debug_applies_breakpoints_toggled_during_reserved_preparation() 
 
     // Toggle line 2 BEFORE debug_reserved_language_at_with_data is called.
     supervisor
-        .debug_set_breakpoints("dbg-prelaunch", &[2])
+        .debug_set_breakpoints("dbg-prelaunch", &[2.into()])
         .await
         .expect("debug_set_breakpoints during reserved preparation should succeed");
 
@@ -1570,6 +1570,253 @@ async fn csharp_debug_async_await_and_lambda_stepping() {
     assert_eq!(dumps, vec![serde_json::json!(16)]);
 
     supervisor.shutdown().await;
+}
+
+const CONDITIONAL_LOOP: &str = concat!(
+    "var count = 0;\n",
+    "for (var i = 0; i < 100; i++)\n",
+    "{\n",
+    "    count++;\n",
+    "}\n",
+    "count.Dump();\n",
+);
+
+fn loop_breakpoint(condition: &str, revision: u64) -> codingpad_kernel_core::DebugBreakpoint {
+    codingpad_kernel_core::DebugBreakpoint {
+        line: 4,
+        condition: Some(condition.into()),
+        revision: Some(revision),
+    }
+}
+
+async fn assert_loop_index(supervisor: &Supervisor, pause: &PausedSnapshot, expected: &str) {
+    assert_eq!(pause.line, Some(4));
+    assert_eq!(pause.reason, "breakpoint");
+    let result = supervisor
+        .debug_dap_request(
+            "conditional-loop",
+            "evaluate",
+            Some(serde_json::json!({
+                "expression": "i", "frameId": pause.frames[0].id, "context": "watch",
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["result"], expected);
+    println!(
+        "conditional breakpoint paused with i = {}",
+        result["result"]
+    );
+}
+
+async fn check_conditional_loop(
+    initial: &str,
+    queued: bool,
+    edited: Option<&str>,
+    error: Option<&str>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conditional.cs");
+    std::fs::write(&path, CONDITIONAL_LOOP).unwrap();
+    let path = path.to_str().unwrap();
+    let supervisor = Supervisor::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let breakpoint = loop_breakpoint(initial, 1);
+    let initial = if queued {
+        &[][..]
+    } else {
+        std::slice::from_ref(&breakpoint)
+    };
+    let reservation = supervisor
+        .reserve_debug_session_with_breakpoints("conditional-loop", Language::Csharp, initial)
+        .await
+        .unwrap();
+    if queued {
+        supervisor
+            .debug_set_breakpoints("conditional-loop", std::slice::from_ref(&breakpoint))
+            .await
+            .unwrap();
+    }
+    let run = supervisor.debug_reserved_language_at_with_data(
+        reservation,
+        CONDITIONAL_LOOP,
+        Some(path),
+        None,
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+    let check = async {
+        let mut dumps = Vec::new();
+        let mut raw_stops = 0;
+        if error.is_none() {
+            let pause = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+            assert_loop_index(
+                &supervisor,
+                &pause,
+                if edited.is_some() { "20" } else { "50" },
+            )
+            .await;
+            if let Some(edited) = edited {
+                supervisor
+                    .debug_set_breakpoints("conditional-loop", &[loop_breakpoint(edited, 2)])
+                    .await
+                    .unwrap();
+            }
+            supervisor
+                .debug_continue("conditional-loop", Some(pause.thread_id))
+                .await
+                .unwrap();
+            if edited.is_some() {
+                let pause = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+                assert_loop_index(&supervisor, &pause, "80").await;
+                supervisor
+                    .debug_continue("conditional-loop", Some(pause.thread_id))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let mut errors = Vec::new();
+        let mut resume_notes = 0;
+        while let Some(event) = rx.recv().await {
+            match event {
+                DebugEvent::Paused { line, reason, .. } => {
+                    panic!("Unexpected pause at {line:?}: {reason}")
+                }
+                DebugEvent::Dap { event, .. } if event == "stopped" => raw_stops += 1,
+                DebugEvent::BreakpointError {
+                    breakpoint: failed,
+                    message,
+                } => {
+                    assert_eq!(failed, breakpoint);
+                    println!("breakpoint condition error: {message}");
+                    errors.push(message);
+                }
+                DebugEvent::Kernel {
+                    event: KernelEvent { method, params },
+                } if method == "dump" => {
+                    dumps.push(params["node"]["v"].clone());
+                }
+                DebugEvent::Kernel {
+                    event: KernelEvent { method, params },
+                } if method == "stream"
+                    && params["stream"] == "stderr"
+                    && params["text"]
+                        == "Resumed after disabling a breakpoint with a condition error\n" =>
+                {
+                    resume_notes += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(dumps, [serde_json::json!(100)]);
+        assert_eq!(raw_stops, if edited.is_some() { 2 } else { 1 });
+        if let Some(expected) = error {
+            assert_eq!(errors.len(), 1);
+            assert_eq!(resume_notes, 1);
+            assert!(errors[0].contains(expected), "{}", errors[0]);
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(resume_notes, 0);
+        }
+    };
+
+    let outcome = timeout(Duration::from_secs(50), async { tokio::join!(run, check) }).await;
+    supervisor.shutdown().await;
+    let (result, ()) = outcome.expect("Conditional breakpoint run timed out");
+    assert!(result.unwrap().ok);
+}
+
+#[tokio::test]
+async fn csharp_debug_queued_condition_stops_only_at_iteration_fifty() {
+    if skip_without_netcoredbg("csharp_debug_queued_condition_stops_only_at_iteration_fifty") {
+        return;
+    }
+    check_conditional_loop("i == 50", true, None, None).await;
+}
+
+#[tokio::test]
+async fn csharp_debug_condition_can_change_while_paused() {
+    if skip_without_netcoredbg("csharp_debug_condition_can_change_while_paused") {
+        return;
+    }
+    check_conditional_loop("i == 20", false, Some("i == 80"), None).await;
+}
+
+#[tokio::test]
+async fn csharp_debug_reports_invalid_conditions_once_and_resumes() {
+    if skip_without_netcoredbg("csharp_debug_reports_invalid_conditions_once_and_resumes") {
+        return;
+    }
+    for (condition, error) in [
+        ("i ==", "Expected expression"),
+        ("missingName", "does not exist in the current context"),
+        ("i", "must evaluate to a boolean"),
+        ("x => x == 1", "not implemented"),
+    ] {
+        check_conditional_loop(condition, false, None, Some(error)).await;
+    }
+}
+
+#[tokio::test]
+async fn csharp_debug_preserves_valid_condition_on_the_failed_breakpoints_line() {
+    if skip_without_netcoredbg(
+        "csharp_debug_preserves_valid_condition_on_the_failed_breakpoints_line",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conditional.cs");
+    std::fs::write(&path, CONDITIONAL_LOOP).unwrap();
+    let supervisor = Supervisor::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let invalid = loop_breakpoint("missingName", 1);
+    let reservation = supervisor
+        .reserve_debug_session_with_breakpoints(
+            "conditional-loop",
+            Language::Csharp,
+            &[invalid.clone(), loop_breakpoint("i == 50", 2)],
+        )
+        .await
+        .unwrap();
+    let run = supervisor.debug_reserved_language_at_with_data(
+        reservation,
+        CONDITIONAL_LOOP,
+        path.to_str(),
+        None,
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+    let check = async {
+        loop {
+            if let DebugEvent::BreakpointError { breakpoint, .. } = rx.recv().await.unwrap() {
+                assert_eq!(breakpoint, invalid);
+                break;
+            }
+        }
+        let mut dumps = Vec::new();
+        let mut raw_stops = 0;
+        for expected in ["0", "50"] {
+            let pause = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
+            assert_loop_index(&supervisor, &pause, expected).await;
+            supervisor
+                .debug_continue("conditional-loop", Some(pause.thread_id))
+                .await
+                .unwrap();
+        }
+        while let Some(event) = rx.recv().await {
+            assert!(!matches!(
+                event,
+                DebugEvent::Paused { .. } | DebugEvent::BreakpointError { .. }
+            ));
+        }
+    };
+    let outcome = timeout(Duration::from_secs(50), async { tokio::join!(run, check) }).await;
+    supervisor.shutdown().await;
+    let (result, ()) = outcome.expect("Same-line conditional breakpoint run timed out");
+    assert!(result.unwrap().ok);
 }
 
 #[tokio::test]

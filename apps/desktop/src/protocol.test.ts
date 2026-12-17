@@ -94,14 +94,13 @@ test("only the latest update per node is kept for a frame", () => {
 });
 
 test("toggleBreakpointLine toggles, sorts, and ignores invalid lines", () => {
-  let lines: number[] = [];
-  lines = toggleBreakpointLine(lines, 5);
+  let lines = toggleBreakpointLine([], 5);
   lines = toggleBreakpointLine(lines, 2);
-  expect(lines).toEqual([2, 5]);
+  expect(lines).toEqual([{ line: 2 }, { line: 5 }]);
   lines = toggleBreakpointLine(lines, 0);
   lines = toggleBreakpointLine(lines, -3);
   lines = toggleBreakpointLine(lines, 2.5);
-  expect(lines).toEqual([2, 5]);
+  expect(lines).toEqual([{ line: 2 }, { line: 5 }]);
   lines = toggleBreakpointLine(lines, 2);
-  expect(lines).toEqual([5]);
+  expect(lines).toEqual([{ line: 5 }]);
 });

@@ -11,7 +11,7 @@ use codingpad_kernel_core::{
     store::{self, FolderEntry, LibrarySettings, ScriptFile},
     toolchains::Toolchains,
     updates::{self, UpdateNotice},
-    DebugEvent, ExpandResult, KernelEvent, Language, RunResult, Supervisor,
+    DebugBreakpoint, DebugEvent, ExpandResult, KernelEvent, Language, RunResult, Supervisor,
 };
 use std::{
     collections::HashMap,
@@ -337,12 +337,12 @@ async fn debug_script(
     source: String,
     language: Option<Language>,
     path: Option<String>,
-    breakpoints: Vec<u32>,
+    breakpoints: Vec<DebugBreakpoint>,
     on_event: Channel<DebugEvent>,
 ) -> Result<RunResult, String> {
     let language = language.unwrap_or_default();
     let reservation = supervisor
-        .reserve_debug_session(&script_id, language, &breakpoints)
+        .reserve_debug_session_with_breakpoints(&script_id, language, &breakpoints)
         .await?;
     let Some((data, data_error)) = reservation
         .prepare(attached_data_context(
@@ -423,9 +423,11 @@ async fn debug_step_out(
 async fn debug_set_breakpoints(
     supervisor: State<'_, Supervisor>,
     script_id: String,
-    lines: Vec<u32>,
+    breakpoints: Vec<DebugBreakpoint>,
 ) -> Result<(), String> {
-    supervisor.debug_set_breakpoints(&script_id, &lines).await
+    supervisor
+        .debug_set_breakpoints(&script_id, &breakpoints)
+        .await
 }
 
 #[tauri::command]

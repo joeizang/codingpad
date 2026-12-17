@@ -99,6 +99,14 @@ export type DebugStackFrame = {
   script: boolean;
 };
 
+export type DebugBreakpoint = {
+  line: number;
+  condition?: string;
+  revision?: number;
+};
+
+export type EditorBreakpoint = DebugBreakpoint & { error?: string };
+
 export type DebugEvent =
   | { kind: "kernel"; event: KernelEvent }
   | {
@@ -111,18 +119,28 @@ export type DebugEvent =
       frames?: DebugStackFrame[];
       allFrames?: DebugStackFrame[];
     }
+  | { kind: "breakpointError"; breakpoint: DebugBreakpoint; message: string }
   | { kind: "continued"; threadId: number | null }
   | { kind: "dap"; event: string; body: unknown };
 
 export function toggleBreakpointLine(
-  breakpoints: number[],
+  breakpoints: EditorBreakpoint[],
   line: number,
-): number[] {
+): EditorBreakpoint[] {
   if (!Number.isInteger(line) || line < 1) return breakpoints;
-  if (breakpoints.includes(line)) {
-    return breakpoints.filter((item) => item !== line);
+  if (breakpoints.some((item) => item.line === line)) {
+    return breakpoints.filter((item) => item.line !== line);
   }
-  return [...breakpoints, line].sort((a, b) => a - b);
+  return [...breakpoints, { line }].sort((a, b) => a.line - b.line);
+}
+
+/** Add the breakpoint, or replace the one already on its line. */
+export function putBreakpoint(
+  breakpoints: EditorBreakpoint[],
+  breakpoint: EditorBreakpoint,
+): EditorBreakpoint[] {
+  return [...breakpoints.filter((item) => item.line !== breakpoint.line), breakpoint]
+    .sort((a, b) => a.line - b.line);
 }
 
 export type Output = { id: number } & (

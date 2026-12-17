@@ -543,7 +543,10 @@ host keeps the rows. Hover uses those cached rows and adds no evaluations. A
 hover before Locals arrives has no value yet. Running or expanding an Evaluate
 result can change anything, so it discards the pause's cached rows. The next
 hover or Locals read of a discarded frame fetches them again, formatting
-`DebuggerDisplay` anew. Implicit `ToString()` summaries are disabled.
+`DebuggerDisplay` anew. After each evaluation the desktop also reloads the
+Variables view and collapses what was expanded, so a node can't keep showing,
+or paging, an object the evaluation replaced. Implicit `ToString()` summaries
+are disabled.
 Expanding an object in `debug_variables` can run its getters.
 
 **Evaluate is Roslyn first.** Every expression in the Evaluate box is compiled

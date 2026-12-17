@@ -449,3 +449,36 @@ test("loads the selected outer frame and sends no variables request for supersed
   ]);
   expect(variablesPanel().getByText("outerValue")).toBeInTheDocument();
 });
+
+test("reloads Variables after an evaluation, which may have changed them", async () => {
+  let value = "1";
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "debug_scopes") return [localsScope];
+    if (command === "debug_evaluate") {
+      value = "2";
+      return { kind: "message", message: "Done." };
+    }
+    if (args.reference === 1) return [
+      { name: "count", value, type: "int", variablesReference: 0 },
+      { name: "box", value: "{Box}", type: "Box", variablesReference: 2, namedVariables: 1 },
+    ];
+    if (args.reference === 2) return [{ name: "Items", value: "{List<int>}", type: "List<int>", variablesReference: 0 }];
+    throw new Error(`Unexpected request ${command}`);
+  });
+  render(pausedPanel());
+  await variablesPanel().findByText("count");
+  expect(variableRow("count").getByText("1")).toBeInTheDocument();
+  fireEvent.click(variableRow("box").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("Items")).toBeInTheDocument();
+
+  fireEvent.change(screen.getByRole("textbox", { name: "Expression to evaluate" }), {
+    target: { value: "count = 2" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Evaluate" }));
+  expect(await screen.findByText("Done.")).toBeInTheDocument();
+
+  // The tree is read again, so an expanded node can't outlive what it showed.
+  expect(await variablesPanel().findByText("2")).toBeInTheDocument();
+  expect(variableRow("count").getByText("2")).toBeInTheDocument();
+  expect(variablesPanel().queryByText("Items")).not.toBeInTheDocument();
+});

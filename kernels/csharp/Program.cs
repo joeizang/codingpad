@@ -80,8 +80,13 @@ internal static class Program
         var references = References.Where(reference => !names.Contains(Path.GetFileNameWithoutExtension(reference.Display)))
             .Concat(paths.Select(path => MetadataReference.CreateFromFile(path)));
         SyntaxTree[] trees = generated is null ? [directives.Usings, tree] : [directives.Usings, generated, tree];
+        var options = directives.CompilationOptions;
+        // dncdbg visits every CLR thread on each Continue. Keep debug
+        // compilation from creating a pool of workers that the debugger's
+        // kernel configuration will retain for the whole session.
+        if (Warming is not null) options = options.WithConcurrentBuild(false);
         return CSharpCompilation.Create("CodingPadScript_" + Guid.NewGuid().ToString("N"),
-            trees, references, directives.CompilationOptions);
+            trees, references, options);
     }
 
     private static (

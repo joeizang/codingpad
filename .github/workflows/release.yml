@@ -11,6 +11,7 @@ on:
       - .github/workflows/release.yml
       - apps/desktop/src-tauri/tauri*.conf.json
       - apps/desktop/src-tauri/src/main.rs
+      - apps/desktop/src-tauri/build.rs
       - crates/kernel-core/src/csharp.rs
       - crates/kernel-core/src/lib.rs
       - justfile
@@ -173,6 +174,14 @@ jobs:
             if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing NSIS resource $resource" }
             Get-Item -LiteralPath $path
           }
+          # Tauri builds command futures on the main thread; 1 MB overflows on Debug (#202).
+          $exe = Join-Path $unpacked 'codingpad-desktop.exe'
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $optional = [BitConverter]::ToInt32($bytes, 0x3c) + 24
+          if ([BitConverter]::ToUInt16($bytes, $optional) -ne 0x20b) { throw 'Expected a PE32+ executable' }
+          $reserve = [BitConverter]::ToUInt64($bytes, $optional + 72)
+          "Main thread stack reserve: $reserve bytes"
+          if ($reserve -lt 8MB) { throw "Main thread stack reserve is $reserve bytes; expected at least 8 MB" }
 
       - name: Verify the macOS installer
         if: runner.os == 'macOS'

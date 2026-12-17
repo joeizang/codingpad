@@ -845,6 +845,7 @@ export default function App() {
         }));
       }
     };
+    let finished = false;
     const onEvent = new Channel<DebugEvent>();
     onEvent.onmessage = (event) => {
       if (generation.current.get(script.id) !== version) return;
@@ -880,6 +881,7 @@ export default function App() {
         }));
         return;
       }
+      if (finished) return;
       if (event.kind === "paused") {
         flush();
         const frames: DebugStackFrame[] =
@@ -939,7 +941,6 @@ export default function App() {
       const result = await invoke<{
         ok: boolean;
         stopped?: boolean;
-        cacheCleared?: boolean;
       }>("debug_script", {
         scriptId: script.id,
         source: script.source,
@@ -950,13 +951,7 @@ export default function App() {
       });
       update(script.id, (item) => ({
         ...item,
-        status: result.cacheCleared
-          ? "Stopped · cache cleared"
-          : result.stopped
-            ? "Stopped"
-            : result.ok
-              ? "Finished"
-              : "Script error",
+        status: result.stopped ? "Stopped" : result.ok ? "Finished" : "Script error",
       }));
     } catch (error) {
       const message = String(error);
@@ -967,6 +962,8 @@ export default function App() {
         missingToolchain: missingToolchainFor(message),
       }));
     } finally {
+      // A channel event can arrive after the debug command has returned.
+      finished = true;
       flush();
       running.current.delete(script.id);
       const elapsed = performance.now() - started;

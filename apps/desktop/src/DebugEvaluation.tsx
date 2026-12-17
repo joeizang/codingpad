@@ -1,0 +1,159 @@
+import { invoke } from "@tauri-apps/api/core";
+import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
+import { variableTree, type DapVariable, type VariableInspection } from "./DebugVariables";
+import { DumpTree, type Expand } from "./DumpTree";
+import type { DumpNode } from "./protocol";
+
+/** The host's answer to `debug_evaluate` and `debug_evaluate_expand`. */
+export type DebugEvaluation =
+  /** A hovered local, read by netcoredbg; expands through DAP variables. */
+  | (Omit<DapVariable, "name" | "variablesReference"> & {
+      kind: "value";
+      variablesReference?: number;
+    })
+  /** An Evaluate result from the Roslyn helper in the kernel; expands through it. */
+  | { kind: "dump"; node: DumpNode }
+  | { kind: "message"; message: string }
+  | { kind: "error"; message: string };
+
+type ValueEvaluation = Extract<DebugEvaluation, { kind: "value" }>;
+
+function isSequence(type: string): boolean {
+  return type.startsWith("System.Collections.Generic.List<") || type.endsWith("]");
+}
+
+function Value({ inspection, result }: { inspection: VariableInspection; result: ValueEvaluation }) {
+  const { scriptId, generation, frameId } = inspection;
+  const [tree, setTree] = useState<{ node: DumpNode; expand: Expand }>();
+  const [error, setError] = useState<string>();
+
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const source = variableTree({ scriptId, generation, frameId }, signal);
+    const type = result.type ?? "value";
+    const node = source.node({
+      ...result,
+      name: type,
+      variablesReference: result.variablesReference ?? 0,
+    });
+    // Show a list's items at once. Objects wait for a click: reading their
+    // members runs property getters.
+    const shown = node.kind === "lazy" && isSequence(type)
+      ? source.expand(node.handle, null)
+      : Promise.resolve(node);
+    void shown.then(
+      (value) => {
+        if (!signal.aborted) setTree({ node: value, expand: source.expand });
+      },
+      (reason) => {
+        if (!signal.aborted) setError(String(reason));
+      },
+    );
+    return () => controller.abort();
+  }, [scriptId, generation, frameId, result]);
+
+  return (
+    <>
+      {error && <p className="debug-evaluation-message value-error" role="alert">{error}</p>}
+      {tree && (
+        <div className="dump debug-variables-tree">
+          <DumpTree node={tree.node} expand={tree.expand} />
+        </div>
+      )}
+    </>
+  );
+}
+
+export function EvaluationResult({
+  inspection,
+  result,
+}: {
+  inspection: VariableInspection;
+  result: DebugEvaluation;
+}) {
+  const expand: Expand = async (handle, cursor) => {
+    const reply = await invoke<DebugEvaluation>("debug_evaluate_expand", {
+      ...inspection,
+      handle,
+      cursor,
+      limit: 100,
+    });
+    if (reply.kind === "dump") return reply.node;
+    throw new Error("message" in reply ? reply.message : "That result cannot be expanded.");
+  };
+
+  switch (result.kind) {
+    case "value":
+      return <Value inspection={inspection} result={result} />;
+    case "dump":
+      return (
+        <div className="dump debug-variables-tree">
+          <DumpTree node={result.node} expand={expand} />
+        </div>
+      );
+    case "message":
+      return <p className="debug-empty" role="status">{result.message}</p>;
+    case "error":
+      return <p className="debug-evaluation-message value-error" role="alert">{result.message}</p>;
+  }
+}
+
+/** The side panel's Evaluate box. A result belongs to the pause and frame it was asked in. */
+export function EvaluateBox({ inspection }: { inspection?: VariableInspection }) {
+  const [text, setText] = useState("");
+  const [entry, setEntry] = useState<{ key: string; serial: number; result?: DebugEvaluation }>();
+  const serial = useRef(0);
+  const key = inspection
+    ? JSON.stringify([inspection.scriptId, inspection.generation, inspection.frameId])
+    : undefined;
+  const current = entry && entry.key === key ? entry : undefined;
+  const pending = current !== undefined && current.result === undefined;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    const expression = text.trim();
+    if (!expression || !inspection || !key || pending) return;
+    const id = ++serial.current;
+    setEntry({ key, serial: id });
+    const result = await invoke<DebugEvaluation>("debug_evaluate", {
+      ...inspection,
+      expression,
+      hover: false,
+    }).catch((reason): DebugEvaluation => ({ kind: "error", message: String(reason) }));
+    setEntry((latest) => (latest?.serial === id ? { ...latest, result } : latest));
+  }
+
+  return (
+    <>
+      <form className="debug-evaluate-form" data-debug-input onSubmit={(event) => void submit(event)}>
+        <input
+          aria-label="Expression to evaluate"
+          placeholder="C# expression"
+          spellCheck={false}
+          autoComplete="off"
+          autoCapitalize="off"
+          autoCorrect="off"
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+        />
+        <button type="submit" disabled={!inspection || !text.trim() || pending}>
+          Evaluate
+        </button>
+      </form>
+      <div className="debug-section-body">
+        {!inspection ? (
+          <p className="debug-empty">Evaluate is available while paused.</p>
+        ) : pending ? (
+          <p className="debug-empty" role="status">Evaluating…</p>
+        ) : current?.result ? (
+          <EvaluationResult key={current.serial} inspection={inspection} result={current.result} />
+        ) : entry ? (
+          <p className="debug-empty">
+            The last result was for an earlier pause or frame. Press Enter to evaluate again.
+          </p>
+        ) : null}
+      </div>
+    </>
+  );
+}

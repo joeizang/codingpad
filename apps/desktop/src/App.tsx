@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import {
   ArrowDownToDot,
@@ -40,7 +41,7 @@ import { BreakpointConditionEditor } from "./BreakpointConditionEditor";
 import CodeEditor, { type EditorHandle } from "./CodeEditor";
 import { ConnectionsDialog, type Connection } from "./ConnectionsDialog";
 import { CrashScreen } from "./CrashScreen";
-import { DebugSidePanel } from "./DebugSidePanel";
+import { DebugSidePanel, frameInspection } from "./DebugSidePanel";
 import { usePendingCrash } from "./crash";
 import {
   DumpTree,
@@ -60,6 +61,7 @@ import {
   type DumpNode,
   type KernelEvent,
   type Output,
+  type OutputOrigin,
 } from "./protocol";
 import {
   NewScriptMenu,
@@ -172,6 +174,11 @@ type Script = {
     selectedFrameId: number | null;
   };
 };
+/** Step and Continue keys do nothing while an expression is being typed. */
+function typingInDebugger(event: KeyboardEvent): boolean {
+  return event.target instanceof Element && event.target.closest("[data-debug-input]") !== null;
+}
+
 function intelligenceLabel(summary: DiagnosticsSummary): string {
   if (summary.message) return summary.message;
   const parts: string[] = [];
@@ -338,6 +345,17 @@ function formatElapsed(ms: number): string {
 
 function plural(count: number, word: string): string {
   return `${count} ${word}${count === 1 ? "" : "s"}`;
+}
+
+/** Marks a block in Results that the Evaluate box caused, not the script itself. */
+function ResultItem({ origin, children }: { origin?: OutputOrigin; children: ReactNode }) {
+  if (origin !== "evaluate") return children;
+  return (
+    <div className="evaluate-output" role="group" aria-label="Evaluate output">
+      <span className="evaluate-output-label">Evaluate:</span>
+      {children}
+    </div>
+  );
 }
 
 export default function App() {
@@ -1704,6 +1722,10 @@ export default function App() {
       }
       if (modalOpen || !isActivePaused.current) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if ((event.key === "F10" || event.key === "F11") && typingInDebugger(event)) {
+        event.preventDefault();
+        return;
+      }
       if (event.key === "F10" && !event.shiftKey) {
         event.preventDefault();
         event.stopPropagation();
@@ -1733,7 +1755,7 @@ export default function App() {
       ) {
         if (!modalOpen) {
           event.preventDefault();
-          if (!event.repeat) debugOrContinueActive.current();
+          if (!event.repeat && !typingInDebugger(event)) debugOrContinueActive.current();
         }
         return;
       }
@@ -1808,6 +1830,11 @@ export default function App() {
           (frame) => frame.id === active.debug?.selectedFrameId,
         ) ?? null
       : null;
+  const debugPause =
+    active.debug && !active.debug.continuing && !active.controlling &&
+    active.debug.pauseGeneration !== undefined
+      ? { scriptId: active.id, generation: active.debug.pauseGeneration }
+      : undefined;
   const inspectedLine =
     selectedDebugFrame?.line &&
     selectedDebugFrame.line !== active.debug?.pausedLine
@@ -2207,6 +2234,7 @@ export default function App() {
                   breakpoints={active.breakpoints}
                   pausedLine={active.debug?.pausedLine ?? null}
                   inspectedLine={inspectedLine}
+                  inspection={active.debug ? frameInspection(active.debug, debugPause) : undefined}
                   toolchainVersion={toolchainVersion}
                   sqlSchema={schemaState.schema}
                   dataRevision={schemaRevision}
@@ -2240,12 +2268,7 @@ export default function App() {
                   frames={active.debug.frames}
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}
-                  inspection={
-                    !active.debug.continuing && !active.controlling &&
-                    active.debug.pauseGeneration !== undefined
-                      ? { scriptId: active.id, generation: active.debug.pauseGeneration }
-                      : undefined
-                  }
+                  inspection={debugPause}
                   onSelectFrame={(frame) => selectDebugFrame(active, frame)}
                 />
               )}
@@ -2372,47 +2395,44 @@ export default function App() {
                     : "Run your script with Ctrl+Enter to see printed output and values here."}
                 </div>
               )}
-              {active.output.map((output) =>
-                output.kind === "stream" ? (
-                  <pre
-                    className={`stream ${output.stream}`}
-                    key={`${active.id}:${active.version}:${output.id}`}
-                  >
-                    {output.text}
-                  </pre>
-                ) : (
-                  <div
-                    className="dump"
-                    key={`${active.id}:${active.version}:${output.id}`}
-                  >
-                    <DumpTree
-                      node={output.node}
-                      updates={active.updates}
-                      tablePages={active.tablePages}
-                      onTablePageLoaded={(
-                        handle,
-                        pageOffset,
-                        rows,
-                        total,
-                        totalKnown,
-                      ) =>
-                        recordTablePage(
-                          active.id,
-                          active.version,
+              {active.output.map((output) => (
+                <ResultItem
+                  key={`${active.id}:${active.version}:${output.id}`}
+                  origin={output.origin}
+                >
+                  {output.kind === "stream" ? (
+                    <pre className={`stream ${output.stream}`}>{output.text}</pre>
+                  ) : (
+                    <div className="dump">
+                      <DumpTree
+                        node={output.node}
+                        updates={active.updates}
+                        tablePages={active.tablePages}
+                        onTablePageLoaded={(
                           handle,
                           pageOffset,
                           rows,
                           total,
                           totalKnown,
-                        )
-                      }
-                      expand={expandNode}
-                      exportTable={exportTable}
-                      onOpenLine={openLine}
-                    />
-                  </div>
-                ),
-              )}
+                        ) =>
+                          recordTablePage(
+                            active.id,
+                            active.version,
+                            handle,
+                            pageOffset,
+                            rows,
+                            total,
+                            totalKnown,
+                          )
+                        }
+                        expand={expandNode}
+                        exportTable={exportTable}
+                        onOpenLine={openLine}
+                      />
+                    </div>
+                  )}
+                </ResultItem>
+              ))}
             </div>
           </section>
         </div>

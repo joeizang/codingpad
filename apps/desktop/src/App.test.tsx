@@ -45,9 +45,11 @@ vi.mock("./CodeEditor", () => ({
     breakpoints,
     pausedLine,
     inspectedLine,
+    inspection,
     onToggleBreakpoint,
     onEditBreakpoint,
   }: {
+    inspection?: { generation: number; frameId: number };
     toolchainVersion?: number;
     compileDiagnostics?: { message: string }[];
     breakpoints?: EditorBreakpoint[];
@@ -68,6 +70,7 @@ vi.mock("./CodeEditor", () => ({
       <span data-testid="editor-breakpoints">{breakpoints?.map(({ line }) => line).join(",")}</span>
       <span data-testid="editor-paused-line">{pausedLine ?? ""}</span>
       <span data-testid="editor-inspected-line">{inspectedLine ?? ""}</span>
+      <span data-testid="editor-inspection">{inspection ? `${inspection.generation}:${inspection.frameId}` : ""}</span>
       {onToggleBreakpoint && (
         <>
           <button
@@ -2365,6 +2368,46 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
   expect(within(screen.getByRole("region", { name: "Results" })).getByRole("status")).toHaveTextContent("Finished");
 });
 
+test("Results labels what the Evaluate box wrote", async () => {
+  let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_script") {
+      debugChannel = args?.onEvent as { onmessage: (event: DebugEvent) => void };
+      return await new Promise(() => {});
+    }
+    return undefined;
+  });
+  render(<App />);
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  await waitFor(() => expect(debugChannel).toBeDefined());
+
+  const stream = (text: string, origin?: "evaluate"): DebugEvent => ({
+    kind: "kernel",
+    event: { method: "stream", params: { runId: 1, stream: "stdout", text, origin } },
+  });
+  act(() => {
+    debugChannel?.onmessage(stream("from-script\n"));
+    debugChannel?.onmessage(stream("from-box\n", "evaluate"));
+    debugChannel?.onmessage({
+      kind: "kernel",
+      event: {
+        method: "dump",
+        params: { runId: 1, origin: "evaluate", node: { kind: "string", v: "dumped-by-box" } },
+      },
+    });
+    debugChannel?.onmessage(stream("script-again\n"));
+  });
+
+  const results = screen.getByRole("region", { name: "Results" });
+  await within(results).findByText("script-again");
+  const labelled = within(results).getAllByRole("group", { name: "Evaluate output" });
+  expect(labelled.map((item) => item.textContent)).toEqual([
+    "Evaluate:from-box\n",
+    expect.stringMatching(/^Evaluate:.*dumped-by-box/),
+  ]);
+});
+
 test("missing C# debugger shows a clear message without crashing", async () => {
   invoke.mockImplementation(async (command: string) => {
     if (command === "debug_script") {
@@ -2483,6 +2526,20 @@ test("debug stepping buttons, F10/F11/Shift+F11 shortcuts, side panel lifecycle,
 
   expect(await variables.findByText("callerLocal")).toBeInTheDocument();
   expect(variables.queryByText("calleeLocal")).not.toBeInTheDocument();
+  // The editor's value hover reads the same frame.
+  expect(screen.getByTestId("editor-inspection")).toHaveTextContent("1:2");
+
+  // Typing in the Evaluate box: Enter and the debug keys neither step nor continue.
+  const expression = within(debugPanel).getByRole("textbox", { name: "Expression to evaluate" });
+  for (const key of ["F5", "F10", "F11"]) {
+    // False: the webview's own reload or full screen is still prevented.
+    expect(fireEvent.keyDown(expression, { key })).toBe(false);
+  }
+  fireEvent.keyDown(expression, { key: "F11", shiftKey: true });
+  fireEvent.keyDown(expression, { key: "Enter" });
+  for (const command of ["debug_continue", "debug_step_over", "debug_step_into", "debug_step_out"]) {
+    expect(invoke).not.toHaveBeenCalledWith(command, expect.anything());
+  }
 
   // Clicking the top frame clears the separate inspected highlight.
   fireEvent.click(within(debugPanel).getByRole("button", { name: /Add\(\)/ }));

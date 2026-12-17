@@ -77,13 +77,16 @@ export type DumpNode =
       causes?: { type: string; message: string }[];
     };
 
+/** Set on output that the debugger's Evaluate box caused; absent for the script's own. */
+export type OutputOrigin = "evaluate";
+
 export type KernelEvent =
   | { method: "diagnostics"; params: { runId: number; diagnostics: CompileDiagnostic[] } }
   | {
       method: "stream";
-      params: { runId: number; stream: "stdout" | "stderr"; text: string };
+      params: { runId: number; stream: "stdout" | "stderr"; text: string; origin?: OutputOrigin };
     }
-  | { method: "dump"; params: { runId: number; node: DumpNode } }
+  | { method: "dump"; params: { runId: number; node: DumpNode; origin?: OutputOrigin } }
   | {
       method: "dump_update";
       params: { runId: number; nodeId: string; node: DumpNode };
@@ -143,7 +146,7 @@ export function putBreakpoint(
     .sort((a, b) => a.line - b.line);
 }
 
-export type Output = { id: number } & (
+export type Output = { id: number; origin?: OutputOrigin } & (
   | { kind: "stream"; stream: "stdout" | "stderr"; text: string }
   | { kind: "dump"; node: DumpNode }
 );
@@ -157,6 +160,7 @@ export function appendOutputBatch(
   let nextId = (output.at(-1)?.id ?? -1) + 1;
   const incoming: Output[] = [];
   let stream: "stdout" | "stderr" | undefined;
+  let origin: OutputOrigin | undefined;
   let fragments: string[] = [];
   const flush = () => {
     if (stream !== undefined) {
@@ -165,6 +169,7 @@ export function appendOutputBatch(
         kind: "stream",
         stream,
         text: fragments.join("").slice(-100000),
+        ...(origin && { origin }),
       });
       stream = undefined;
       fragments = [];
@@ -175,10 +180,12 @@ export function appendOutputBatch(
       continue;
     if (event.method === "dump") {
       flush();
-      incoming.push({ id: nextId++, kind: "dump", node: event.params.node });
+      const { node, origin } = event.params;
+      incoming.push({ id: nextId++, kind: "dump", node, ...(origin && { origin }) });
     } else {
-      if (stream !== event.params.stream) flush();
+      if (stream !== event.params.stream || origin !== event.params.origin) flush();
       stream = event.params.stream;
+      origin = event.params.origin;
       fragments.push(event.params.text);
     }
   }
@@ -190,7 +197,8 @@ export function appendOutputBatch(
   if (
     last?.kind === "stream" &&
     first.kind === "stream" &&
-    last.stream === first.stream
+    last.stream === first.stream &&
+    last.origin === first.origin
   ) {
     previous = output.slice(0, -1);
     incoming[0] = { ...last, text: (last.text + first.text).slice(-100000) };

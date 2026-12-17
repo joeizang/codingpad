@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text;
@@ -41,6 +42,13 @@ internal static class Program
 
     private static void Notify(RunContext context, string method, object parameters)
     {
+        // Set only by the debug kernel's Evaluate box.
+        if (CodingPad.Kernel.EvaluationOrigin.Active && method is "stream" or "dump")
+        {
+            var tagged = JsonSerializer.SerializeToNode(parameters)!.AsObject();
+            tagged["origin"] = "evaluate";
+            parameters = tagged;
+        }
         lock (Gate)
             if (context.Active) Send(new { jsonrpc = "2.0", method, @params = parameters });
     }
@@ -59,6 +67,8 @@ internal static class Program
     }
 
     private static DumpSession? Session;
+    // Set in the debug kernel only (M9.4): Roslyn pre-warming for the Evaluate box.
+    private static Thread? Warming;
 
     private static void Error(RunContext context, string type, string message, object[] frames) =>
         Notify(context, "dump", new { runId = context.Id, node = new { kind = "error", type, message, traceback = frames } });
@@ -235,6 +245,8 @@ internal static class Program
                     }
                 }
             }
+            if (Warming is not null)
+                compilation = compilation.AddSyntaxTrees(CodingPad.Kernel.DebugEval.FriendTree(directives.ParseOptions));
             using var pe = new MemoryStream();
             var result = compilation.Emit(pe, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.Embedded), cancellationToken: cancel);
             if (!result.Success)
@@ -251,7 +263,17 @@ internal static class Program
             helpers = ScriptHelpers.BeginRun(cancel, text =>
                 Notify(context, "stream", new { runId = id, stream = "stdout", text }));
             cancel.ThrowIfCancellationRequested();
-            await Execute(pe, dependencies);
+            Action<Assembly, AssemblyLoadContext>? loaded = null;
+            if (Warming is { } warming)
+            {
+                // Function evaluation suspends other threads, so Roslyn's
+                // start-up must be over before any breakpoint can be hit.
+                warming.Join();
+                var image = pe.ToArray();
+                loaded = (assembly, load) => CodingPad.Kernel.DebugEval.Configure(
+                    compilation, directives.ParseOptions, image, assembly, load, sourcePath);
+            }
+            await Execute(pe, dependencies, loaded);
             ok = true;
         }
         catch (ScriptDirectives.Invalid exception)
@@ -285,17 +307,23 @@ internal static class Program
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task Execute(Stream pe, ScriptDependencies dependencies)
+    private static async Task Execute(Stream pe, ScriptDependencies dependencies,
+        Action<Assembly, AssemblyLoadContext>? loaded)
     {
         var load = dependencies.CreateScriptContext();
         try
         {
             var assembly = load.LoadFromStream(pe);
+            loaded?.Invoke(assembly, load);
             var entry = assembly.EntryPoint!;
             var result = entry.Invoke(null, entry.GetParameters().Length == 0 ? null : [Array.Empty<string>()]);
             if (result is Task task) await task;
         }
-        finally { load.Unload(); }
+        finally
+        {
+            if (loaded is not null) CodingPad.Kernel.DebugEval.Reset();
+            load.Unload();
+        }
     }
 
     private static readonly ConcurrentDictionary<long, RunCancellation> Cancellations = new();
@@ -329,6 +357,19 @@ internal static class Program
     {
         using var channel = OpenChannelFromEnvironment();
         ScriptHelpers.InitializeHost();
+        if (channel is not null)
+        {
+            Warming = new Thread(() =>
+            {
+                try
+                {
+                    CodingPad.Kernel.DebugEval.Warm(References,
+                        new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary), CSharpParseOptions.Default);
+                }
+                catch (Exception) { /* Only a head start: the first evaluation reports any real problem. */ }
+            }) { IsBackground = true, Name = "CodingPad evaluate warm-up" };
+            Warming.Start();
+        }
         // Neither stdin nor dispatch needs a free thread-pool thread. User code
         // may occupy the pool while waiting for its cancellation token.
         var worker = Task.Factory.StartNew(ProcessRequests, CancellationToken.None,

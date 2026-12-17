@@ -2,6 +2,7 @@ import { act, render, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import type * as monaco from "monaco-editor/editor/editor.api.js";
 import CodeEditor from "./CodeEditor";
+import { MEMBER_HINT } from "./DebugHover";
 // @ts-expect-error Monaco's internal filter has no public type declarations.
 import { fuzzyScore } from "monaco-editor/base/common/filters.js";
 
@@ -351,6 +352,46 @@ function deferred<T>() {
 }
 
 afterEach(() => vi.useRealTimers());
+
+test("while paused, a name with a value replaces the language server's hover", async () => {
+  invoke.mockReset();
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "debug_evaluate") {
+      return args.expression === "total"
+        ? { kind: "value", type: "int", value: "3", variablesReference: 0 }
+        : null;
+    }
+    if (command === "request_language_server") return { contents: "type docs" };
+  });
+  const diagnostics = vi.fn();
+  const inspection = { scriptId: "paused", generation: 1, frameId: 2 };
+  render(
+    <CodeEditor id="paused" language="csharp" source="" inspection={inspection}
+      onChange={vi.fn()} onRun={vi.fn()} onDiagnostics={diagnostics} />,
+  );
+  const source = "total Guid x.total";
+  const model = {
+    getVersionId: () => 1,
+    getValue: () => source,
+    getOffsetAt: ({ column }: monaco.Position) => column - 1,
+  } as unknown as monaco.editor.ITextModel;
+  mountEditor(model);
+  await waitFor(() => expect(diagnostics).toHaveBeenLastCalledWith(
+    expect.objectContaining({ message: "Checking types…" }),
+  ));
+  const hover = (column: number) => hoverProvider.current!.provideHover(
+    model, { lineNumber: 1, column } as monaco.Position, activeToken,
+  );
+
+  expect(await hover(1)).toBeNull();
+  expect(await hover(7)).toEqual({ contents: [{ value: "type docs" }] });
+  // A member named like the local keeps its documentation, with the hint.
+  expect(await hover(14)).toEqual({
+    contents: [{ value: "type docs" }, { value: MEMBER_HINT }],
+  });
+  expect(invoke.mock.calls.filter(([command]) => command === "debug_evaluate")).toHaveLength(2);
+});
 
 test.each([
   [{ triggerKind: 0 }, { triggerKind: 1 }],

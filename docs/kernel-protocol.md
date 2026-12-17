@@ -447,8 +447,10 @@ The host exposes a zero-based `start` and a positive `count` of at most 100.
 dncdbg provides collection entries through `DebuggerTypeProxy` for lists,
 dictionaries and hash sets, and chains pages through a `[More]` reference.
 The host follows that chain and records page offsets for the current pause.
-The Variables tree shows the logical collection total and loads another page
-on demand. With netcoredbg 3.2.0, which honors DAP offsets, the Variables tree
+For a distant List offset with an evaluable expression, the host asks
+`List<T>.GetRange` for up to 100 items and reads that page directly. The
+Variables tree shows the logical collection total and loads another page on
+demand. With netcoredbg 3.2.0, which honors DAP offsets, the Variables tree
 groups large collections into lazy ranges and uses the list's `_size` and
 `_items` fields to page its backing array up to the logical size. Other
 collections use the members returned by the adapter.
@@ -471,16 +473,18 @@ Conditions must produce a Boolean in the adapter's expression evaluator.
 The adapter's expression evaluator has limited C# support, including no
 lambdas. dncdbg can exit while resolving a name in a native breakpoint
 callback, so CodingPad binds the source line once and uses DAP `evaluate`
-on each matching hit. The host resumes false hits before publishing a pause.
-The netcoredbg fallback receives `condition` in `setBreakpoints` and emits a
+on each matching hit. Evaluating a condition adds one DAP round trip per hit
+under dncdbg. False hits also need a resume request and never reach the
+desktop. Conditions share Evaluate's timeout and abort handling. The
+netcoredbg fallback receives `condition` in `setBreakpoints` and emits a
 changed-breakpoint event followed by a stop when evaluation fails.
-CodingPad also recognizes dncdbg's changed-breakpoint message, which says the
-adapter has removed the condition.
 
 CodingPad emits `{ kind: "breakpointError", breakpoint, message }` with the
 failed condition and its editor revision. The editor marks the breakpoint
-and displays the error. CodingPad removes the failed binding for the run and
-resumes when no other enabled breakpoint or interrupted step needs the pause.
+and displays the error. CodingPad disables the failed condition for the run.
+With dncdbg, it resumes unless another enabled breakpoint at that stop is
+unconditional, its condition is true, or the error interrupted a step.
+With netcoredbg, a shared native binding can report a stop alongside the error.
 The host uses `hitBreakpointIds` when present and writes a one-line note when
 it resumes. Editing the condition or starting another run retries it.
 
@@ -502,12 +506,12 @@ frame has gone, or the session has had to end. Lazy members and further pages of
 a `dump` result use `debug_evaluate_expand({scriptId, generation, frameId,
 handle, cursor, limit})`, with `limit` from 1 to 100. Handles last for one pause.
 
-**Hover reads locals.** The host uses the selected frame's `Locals` scope
-to find a single local, parameter or `this`. Member expressions such as `a.b`
-have no hover value. dncdbg's implicit `ToString()` summaries are disabled to
-avoid calling overrides when reading locals. dncdbg can still evaluate
-`DebuggerDisplay` attributes when formatting values. Expanding an object in
-`debug_variables` can run its getters.
+**Hover reads locals.** The host looks up a single local, parameter or `this`
+in the selected frame. Member expressions such as `a.b` have no hover value.
+Under dncdbg, listing Locals formats `DebuggerDisplay` once per frame per
+pause. Hover uses those cached rows and adds no evaluations. A hover before
+Locals arrives has no value yet. Implicit `ToString()` summaries are disabled.
+Expanding an object in `debug_variables` can run its getters.
 
 **Evaluate is Roslyn first.** Every expression in the Evaluate box is compiled
 by Roslyn inside the paused kernel and run at most once. The debug adapter

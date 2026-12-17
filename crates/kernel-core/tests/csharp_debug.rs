@@ -1012,7 +1012,16 @@ async fn next_pause(
     dumps: &mut Vec<serde_json::Value>,
     raw_stopped_count: &mut usize,
 ) -> PausedSnapshot {
-    timeout(Duration::from_secs(30), async {
+    wait_for_pause(rx, dumps, raw_stopped_count, Duration::from_secs(30)).await
+}
+
+async fn wait_for_pause(
+    rx: &mut mpsc::UnboundedReceiver<DebugEvent>,
+    dumps: &mut Vec<serde_json::Value>,
+    raw_stopped_count: &mut usize,
+    wait: Duration,
+) -> PausedSnapshot {
+    timeout(wait, async {
         while let Some(event) = rx.recv().await {
             match event {
                 DebugEvent::Kernel {
@@ -1745,6 +1754,72 @@ async fn check_conditional_loop(
 }
 
 #[tokio::test]
+async fn csharp_debug_continues_immediately_after_conditional_loop() {
+    if skip_without_debug_adapter("csharp_debug_continues_immediately_after_conditional_loop")
+        || !resolve_csharp_debug_adapter(None).unwrap().is_dncdbg()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conditional.cs");
+    let source = CONDITIONAL_LOOP.replace("i < 100", "i < 20_000");
+    std::fs::write(&path, &source).unwrap();
+    let supervisor = Supervisor::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let reservation = supervisor
+        .reserve_debug_session_with_breakpoints(
+            "conditional-loop",
+            Language::Csharp,
+            &[loop_breakpoint("i == 19_999", 1)],
+        )
+        .await
+        .unwrap();
+    let run = supervisor.debug_reserved_language_at_with_data(
+        reservation,
+        &source,
+        path.to_str(),
+        None,
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+    let check = async {
+        let start = std::time::Instant::now();
+        let mut dumps = Vec::new();
+        let mut stops = 0;
+        let pause = wait_for_pause(&mut rx, &mut dumps, &mut stops, Duration::from_secs(150)).await;
+        let elapsed = start.elapsed();
+        assert_eq!(pause.line, Some(4));
+        assert_eq!(pause.reason, "breakpoint");
+        // Send Continue as the first command after the pause is published.
+        let continued = supervisor
+            .debug_continue("conditional-loop", Some(pause.thread_id))
+            .await;
+        println!("20,000 conditional hits in {elapsed:.3?}, continue: {continued:?}");
+        continued.unwrap();
+        while let Some(event) = rx.recv().await {
+            match event {
+                DebugEvent::Paused { .. } | DebugEvent::BreakpointError { .. } => {
+                    panic!("Unexpected event after Continue: {event:?}");
+                }
+                DebugEvent::Kernel {
+                    event: KernelEvent { method, params },
+                } if method == "dump" => {
+                    dumps.push(params["node"]["v"].clone());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(dumps, [serde_json::json!(20_000)]);
+        assert_eq!(stops, 1);
+    };
+    let outcome = timeout(Duration::from_secs(170), async { tokio::join!(run, check) }).await;
+    supervisor.shutdown().await;
+    let (result, ()) = outcome.expect("Conditional breakpoint run timed out");
+    assert!(result.unwrap().ok);
+}
+
+#[tokio::test]
 async fn csharp_debug_queued_condition_stops_only_at_iteration_fifty() {
     if skip_without_debug_adapter("csharp_debug_queued_condition_stops_only_at_iteration_fifty") {
         return;
@@ -1765,18 +1840,17 @@ async fn csharp_debug_reports_invalid_conditions_once_and_resumes() {
     if skip_without_debug_adapter("csharp_debug_reports_invalid_conditions_once_and_resumes") {
         return;
     }
+    let unknown = if resolve_csharp_debug_adapter(None).unwrap().is_dncdbg() {
+        "A name in the breakpoint condition could not be resolved."
+    } else {
+        "does not exist in the current context"
+    };
     for (condition, error) in [
         (
             "i ==",
             &["Expected expression", "malformed or incomplete syntax"][..],
         ),
-        (
-            "missingName",
-            &[
-                "does not exist in the current context",
-                "could not be resolved",
-            ][..],
-        ),
+        ("missingName", &[unknown][..]),
         ("i", &["must evaluate to a boolean"][..]),
         ("x => x == 1", &["not implemented"][..]),
     ] {
@@ -1823,7 +1897,13 @@ async fn csharp_debug_preserves_valid_condition_on_the_failed_breakpoints_line()
         }
         let mut dumps = Vec::new();
         let mut raw_stops = 0;
-        for expected in ["0", "50"] {
+        // netcoredbg's native condition failure reports its own initial stop.
+        let expected = if resolve_csharp_debug_adapter(None).unwrap().is_dncdbg() {
+            &["50"][..]
+        } else {
+            &["0", "50"][..]
+        };
+        for expected in expected {
             let pause = next_pause(&mut rx, &mut dumps, &mut raw_stops).await;
             assert_loop_index(&supervisor, &pause, expected).await;
             supervisor
@@ -1980,6 +2060,17 @@ class InnerObject { public System.Collections.Generic.List<int> Items = new(); }
         assert_eq!(next.len(), 100);
         assert_eq!(next[0]["name"], format!("[{next_offset}]"));
         assert_eq!(next[99]["value"], (next_offset + 99).to_string());
+        if next_offset == 100 {
+            let start = std::time::Instant::now();
+            let last = children(sup, generation, &backing, 99_900, 100).await;
+            println!("Last page of 100,000-item list in {:.3?}", start.elapsed());
+            assert_eq!(last.len(), 100);
+            for (offset, row) in last.iter().enumerate() {
+                let index = 99_900 + offset;
+                assert_eq!(row["name"], format!("[{index}]"));
+                assert_eq!(row["value"], index.to_string());
+            }
+        }
         assert!(sup
             .debug_variables(
                 SCRIPT_ID,
@@ -2126,6 +2217,19 @@ async fn pause_script_in(
 }
 
 impl Evaluating {
+    async fn read_locals(&self) -> Vec<serde_json::Value> {
+        let scopes = self
+            .supervisor
+            .debug_scopes(self.id, self.pause.generation, self.pause.frames[0].id)
+            .await
+            .unwrap();
+        let locals = scopes
+            .iter()
+            .find(|scope| scope["name"] == "Locals")
+            .unwrap();
+        self.variables(&locals["variablesReference"]).await
+    }
+
     async fn send(&self, expression: &str, hover: bool) -> serde_json::Value {
         let started = std::time::Instant::now();
         let result = self
@@ -2285,6 +2389,7 @@ Console.WriteLine(map.Count + set.Count);
         &["Console.WriteLine(map.Count + set.Count);"],
     )
     .await;
+    script.read_locals().await;
     let map = script.hover("map").await;
     let set = script.hover("set").await;
     let map_rows = script.variables(&map["variablesReference"]).await;
@@ -2380,6 +2485,7 @@ class Counter
     )
     .await;
 
+    script.read_locals().await;
     // Hovering `people` returns its items.
     let people = script.hover("people").await;
     assert_eq!(people["kind"], "value");
@@ -2559,6 +2665,7 @@ class Counter
     )
     .await;
 
+    script.read_locals().await;
     for expression in ["c.Bump", "people[0].Bump", "c.Bump + 1", "Bump"] {
         assert!(script.hover(expression).await.is_null(), "{expression}");
     }
@@ -2571,6 +2678,7 @@ class Counter
 
     // In a method: `this` and locals have values, its members do not.
     script.resume().await;
+    script.read_locals().await;
     for expression in ["Bump", "Calls", "this.Bump"] {
         assert!(script.hover(expression).await.is_null(), "{expression}");
     }
@@ -2578,6 +2686,44 @@ class Counter
     assert_eq!(script.hover("here").await["value"], "1");
     assert_eq!(script.value("this.Calls").await, 0);
 
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_hover_reuses_the_pause_locals_with_debugger_display() {
+    if skip_without_debug_adapter(
+        "csharp_debug_hover_reuses_the_pause_locals_with_debugger_display",
+    ) || !resolve_csharp_debug_adapter(None).unwrap().is_dncdbg()
+    {
+        return;
+    }
+    const SOURCE: &str = r#"
+using System.Diagnostics;
+var display = new Display();
+Console.WriteLine(display.Calls);
+[DebuggerDisplay("{Bump()}")]
+class Display
+{
+    public int Calls;
+    public int Bump() => ++Calls;
+}
+"#;
+    let script = pause_script(
+        "dbg-display",
+        SOURCE,
+        &["Console.WriteLine(display.Calls);"],
+    )
+    .await;
+    // Hovering before Variables has loaded leaves the debuggee untouched.
+    assert!(script.hover("display").await.is_null());
+    let rows = script.read_locals().await;
+    let display = rows.iter().find(|row| row["name"] == "display").unwrap();
+    assert_eq!(display["value"], "1");
+    for _ in 0..2 {
+        assert_eq!(script.hover("display").await["value"], "1");
+        assert_eq!(script.read_locals().await, rows);
+    }
+    assert_eq!(script.value("display.Calls").await, 1);
     script.supervisor.shutdown().await;
 }
 
@@ -2964,6 +3110,7 @@ static class Extensions
     assert_eq!(script.value("person.Age = 31").await, 31);
 
     script.step_over().await;
+    script.read_locals().await;
     let person = script.hover("person").await;
     let fields = script.variables(&person["variablesReference"]).await;
     assert!(
@@ -3180,6 +3327,89 @@ class Counter
 }
 
 #[tokio::test]
+async fn csharp_debug_condition_abort_counts_toward_evaluation_limit() {
+    if skip_without_debug_adapter("csharp_debug_condition_abort_counts_toward_evaluation_limit")
+        || !resolve_csharp_debug_adapter(None).unwrap().is_dncdbg()
+    {
+        return;
+    }
+    const SOURCE: &str = r#"
+var c = new Counter();
+var number = 1;
+number += 1;
+Console.WriteLine(number);
+class Counter
+{
+    public int Calls;
+    public bool Slow { get { Calls++; while (true) { } } }
+}
+"#;
+    let mut script = pause_script("dbg-condition-timeout", SOURCE, &["var number = 1;"]).await;
+    let condition = codingpad_kernel_core::DebugBreakpoint {
+        line: 4,
+        condition: Some("c.Slow".into()),
+        revision: Some(1),
+    };
+    script
+        .supervisor
+        .debug_set_breakpoints(script.id, &[condition.clone(), 5.into()])
+        .await
+        .unwrap();
+    script
+        .supervisor
+        .debug_continue(script.id, Some(script.pause.thread_id))
+        .await
+        .unwrap();
+    let failure = timeout(Duration::from_secs(25), async {
+        loop {
+            match script.events.recv().await.unwrap() {
+                DebugEvent::BreakpointError {
+                    breakpoint,
+                    message,
+                } => break (breakpoint, message),
+                DebugEvent::Paused { line, .. } => panic!("Unexpected pause at {line:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        failure,
+        (
+            condition,
+            "The evaluation took too long and was stopped.".into()
+        )
+    );
+    script.pause = next_pause(&mut script.events, &mut script.dumps, &mut script.stops).await;
+    assert_eq!(script.pause.line, Some(5));
+    assert_eq!(script.value("c.Calls").await, 1);
+
+    let started = std::time::Instant::now();
+    let ended = script
+        .supervisor
+        .debug_evaluate(
+            script.id,
+            script.pause.generation,
+            script.pause.frames[0].id,
+            "new Func<int>(() => { while (true) { } })()",
+            false,
+        )
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    println!("second abort after a condition: {elapsed:.3?} -> {ended}");
+    assert!(
+        ended.contains("A second evaluation took too long"),
+        "{ended}"
+    );
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    let (result, stderr) = script.finish().await;
+    assert!(result.stopped && !result.ok);
+    assert!(stderr.contains("session was ended"), "{stderr}");
+}
+
+#[tokio::test]
 async fn csharp_debug_getter_abort_in_variables_counts_as_a_timeout() {
     if skip_without_debug_adapter("csharp_debug_getter_abort_in_variables_counts_as_a_timeout") {
         return;
@@ -3197,6 +3427,7 @@ class Counter
 "#;
 
     let script = pause_script("dbg-slow-row", SOURCE, &["Console.WriteLine(c.Number);"]).await;
+    script.read_locals().await;
     let c = script.hover("c").await;
     let rows = script.variables(&c["variablesReference"]).await;
     let value = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap()["value"].clone();

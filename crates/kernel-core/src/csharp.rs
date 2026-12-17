@@ -124,7 +124,7 @@ fn resolve_csharp_debug_adapter_from(
         (netcoredbg, NETCOREDBG_ENV, AdapterKind::Netcoredbg),
         (dncdbg, DNCDBG_ENV, AdapterKind::Dncdbg),
     ] {
-        if let Some(path) = path {
+        if let Some(path) = path.filter(|path| !path.as_os_str().is_empty()) {
             if path.is_file() {
                 return Ok(CsharpDebugAdapter {
                     executable: path.to_path_buf(),
@@ -201,6 +201,10 @@ pub(super) fn debug_launch(
             json!(crate::csharp_debug_eval::ABORT_AFTER
                 .as_millis()
                 .to_string());
+        // dncdbg 1.4.0 tries to set THREAD_RUN on every enumerated CLR
+        // thread, including a retiring idle worker still on the debugger's
+        // list. Keep the debug kernel's pool workers alive until it exits.
+        launch_arguments["env"]["DOTNET_ThreadPool_ThreadTimeoutMs"] = json!("-1");
         // Scope reads also serve hover. Avoid calling user-defined ToString overrides.
         launch_arguments["expressionEvaluationOptions"] = json!({ "allowToString": false });
     }
@@ -413,6 +417,30 @@ mod tests {
         assert!(resolve(None, Some(&missing), &roots, Some(&data))
             .unwrap_err()
             .contains("CODINGPAD_DNCDBG"));
+    }
+
+    #[test]
+    fn ignores_empty_adapter_overrides() {
+        use super::{resolve_csharp_debug_adapter_from as resolve, AdapterKind};
+        use std::path::Path;
+
+        let root = tempfile::tempdir().unwrap();
+        let adapter = root
+            .path()
+            .join("tools/dncdbg")
+            .join(super::dncdbg_executable_name());
+        std::fs::create_dir_all(adapter.parent().unwrap()).unwrap();
+        std::fs::write(&adapter, b"").unwrap();
+        let empty = Some(Path::new(""));
+        let explicit = resolve(empty, Some(&adapter), &[], None).unwrap();
+        assert_eq!(explicit.kind, AdapterKind::Dncdbg);
+        assert_eq!(explicit.executable, adapter);
+        assert_eq!(
+            resolve(empty, empty, &[], Some(root.path()))
+                .unwrap()
+                .executable,
+            adapter
+        );
     }
 
     #[test]

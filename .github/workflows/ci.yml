@@ -91,6 +91,14 @@ jobs:
           CODINGPAD_REQUIRE_CSHARP_DEBUGGER: "1"
         run: just check
 
+      - name: C# debugger fallback
+        if: runner.os == 'Linux'
+        env:
+          CODINGPAD_REQUIRE_CSHARP_DEBUGGER: "1"
+        run: |
+          just fetch-netcoredbg
+          CODINGPAD_NETCOREDBG="$PWD/target/tools/netcoredbg/netcoredbg" cargo test -p codingpad-kernel-core --test csharp_debug --locked
+
       - name: Private Rust installation
         run: cargo test -p codingpad-kernel-core --lib private_install_recovers_and_compiles_after_promotion --locked -- --ignored
 

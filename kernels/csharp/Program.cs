@@ -68,7 +68,7 @@ internal static class Program
 
     private static DumpSession? Session;
     // Set in the debug kernel only (M9.4): Roslyn pre-warming for the Evaluate box.
-    private static Thread? Warming;
+    private static Task? Warming;
 
     private static void Error(RunContext context, string type, string message, object[] frames) =>
         Notify(context, "dump", new { runId = context.Id, node = new { kind = "error", type, message, traceback = frames } });
@@ -268,7 +268,7 @@ internal static class Program
             {
                 // Function evaluation suspends other threads, so Roslyn's
                 // start-up must be over before any breakpoint can be hit.
-                warming.Join();
+                warming.GetAwaiter().GetResult();
                 var image = pe.ToArray();
                 loaded = (assembly, load) => CodingPad.Kernel.DebugEval.Configure(
                     compilation, directives.ParseOptions, image, assembly, load, sourcePath);
@@ -359,7 +359,9 @@ internal static class Program
         ScriptHelpers.InitializeHost();
         if (channel is not null)
         {
-            Warming = new Thread(() =>
+            // Reuse a pool worker. A dedicated warm-up thread can exit
+            // just as dncdbg enumerates threads for the first Continue.
+            Warming = Task.Run(() =>
             {
                 try
                 {
@@ -367,8 +369,7 @@ internal static class Program
                         new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary), CSharpParseOptions.Default);
                 }
                 catch (Exception) { /* Only a head start: the first evaluation reports any real problem. */ }
-            }) { IsBackground = true, Name = "CodingPad evaluate warm-up" };
-            Warming.Start();
+            });
         }
         // Neither stdin nor dispatch needs a free thread-pool thread. User code
         // may occupy the pool while waiting for its cancellation token.

@@ -245,6 +245,9 @@ async fn handle_dap_event(
     } else {
         dap::HostConditionStop::default()
     };
+    if session.broken().borrow().is_some() {
+        return false;
+    }
     let condition_failed = !checked.errors.is_empty();
     if !checked.resumed || condition_failed {
         emit(DebugEvent::Dap {
@@ -1856,8 +1859,8 @@ impl Supervisor {
     }
 
     /// Evaluate a C# expression in a script frame of the current pause.
-    /// Expression errors are results, not `Err`. With `hover`, nothing is run:
-    /// the reply is the local, parameter or `this` of that name, or null.
+    /// Expression errors are results. A hover returns the local, parameter or
+    /// `this` of that name, or null. With dncdbg it reads the Variables snapshot.
     pub async fn debug_evaluate(
         &self,
         script_id: &str,

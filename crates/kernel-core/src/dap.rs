@@ -419,12 +419,17 @@ impl DapClient {
         rx: oneshot::Receiver<DapReply>,
         wait: Duration,
     ) -> DapReply {
-        let failure = match timeout(wait, rx).await {
-            Ok(Ok(reply)) => return reply,
-            Ok(Err(_)) => format!("Debug adapter closed while handling '{command}'"),
-            Err(_) => format!("Debug adapter timed out handling '{command}'"),
-        };
-        (Err(failure), Duration::ZERO)
+        match timeout(wait, rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => (
+                Err(format!("Debug adapter closed while handling '{command}'")),
+                Duration::ZERO,
+            ),
+            Err(_) => (
+                Err(format!("Debug adapter timed out handling '{command}'")),
+                wait,
+            ),
+        }
     }
 
     pub(crate) async fn initialize(&self, adapter_id: &str) -> Result<Value, String> {
@@ -697,6 +702,17 @@ fn condition_error_message(message: &str, condition: &str) -> Option<String> {
     Some(error.trim().to_owned())
 }
 
+fn host_condition_error(message: String) -> String {
+    if message
+        .strip_prefix("can't parse:")
+        .is_some_and(|detail| detail.contains("vector") || detail.contains("out_of_range"))
+    {
+        "A name in the breakpoint condition could not be resolved.".into()
+    } else {
+        message
+    }
+}
+
 impl BreakpointState {
     pub(crate) fn new(initial: &[DebugBreakpoint]) -> Self {
         Self {
@@ -916,40 +932,41 @@ impl BreakpointState {
         {
             return outcome;
         }
-        let Ok(stack) = session.client.stack_trace(thread_id, 0, 1).await else {
-            return outcome;
+        let _evaluation = match session.begin_evaluation().await {
+            Ok(guard) => guard,
+            Err(_) => return outcome,
         };
-        let Some(frame_id) = stack.pointer("/stackFrames/0/id").and_then(Value::as_i64) else {
-            return outcome;
-        };
-
         let mut stop = false;
         for breakpoint in &applicable {
             let Some(condition) = &breakpoint.condition else {
                 stop = true;
                 continue;
             };
+            // dncdbg supplies the last stopped thread's top frame when frameId
+            // is omitted. The event loop processes this stop before resuming.
             let result = session
-                .client
-                .request(
+                .watched_request(
                     "evaluate",
-                    Some(json!({
-                        "expression": condition,
-                        "frameId": frame_id,
-                        "context": "watch",
-                    })),
+                    session
+                        .client
+                        .send_request(
+                            "evaluate",
+                            Some(json!({ "expression": condition, "context": "watch" })),
+                        )
+                        .await,
+                    crate::csharp_debug_eval::TIMEOUT,
                 )
                 .await;
+            if session.broken.borrow().is_some() {
+                return outcome;
+            }
             let error = match result {
                 Ok(value) if value["type"] == "bool" => {
                     stop |= value["result"] == "true";
                     continue;
                 }
                 Ok(_) => "The breakpoint condition must evaluate to a boolean.".into(),
-                Err(message) if message.starts_with("can't parse: vector::_M_range_check") => {
-                    "A name in the breakpoint condition could not be resolved.".into()
-                }
-                Err(message) => message,
+                Err(message) => host_condition_error(message),
             };
             let mut inner = self.inner.lock().await;
             if inner.latest.contains(breakpoint) && inner.disabled.insert(breakpoint.clone()) {
@@ -966,11 +983,6 @@ impl BreakpointState {
                 outcome.note = Some(format!(
                     "Could not update breakpoints after a condition error: {error}"
                 ));
-                return outcome;
-            }
-            // A failure at a shared location leaves the user at that location.
-            // Any surviving conditions are still checked on subsequent hits.
-            if applicable.len() > 1 {
                 return outcome;
             }
         }
@@ -1083,7 +1095,10 @@ struct PauseState {
     generation: u64,
     /// Each script frame's id and displayed name.
     script_frames: HashMap<i64, String>,
-    variable_references: HashSet<i64>,
+    variable_references: HashMap<i64, i64>,
+    local_scopes: HashMap<i64, i64>,
+    locals: HashMap<i64, Vec<Value>>,
+    lists: HashMap<i64, ListSource>,
     variable_pages: HashMap<i64, BTreeMap<u64, i64>>,
     jmc: JmcState,
 }
@@ -1094,12 +1109,21 @@ impl PauseState {
         self.generation = NEXT_PAUSE_GENERATION.fetch_add(1, Ordering::Relaxed);
         self.script_frames.clear();
         self.variable_references.clear();
+        self.local_scopes.clear();
+        self.locals.clear();
+        self.lists.clear();
         self.variable_pages.clear();
     }
 
     fn is_current(&self, generation: u64) -> bool {
         self.paused_thread.is_some() && self.generation == generation
     }
+}
+
+#[derive(Clone)]
+struct ListSource {
+    expression: String,
+    count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1135,6 +1159,7 @@ pub(crate) struct DapSession {
     capture_runtime_type: bool,
     format_variable: Option<fn(&mut Value)>,
     pause_state: Mutex<PauseState>,
+    load_locals: Mutex<()>,
     /// Held across each sequence of requests that evaluates an expression. A
     /// resume command waits for it: netcoredbg aborts a running evaluation when
     /// one arrives, and a second abort hangs the adapter.
@@ -1145,6 +1170,17 @@ pub(crate) struct DapSession {
     evaluating: AtomicBool,
     /// Why the session can no longer be used, once it can't.
     broken: watch::Sender<Option<&'static str>>,
+}
+
+pub(crate) struct EvaluationGuard<'a> {
+    session: &'a DapSession,
+    _lock: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for EvaluationGuard<'_> {
+    fn drop(&mut self) {
+        self.session.evaluating.store(false, Ordering::SeqCst);
+    }
 }
 
 impl DapSession {
@@ -1286,6 +1322,7 @@ impl DapSession {
                 capture_runtime_type: false,
                 format_variable: None,
                 pause_state: Mutex::new(PauseState::default()),
+                load_locals: Mutex::default(),
                 evaluation: Mutex::default(),
                 timed_out: AtomicBool::new(false),
                 evaluating: AtomicBool::new(false),
@@ -1666,6 +1703,35 @@ impl DapSession {
             ));
         }
         if self.continuation_paging {
+            let (local_frame, list) = {
+                let state = self.pause_state.lock().await;
+                if !state.is_current(generation) {
+                    return Err(VARIABLES_UNAVAILABLE.into());
+                }
+                let offset = state
+                    .variable_pages
+                    .get(&reference)
+                    .and_then(|pages| pages.range(..=u64::from(start)).next_back())
+                    .map_or(0, |(&offset, _)| offset);
+                let distant = u64::from(start) >= offset + u64::from(MAX_VARIABLE_PAGE);
+                (
+                    state.local_scopes.get(&reference).copied(),
+                    state.lists.get(&reference).filter(|_| distant).cloned(),
+                )
+            };
+            if let Some(frame_id) = local_frame {
+                return self
+                    .local_variables(generation, frame_id, reference, start, count)
+                    .await;
+            }
+            if let Some(list) = list {
+                if let Some(rows) = self
+                    .list_page(generation, reference, &list, start, count)
+                    .await?
+                {
+                    return Ok(rows);
+                }
+            }
             return self
                 .continuation_variables(generation, reference, start, count)
                 .await;
@@ -1674,9 +1740,142 @@ impl DapSession {
             generation,
             "variables",
             json!({ "variablesReference": reference, "start": start, "count": count }),
-            |state| state.variable_references.contains(&reference),
+            |state| state.variable_references.contains_key(&reference),
         )
         .await
+    }
+
+    async fn local_variables(
+        &self,
+        generation: u64,
+        frame_id: i64,
+        reference: i64,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<Value>, String> {
+        // Coalesce Variables and Evaluate reads within the same frame. The
+        // adapter formats every row at once, including DebuggerDisplay.
+        let _loading = self.load_locals.lock().await;
+        let page = |rows: &[Value]| {
+            rows.iter()
+                .skip(start as usize)
+                .take(count as usize)
+                .cloned()
+                .collect()
+        };
+        {
+            let state = self.pause_state.lock().await;
+            if !state.is_current(generation) {
+                return Err(VARIABLES_UNAVAILABLE.into());
+            }
+            if let Some(rows) = state.locals.get(&frame_id) {
+                return Ok(page(rows));
+            }
+        }
+        let rows = self
+            .inspect_pause(
+                generation,
+                "variables",
+                json!({ "variablesReference": reference }),
+                |state| state.local_scopes.get(&reference) == Some(&frame_id),
+            )
+            .await?;
+        let mut state = self.pause_state.lock().await;
+        if !state.is_current(generation) {
+            return Err(VARIABLES_UNAVAILABLE.into());
+        }
+        let page = page(&rows);
+        state.locals.insert(frame_id, rows);
+        Ok(page)
+    }
+
+    pub(crate) async fn cached_local(
+        &self,
+        generation: u64,
+        frame_id: i64,
+        name: &str,
+    ) -> Result<Option<Value>, String> {
+        let state = self.pause_state.lock().await;
+        if !state.is_current(generation) || !state.script_frames.contains_key(&frame_id) {
+            return Err(VARIABLES_UNAVAILABLE.into());
+        }
+        Ok(state
+            .locals
+            .get(&frame_id)
+            .and_then(|rows| rows.iter().find(|row| row["name"] == name))
+            .cloned())
+    }
+
+    async fn list_page(
+        &self,
+        generation: u64,
+        reference: i64,
+        list: &ListSource,
+        start: u32,
+        count: u32,
+    ) -> Result<Option<Vec<Value>>, String> {
+        let count = count.min(list.count.saturating_sub(start));
+        if count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let frame_id = {
+            let state = self.pause_state.lock().await;
+            if !state.is_current(generation) {
+                return Err(VARIABLES_UNAVAILABLE.into());
+            }
+            *state
+                .variable_references
+                .get(&reference)
+                .ok_or(VARIABLES_UNAVAILABLE)?
+        };
+        let _evaluation = self.begin_evaluation().await?;
+        // List<T>.GetRange copies the requested items and ToArray exposes
+        // those items as a bounded array without walking the preceding pages.
+        let expression = format!("{}.GetRange({start}, {count}).ToArray()", list.expression);
+        let result = self
+            .frame_request(
+                generation,
+                frame_id,
+                "evaluate",
+                json!({ "expression": expression, "frameId": frame_id, "context": "watch" }),
+                crate::csharp_debug_eval::TIMEOUT,
+            )
+            .await
+            .ok_or(VARIABLES_UNAVAILABLE)?;
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(reason) = *self.broken.borrow() {
+                    return Err(reason.into());
+                }
+                // Adapter evaluateNames can fail to resolve in the expression
+                // evaluator even while their variable references are valid.
+                return Ok(None);
+            }
+        };
+        let page = result["variablesReference"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or("The debug adapter did not return a list page.")?;
+        {
+            let mut state = self.pause_state.lock().await;
+            if !state.is_current(generation) {
+                return Err(VARIABLES_UNAVAILABLE.into());
+            }
+            state.variable_references.insert(page, frame_id);
+        }
+        let mut rows = self
+            .inspect_pause(
+                generation,
+                "variables",
+                json!({ "variablesReference": page }),
+                |state| state.variable_references.contains_key(&page),
+            )
+            .await?;
+        for (index, row) in rows.iter_mut().enumerate() {
+            row["name"] = json!(format!("[{}]", u64::from(start) + index as u64));
+        }
+        Ok(Some(rows))
     }
 
     /// Adapt a chain of [More] references to the offset-based Variables API.
@@ -1693,7 +1892,8 @@ impl DapSession {
         let end = start + u64::from(count);
         let (mut offset, mut page) = {
             let state = self.pause_state.lock().await;
-            if !state.is_current(generation) || !state.variable_references.contains(&reference) {
+            if !state.is_current(generation) || !state.variable_references.contains_key(&reference)
+            {
                 return Err(VARIABLES_UNAVAILABLE.into());
             }
             state
@@ -1709,7 +1909,7 @@ impl DapSession {
                     generation,
                     "variables",
                     json!({ "variablesReference": page }),
-                    |state| state.variable_references.contains(&page),
+                    |state| state.variable_references.contains_key(&page),
                 )
                 .await?;
             let next = rows
@@ -1758,6 +1958,8 @@ impl DapSession {
         is_allowed: impl FnOnce(&PauseState) -> bool,
     ) -> Result<Vec<Value>, String> {
         let count = arguments["count"].as_u64();
+        let reference = arguments["variablesReference"].as_i64();
+        let frame_id = arguments["frameId"].as_i64();
         let result = self
             .pause_request(
                 generation,
@@ -1781,16 +1983,46 @@ impl DapSession {
         if count.is_some_and(|count| rows.len() as u64 > count) {
             return Err("The debug adapter did not return a bounded page of variables.".into());
         }
-        state
-            .variable_references
-            .extend(rows.iter().filter_map(|row| {
-                row["variablesReference"]
-                    .as_i64()
-                    .filter(|reference| *reference > 0)
-            }));
+        let frame_id = frame_id
+            .or_else(|| {
+                reference.and_then(|reference| state.variable_references.get(&reference).copied())
+            })
+            .ok_or(VARIABLES_UNAVAILABLE)?;
         if command == "variables" {
             if let Some(format) = self.format_variable {
                 rows.iter_mut().for_each(format);
+            }
+        }
+        for row in &rows {
+            let Some(reference) = row["variablesReference"].as_i64().filter(|id| *id > 0) else {
+                continue;
+            };
+            state.variable_references.insert(reference, frame_id);
+            if !self.continuation_paging {
+                continue;
+            }
+            if command == "scopes" && row["name"] == "Locals" {
+                state.local_scopes.insert(reference, frame_id);
+            }
+            if command == "variables"
+                && row["type"]
+                    .as_str()
+                    .is_some_and(|ty| ty.starts_with("System.Collections.Generic.List<"))
+            {
+                if let (Some(expression), Some(count)) = (
+                    row["evaluateName"].as_str().filter(|name| !name.is_empty()),
+                    row["indexedVariables"]
+                        .as_u64()
+                        .and_then(|count| u32::try_from(count).ok()),
+                ) {
+                    state.lists.insert(
+                        reference,
+                        ListSource {
+                            expression: expression.into(),
+                            count,
+                        },
+                    );
+                }
             }
         }
         Ok(rows)
@@ -1816,15 +2048,32 @@ impl DapSession {
             }
             self.client.send_request(command, Some(arguments)).await
         };
-        // Stepping and the DAP event loop can proceed while the adapter replies.
+        Some(self.watched_request(command, response, wait).await)
+    }
+
+    async fn watched_request(
+        &self,
+        command: &str,
+        response: Result<oneshot::Receiver<DapReply>, String>,
+        wait: Duration,
+    ) -> Result<Value, String> {
+        let after_abort = self.client.evaluate_conditions_on_stop
+            && command == "evaluate"
+            && self.timed_out.load(Ordering::SeqCst);
+        let wait = if after_abort {
+            wait.min(crate::csharp_debug_eval::SECOND_ABORT_DEADLINE)
+        } else {
+            wait
+        };
         let (reply, busy) = match response {
             Ok(response) => DapClient::wait_for_response(command, response, wait).await,
             Err(error) => (Err(error), Duration::ZERO),
         };
-        Some(match self.watch_reply {
-            Some(watch) => watch(self, command, reply, busy),
-            None => reply,
-        })
+        if let Some(watch) = self.watch_reply {
+            watch(self, command, reply, busy)
+        } else {
+            reply
+        }
     }
 
     /// `pause_request` for work in one of the pause's script frames.
@@ -1856,17 +2105,21 @@ impl DapSession {
         self.capture_runtime_type
     }
 
-    pub(crate) async fn lock_evaluation(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.evaluation.lock().await
+    pub(crate) async fn begin_evaluation(&self) -> Result<EvaluationGuard<'_>, String> {
+        let lock = self.evaluation.lock().await;
+        if let Some(reason) = *self.broken.borrow() {
+            return Err(reason.into());
+        }
+        self.evaluating.store(true, Ordering::SeqCst);
+        Ok(EvaluationGuard {
+            session: self,
+            _lock: lock,
+        })
     }
 
     /// Record an aborted evaluation; true if there was an earlier one.
     pub(crate) fn record_timeout(&self) -> bool {
         self.timed_out.swap(true, Ordering::SeqCst)
-    }
-
-    pub(crate) fn set_evaluating(&self, evaluating: bool) {
-        self.evaluating.store(evaluating, Ordering::SeqCst);
     }
 
     pub(crate) fn is_evaluating(&self) -> bool {
@@ -1987,6 +2240,24 @@ mod tests {
             Some("Expected expression"),
         );
         assert_eq!(condition_error_message(message, "i == 50"), None);
+    }
+
+    #[test]
+    fn reports_unresolved_host_condition_names_on_all_platforms() {
+        for wording in [
+            "vector::_M_range_check: __n (which is 0) >= this->size() (which is 0)",
+            "invalid vector subscript",
+            "std::out_of_range",
+        ] {
+            assert_eq!(
+                host_condition_error(format!("can't parse: {wording}")),
+                "A name in the breakpoint condition could not be resolved."
+            );
+        }
+        assert_eq!(
+            host_condition_error("can't parse: Expected expression".into()),
+            "can't parse: Expected expression"
+        );
     }
 
     #[test]
@@ -2582,9 +2853,10 @@ mod tests {
                 paused_thread: Some(1),
                 generation,
                 script_frames: HashMap::from([(2, String::new())]),
-                variable_references: HashSet::from([3]),
+                variable_references: HashMap::from([(3, 2)]),
                 ..PauseState::default()
             }),
+            load_locals: Mutex::default(),
             evaluation: Mutex::default(),
             timed_out: AtomicBool::new(false),
             evaluating: AtomicBool::new(false),

@@ -2,21 +2,23 @@
 //! to `CodingPad.Kernel.DebugEval` through DAP function evaluation. Roslyn
 //! compiles the expression in the paused kernel, runs it once and returns a dump.
 
-use crate::dap::DapSession;
+use crate::dap::{DapSession, EvaluationGuard};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Map, Value};
 use std::{collections::HashSet, time::Duration};
-use tokio::sync::MutexGuard;
 
 const HELPER: &str = "CodingPad.Kernel.DebugEval";
 /// Both adapters give up on a command after 15 seconds.
-const TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(20);
 const PAGE: u32 = 100;
 const MAX_LOCALS: u32 = 1_000;
 const MAX_EXPRESSION_BYTES: usize = 4_000;
 /// Both adapters abort function evaluation after 5 seconds. For netcoredbg a
 /// timeout can look like a missing getter, so use the time spent in the request.
 pub(crate) const ABORT_AFTER: Duration = Duration::from_secs(5);
+/// dncdbg allows another five seconds for abort to complete.
+pub(crate) const SECOND_ABORT_DEADLINE: Duration = Duration::from_secs(11);
+const SECOND_ABORT: &str = "A second evaluation took too long, so the debug session was ended.";
 const UNAVAILABLE: &str = "The debugger has moved on. Evaluate the expression again.";
 const BROKEN: &str = "An evaluation could not be stopped and left the debugger unusable, so the \
      debug session was ended.";
@@ -41,11 +43,23 @@ pub(crate) fn watch_reply(
     busy: Duration,
 ) -> Result<Value, String> {
     if let Err(message) = &reply {
+        if matches!(command, "evaluate" | "setExpression")
+            && (message.contains("Debug adapter disconnected")
+                || message.contains("Debug adapter closed"))
+        {
+            session.mark_broken(ENDED_WHILE_EVALUATING);
+        }
         if message.contains("can't be completed or aborted")
             || message.contains("Command execution timed out")
             || message.contains("timed out handling")
         {
-            session.mark_broken(BROKEN);
+            let reason = if busy >= ABORT_AFTER && session.record_timeout() {
+                SECOND_ABORT
+            } else {
+                BROKEN
+            };
+            session.mark_broken(reason);
+            return reply;
         }
     }
     if busy < ABORT_AFTER {
@@ -66,7 +80,7 @@ pub(crate) fn watch_reply(
         return reply;
     }
     if session.record_timeout() || aborts > 1 {
-        session.mark_broken(BROKEN);
+        session.mark_broken(SECOND_ABORT);
     }
     match reply {
         Ok(body) if command == "variables" => Ok(body),
@@ -110,14 +124,18 @@ async fn local_value(
     name: &str,
 ) -> Result<Value, String> {
     let name = name.strip_prefix('@').unwrap_or(name);
-    let rows = locals(session, generation, frame_id).await?;
-    Ok(rows
-        .iter()
-        .find(|row| row["name"] == name)
-        .map_or(Value::Null, |row| Value::Object(presented(row, "value"))))
+    let row = if session.captures_runtime_type() {
+        session.cached_local(generation, frame_id, name).await?
+    } else {
+        locals(session, generation, frame_id)
+            .await?
+            .into_iter()
+            .find(|row| row["name"] == name)
+    };
+    Ok(row.map_or(Value::Null, |row| Value::Object(presented(&row, "value"))))
 }
 
-/// The rows of a frame's `Locals` scope. Reading them runs no user code.
+/// The rows of a frame's `Locals` scope, shared with Variables under dncdbg.
 async fn locals(
     session: &DapSession,
     generation: u64,
@@ -188,15 +206,9 @@ pub(crate) async fn expand(
 
 struct Evaluator<'a> {
     session: &'a DapSession,
-    _lock: MutexGuard<'a, ()>,
+    _lock: EvaluationGuard<'a>,
     generation: u64,
     frame_id: i64,
-}
-
-impl Drop for Evaluator<'_> {
-    fn drop(&mut self) {
-        self.session.set_evaluating(false);
-    }
 }
 
 /// The adapter's answer to one request. The outer `Err` ends the evaluation.
@@ -204,11 +216,7 @@ type Reply = Result<Result<Value, String>, String>;
 
 impl<'a> Evaluator<'a> {
     async fn lock(session: &'a DapSession, generation: u64, frame_id: i64) -> Result<Self, String> {
-        let lock = session.lock_evaluation().await;
-        if let Some(reason) = *session.broken().borrow() {
-            return Err(reason.into());
-        }
-        session.set_evaluating(true);
+        let lock = session.begin_evaluation().await?;
         Ok(Self {
             session,
             _lock: lock,
@@ -223,14 +231,6 @@ impl<'a> Evaluator<'a> {
             .frame_request(self.generation, self.frame_id, command, arguments, TIMEOUT)
             .await
             .ok_or(UNAVAILABLE)?;
-        // Before the staleness check: this outlives the pause it happened in.
-        if let Err(message) = &reply {
-            if message.contains("Debug adapter disconnected")
-                || message.contains("Debug adapter closed")
-            {
-                self.session.mark_broken(ENDED_WHILE_EVALUATING);
-            }
-        }
         if let Some(reason) = *self.session.broken().borrow() {
             return Err(reason.into());
         }
@@ -271,9 +271,12 @@ impl<'a> Evaluator<'a> {
                 continue;
             }
             let type_name = row["type"].as_str().unwrap_or_default();
-            let is_null = row["value"] == "null";
-            if is_null || self.capture(name, type_name).await? {
-                locals.push(json!({ "name": name, "type": type_name, "isNull": is_null }));
+            let was_null = row["value"] == "null";
+            // The Variables snapshot may predate a change made by Evaluate.
+            let captured = (!was_null || self.session.captures_runtime_type())
+                && self.capture(name, type_name).await?;
+            if captured || was_null {
+                locals.push(json!({ "name": name, "type": type_name, "isNull": !captured }));
             } else {
                 // A name in the text need not be a use of the local. The helper
                 // refuses only if the compiled expression binds to it.

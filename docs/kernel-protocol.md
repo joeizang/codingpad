@@ -370,6 +370,11 @@ one-time 32-byte hex token in `CODINGPAD_KERNEL_PORT` and
 runs, then sends the raw 32-byte token on connect and speaks the same
 line-delimited JSON-RPC 2.0 protocol over that socket. This keeps the debug
 adapter's DAP stdio traffic completely separate from kernel protocol messages.
+The supervisor keeps every accepted connection open until one sends the token;
+a slow or silent connection never closes or delays another. (Rust and
+TypeScript share this handshake.) If the debugger pauses the C# kernel on an
+exception before it connects, the supervisor resumes it, and a startup failure
+reports the kernel's exit code and console output.
 Breakpoint updates toggled while a debug session is starting are queued and
 applied before `configurationDone`. After a debug run finishes, the debug
 kernel stays alive for lazy preview expansion, table paging, and export until

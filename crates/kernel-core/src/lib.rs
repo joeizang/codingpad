@@ -1,6 +1,7 @@
 //! Desktop-independent supervisor for one warm kernel process per script.
 pub mod crash;
 mod csharp;
+mod csharp_debug_connect;
 mod csharp_debug_eval;
 pub mod dap;
 pub mod data_context;
@@ -192,20 +193,49 @@ fn kill_process_tree(child: &mut Child) {
     let _ = child.start_kill();
 }
 
+/// How long an accepted connection has to present the token. Generous, so a
+/// loaded machine never loses the kernel, and bounded, so a silent stranger's
+/// socket is closed.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Connections still owing a token. Accepting pauses at this many until one
+/// finishes, so strangers can't pile up sockets.
+const MAX_HANDSHAKES: usize = 32;
+
+/// Accept connections until one presents the token. Each connection is read on
+/// its own task, so a silent stranger cannot hold up the kernel, and the kernel
+/// is never dropped for being slow to send the token on a loaded machine.
+///
+/// Not cancel-safe: dropping the future closes connections it already accepted,
+/// so pin it once and keep polling it. The caller bounds the wait.
 async fn accept_kernel(listener: &TcpListener, token: &[u8; 32]) -> std::io::Result<TcpStream> {
+    accept_kernel_within(listener, token, HANDSHAKE_TIMEOUT).await
+}
+
+async fn accept_kernel_within(
+    listener: &TcpListener,
+    token: &[u8; 32],
+    handshake_timeout: std::time::Duration,
+) -> std::io::Result<TcpStream> {
+    let mut handshakes = tokio::task::JoinSet::new();
     loop {
-        let (mut stream, _) = listener.accept().await?;
-        let mut received = [0u8; 32];
-        if matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                stream.read_exact(&mut received),
-            )
-            .await,
-            Ok(Ok(_))
-        ) && &received == token
-        {
-            return Ok(stream);
+        tokio::select! {
+            accepted = listener.accept(), if handshakes.len() < MAX_HANDSHAKES => {
+                let (mut stream, _) = accepted?;
+                let token = *token;
+                handshakes.spawn(async move {
+                    let mut received = [0u8; 32];
+                    tokio::time::timeout(handshake_timeout, stream.read_exact(&mut received))
+                        .await
+                        .ok()?
+                        .ok()?;
+                    (received == token).then_some(stream)
+                });
+            }
+            Some(handshake) = handshakes.join_next() => {
+                if let Ok(Some(stream)) = handshake {
+                    return Ok(stream);
+                }
+            }
         }
     }
 }
@@ -1511,54 +1541,42 @@ impl Supervisor {
 
         // Wait for the debugged C# kernel to authenticate on the loopback socket.
         let mut extra_events = buffered_events;
-        let connect_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        let stream = loop {
-            tokio::select! {
-                biased;
-                _ = closed.changed() => {
-                    session.terminate().await;
-                    return Err("Script was closed".into());
-                }
-                _ = stop_rx.changed() => {
-                    session.terminate().await;
-                    emit(DebugEvent::Kernel {
-                        event: KernelEvent {
-                            method: "run_finished".into(),
-                            params: json!({"runId": 1, "ok": false}),
-                        },
-                    });
-                    return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
-                }
-                accepted = accept_kernel(&listener, &token) => {
-                    match accepted {
-                        Ok(stream) => break stream,
-                        Err(error) => {
-                            session.terminate().await;
-                            return Err(format!("Could not accept debug kernel connection: {error}"));
-                        }
-                    }
-                }
-                maybe_dap = dap_events.recv() => {
-                    match maybe_dap {
-                        Some(message) => {
-                            let name = message.get("event").and_then(Value::as_str);
-                            if matches!(name, Some("terminated" | "exited")) {
-                                session.terminate().await;
-                                return Err("C# debug kernel exited before connecting.".into());
-                            }
-                            extra_events.push(message);
-                        }
-                        None => {
-                            session.terminate().await;
-                            return Err("Debug adapter exited before the C# kernel connected.".into());
-                        }
-                    }
-                }
-                _ = tokio::time::sleep_until(connect_deadline) => {
-                    session.terminate().await;
-                    return Err("Timed out waiting for the C# debug kernel to connect.".into());
-                }
+        let stream = tokio::select! {
+            biased;
+            _ = closed.changed() => {
+                session.terminate().await;
+                return Err("Script was closed".into());
             }
+            _ = stop_rx.changed() => {
+                session.terminate().await;
+                emit(DebugEvent::Kernel {
+                    event: KernelEvent {
+                        method: "run_finished".into(),
+                        params: json!({"runId": 1, "ok": false}),
+                    },
+                });
+                return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
+            }
+            connected = csharp_debug_connect::wait_for_kernel(
+                &listener,
+                &token,
+                &mut dap_events,
+                &mut extra_events,
+                |thread| {
+                    let session = Arc::clone(&session);
+                    async move {
+                        let _ = session
+                            .request("continue", Some(json!({ "threadId": thread })))
+                            .await;
+                    }
+                },
+            ) => match connected {
+                Ok(stream) => stream,
+                Err(error) => {
+                    session.terminate().await;
+                    return Err(error);
+                }
+            },
         };
         drop(listener);
 

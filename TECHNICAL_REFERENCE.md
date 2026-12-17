@@ -178,7 +178,7 @@ another app instance's active download is preserved.
 The app prefers your existing `uv` over its private copy and never changes your
 shell profiles or `PATH`. Private installation supports x86-64 and ARM64 on macOS,
 Windows and Linux (GNU or musl builds). Other architectures can use a manually
-installed `uv`. No tools are bundled in the application installer.
+installed `uv`. The application installer does not bundle `uv`.
 
 Python 3.10+ must already be installed. The app uses the installed Python selected
 by `uv python find`; a missing Python produces an actionable message in Results.
@@ -579,6 +579,120 @@ Roslyn ships with the VS Code C# extension; CodingPad finds it there, in its own
 install follows in a later M2 issue. Only managed `Console` output is
 captured; direct native writes are outside this increment. Scripts run with your
 user privileges.
+
+## C# debugging (M9)
+
+Open a C# script in the desktop app and click **Debug** beside **Run**, or
+press **F5**. Debug works in saved and unsaved tabs. **Run** ignores all
+breakpoints (D78). Debugging is unavailable in `cpad run` and agent runs.
+
+### Breakpoints and stepping
+
+Click the editor margin beside a line to toggle a breakpoint. With the editor
+focused, **F9** toggles the breakpoint on the cursor's line. To stop only on
+matching hits, right-click the line and choose **Add Conditional Breakpoint…**
+or press **Shift+F9**. For an existing breakpoint, the command is
+**Edit Breakpoint Condition…**, and right-clicking its marker opens the same
+editor. Enter a Boolean expression such as `i == 50` and click **Save**. An
+empty condition makes the breakpoint unconditional. **Cancel** or **Escape**
+discards the edit. Closing the tab discards its breakpoints and conditions.
+
+Conditions use the adapter's expression evaluator, which supports a subset of
+C# and rejects lambdas. A false condition skips the stop. If the adapter can't
+evaluate a condition or the result isn't Boolean, CodingPad marks the
+breakpoint, shows the error on its marker and in the condition editor, and
+disables that condition for the run. With dncdbg, execution normally resumes.
+A step interrupted by the error or another matching breakpoint can still
+pause, and netcoredbg can also report a stop alongside the error. Edit the
+condition or start another debug run to retry it.
+
+| Control | Shortcut | While paused |
+| --- | --- | --- |
+| Continue | **F5** | Resume to the next breakpoint or the end of the script. |
+| Step over | **F10** | Advance without entering a call. |
+| Step into | **F11** | Enter a call in the script or advance to the next line. |
+| Step out | **Shift+F11** | Run until control returns to the caller. |
+
+Just My Code keeps stepping inside the script. It skips package and .NET code,
+CodingPad helpers such as `.Dump()`, and generated data-context code. The
+**Call stack** lists script frames by default. Select one to jump to its line
+and inspect its values. Click **External** when available to show the adapter's
+external frames, which are greyed out and cannot be selected. dncdbg may group
+them into `[External Code]`.
+
+**Stop** ends a debug session even while paused or evaluating. It discards the
+debug run's disposable kernel. The warm Run kernel keeps its cached values
+(D81), and a debug run starts with its own `Cache()` state.
+
+### Inspect values and evaluate expressions
+
+While debugging, the right-hand panel shows **Variables**, **Evaluate**, and
+the **Call stack**, with **Results** still below the editor. Variables uses the
+same expandable tree as a dump. Expand a value in the selected script frame
+to inspect its contents. With dncdbg, lists, `Dictionary<TKey, TValue>` and
+`HashSet<T>` show their entries and logical collection counts. **Show more**
+loads another page of up to 100 entries. The netcoredbg fallback groups large
+arrays and lists into expandable ranges and shows dictionaries and sets using
+the members it returns. Expanding object members can run property getters.
+
+Hover over a plain local, parameter, or `this` while paused to look up its value.
+The lookup doesn't evaluate expressions. Use **Evaluate** for member values
+such as `person.Name`. The hover popover previews arrays and lists and lets you
+expand other values using the same inspection as Variables. Those previews
+identify arrays and lists by type name. If a script defines a lookalike type
+under `System`, previewing it can run its getters. The adapter can also run
+`DebuggerDisplay` when it first reads or refreshes the frame's locals.
+
+Type a C# expression into **Evaluate** and press **Enter** or click
+**Evaluate**. Roslyn compiles it against the selected frame, with the script's
+imports, package references, globals, and available locals. The expression
+runs at most once. A compile error shows diagnostics and executes nothing. A
+throw shows the exception type and message. Values appear as expandable dumps
+in the panel. Output written during evaluation, including `Console.WriteLine`
+and `.Dump()`, appears in **Results** under **Evaluate:** and retains the label
+when copied. Breakpoints are ignored during evaluation. Variables reloads
+after evaluation because calls and assignments through references can change
+live objects.
+
+Evaluate accepts expressions up to 4,000 UTF-8 bytes and looks up the first
+1,000 entries in the frame's Locals scope. It rejects `await` with other threads
+paused. It also rejects expressions that assign to a paused local or pass it
+as `ref` or `out`, because the evaluation has a copy of the local. For the same
+reason it refuses writes into copied structs and potentially mutating struct
+methods. Indirect writes through an interface, a delegate, a `ref` local
+inside a lambda, or a returned reference can escape that check and affect only
+the copy.
+
+Evaluate cannot call top-level local functions or read `Span<T>`, other ref
+structs, `nint` locals, or captures the adapter doesn't expose. Locals are
+captured using the types of their values. Use `Item1` and similar positional
+names for tuple elements. A method's type parameters are unavailable. With
+netcoredbg, unloading a collectible assembly in the script can make object
+locals unreadable.
+
+The adapter suspends other threads during function evaluation and attempts to
+abort each call after five seconds. An expression that needs another thread,
+such as one waiting on a contended lock or `Task.Result`, can fail. A timeout
+is reported without retrying. A second abort, a call the adapter can't abort,
+or an expression that exits the process ends the session. Step and Continue
+wait for an evaluation to finish, and their shortcuts are inactive while the
+Evaluate input has focus.
+
+### Adapter and availability
+
+The Linux, Windows, and Apple-silicon macOS installers bundle dncdbg 1.4.0
+(D84, #184). The Intel macOS build has no C# debugging (D83).
+For a development build, run `just fetch-dncdbg` to install the pinned adapter
+under `target/tools/dncdbg`. To override adapter discovery, set
+`CODINGPAD_DNCDBG` to a dncdbg executable or `CODINGPAD_NETCOREDBG` to a
+netcoredbg executable. The netcoredbg fallback takes precedence if both are set.
+
+Break on exceptions, a watch list, logpoints, hit counts, and set next statement
+are unavailable. Python, Rust, and TypeScript debugging are planned for 0.5,
+0.6, and 0.7 respectively (D76). SQL scripts run through a connection and have
+no debugger. See the [C# kernel protocol](docs/kernel-protocol.md#c-kernel-m20m23)
+for adapter and stepping details and [Hover and Evaluate](docs/kernel-protocol.md#hover-and-evaluate-m94)
+for expression and inspection details.
 
 ## Connection schema
 

@@ -24,7 +24,7 @@ mod ts7;
 mod typescript;
 pub mod updates;
 
-pub use csharp::resolve_netcoredbg;
+pub use csharp::{resolve_csharp_debug_adapter, CsharpDebugAdapter};
 pub use dap::{DebugBreakpoint, DebugEvent, DebugStackFrame};
 
 use packages::Packages;
@@ -265,10 +265,35 @@ async fn handle_dap_event(
         .unwrap_or_default()
         .to_owned();
     let body = message.get("body").cloned().unwrap_or(Value::Null);
-    emit(DebugEvent::Dap {
-        event: event.clone(),
-        body: body.clone(),
-    });
+    let thread_id = body["threadId"].as_i64();
+    let checked = if let Some(thread_id) = thread_id.filter(|_| event == "stopped") {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return true,
+            result = breakpoints.check_conditions_on_stop(session, thread_id, &body) => result,
+        }
+    } else {
+        dap::HostConditionStop::default()
+    };
+    if session.broken().borrow().is_some() {
+        return false;
+    }
+    let condition_failed = !checked.errors.is_empty();
+    if !checked.resumed || condition_failed {
+        emit(DebugEvent::Dap {
+            event: event.clone(),
+            body: body.clone(),
+        });
+    }
+    for error in checked.errors {
+        emit(error);
+    }
+    if let Some(text) = checked.note {
+        emit_dap_note(emit, text);
+    }
+    if checked.resumed {
+        return false;
+    }
     match event.as_str() {
         "breakpoint" => {
             let error = tokio::select! {
@@ -287,12 +312,13 @@ async fn handle_dap_event(
                 failure,
                 hit_ids: body.get("hitBreakpointIds"),
             });
-            if let Some(thread_id) = body.get("threadId").and_then(Value::as_i64) {
-                let reason = body
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("pause")
-                    .to_owned();
+            if let Some(thread_id) = thread_id {
+                let reason = if checked.interrupted_step {
+                    "breakpointConditionError"
+                } else {
+                    body["reason"].as_str().unwrap_or("pause")
+                }
+                .to_owned();
                 let outcome = tokio::select! {
                     biased;
                     _ = stop.changed() => return true,
@@ -307,16 +333,7 @@ async fn handle_dap_event(
                     dap::StoppedOutcome::AutoResumed => (None, None),
                 };
                 if let Some(text) = note {
-                    emit(DebugEvent::Kernel {
-                        event: KernelEvent {
-                            method: "stream".into(),
-                            params: json!({
-                                "runId": 1,
-                                "stream": "stderr",
-                                "text": format!("{text}\n"),
-                            }),
-                        },
-                    });
+                    emit_dap_note(emit, text);
                 }
                 if let Some(event) = paused {
                     emit(event);
@@ -336,6 +353,19 @@ async fn handle_dap_event(
         _ => {}
     }
     false
+}
+
+fn emit_dap_note(emit: &mut impl FnMut(DebugEvent), text: String) {
+    emit(DebugEvent::Kernel {
+        event: KernelEvent {
+            method: "stream".into(),
+            params: json!({
+                "runId": 1,
+                "stream": "stderr",
+                "text": format!("{text}\n"),
+            }),
+        },
+    });
 }
 
 // Write bytes explicitly: Windows piped stdout may use an ANSI code page.
@@ -527,7 +557,7 @@ pub struct DebugReservation {
     sessions: Arc<StdMutex<HashMap<String, Arc<ActiveDebug>>>>,
     script_id: String,
     active: Arc<ActiveDebug>,
-    netcoredbg: PathBuf,
+    adapter: CsharpDebugAdapter,
     // Dropped after `Drop::drop` removes the map entry so waiters on `done`
     // observe the slot as already free.
     _done: OwnedMutexGuard<()>,
@@ -1308,7 +1338,7 @@ impl Supervisor {
         if language != Language::Csharp {
             return Err("Debugging is currently available for C# scripts.".into());
         }
-        let netcoredbg = csharp::resolve_netcoredbg(self.data_dir.as_deref())?;
+        let adapter = csharp::resolve_csharp_debug_adapter(self.data_dir.as_deref())?;
 
         let active = Arc::new(ActiveDebug::new(breakpoints));
         let done = Arc::clone(&active.done).lock_owned().await;
@@ -1324,7 +1354,7 @@ impl Supervisor {
             sessions: Arc::clone(&self.debug_sessions),
             script_id: script_id.to_owned(),
             active,
-            netcoredbg,
+            adapter,
             _done: done,
         })
     }
@@ -1354,7 +1384,7 @@ impl Supervisor {
             .run_csharp_debug_session(
                 &slot,
                 &reservation.active,
-                reservation.netcoredbg.clone(),
+                reservation.adapter.clone(),
                 source,
                 path,
                 data,
@@ -1393,7 +1423,7 @@ impl Supervisor {
         &self,
         slot: &SharedSlot,
         active: &Arc<ActiveDebug>,
-        netcoredbg: PathBuf,
+        adapter: CsharpDebugAdapter,
         source: &str,
         path: Option<&str>,
         data: Option<DataContextRun>,
@@ -1502,7 +1532,7 @@ impl Supervisor {
             .map_err(|error| format!("Could not generate channel token: {error}"))?;
         let token_hex = hex_encode(&token);
 
-        let launch = csharp::debug_launch(netcoredbg, &prepared, port, &token_hex, &cwd);
+        let launch = csharp::debug_launch(adapter, &prepared, port, &token_hex, &cwd);
         let (session, buffered_events, mut dap_events) = match dap::DapSession::start(
             launch,
             dap_source_path,
@@ -1847,8 +1877,8 @@ impl Supervisor {
     }
 
     /// Evaluate a C# expression in a script frame of the current pause.
-    /// Expression errors are results, not `Err`. With `hover`, nothing is run:
-    /// the reply is the local, parameter or `this` of that name, or null.
+    /// Expression errors are results. A hover returns the local, parameter or
+    /// `this` of that name, or null. With dncdbg it reads the Variables snapshot.
     pub async fn debug_evaluate(
         &self,
         script_id: &str,

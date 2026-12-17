@@ -6,7 +6,7 @@ import type { DumpNode } from "./protocol";
 
 /** The host's answer to `debug_evaluate` and `debug_evaluate_expand`. */
 export type DebugEvaluation =
-  /** A hovered local, read by netcoredbg; expands through DAP variables. */
+  /** A hovered local, read by the debug adapter; expands through DAP variables. */
   | (Omit<DapVariable, "name" | "variablesReference"> & {
       kind: "value";
       variablesReference?: number;
@@ -100,7 +100,14 @@ export function EvaluationResult({
 }
 
 /** The side panel's Evaluate box. A result belongs to the pause and frame it was asked in. */
-export function EvaluateBox({ inspection }: { inspection?: VariableInspection }) {
+export function EvaluateBox({
+  inspection,
+  onEvaluated,
+}: {
+  inspection?: VariableInspection;
+  /** Called once an evaluation has run, which may have changed the script's state. */
+  onEvaluated?: () => void;
+}) {
   const [text, setText] = useState("");
   const [entry, setEntry] = useState<{ key: string; serial: number; result?: DebugEvaluation }>();
   const serial = useRef(0);
@@ -122,6 +129,7 @@ export function EvaluateBox({ inspection }: { inspection?: VariableInspection })
       hover: false,
     }).catch((reason): DebugEvaluation => ({ kind: "error", message: String(reason) }));
     setEntry((latest) => (latest?.serial === id ? { ...latest, result } : latest));
+    onEvaluated?.();
   }
 
   return (

@@ -42,7 +42,7 @@ Builds and tests run with `just`, locally and in GitHub Actions on Linux and Win
 | M4 | Polish: samples + sample DB, `cpad run`, update notice, "Report on GitHub", first-launch docs | **0.1 preview** |
 | M5 | TypeScript (Bun) kernel | 0.2 |
 | M6 | Rust kernel, shared build cache | 0.3 |
-| M9 | C# debugger: Debug button, breakpoints, stepping, variables, call stack, conditional breakpoints, hover values, evaluate box, bundled netcoredbg (D78–D82) | 0.4 |
+| M9 | C# debugger: Debug button, breakpoints, stepping, variables, call stack, conditional breakpoints, hover values, evaluate box, bundled dncdbg (D78–D84) | 0.4 |
 | M10 | Python debugger, same feature set | 0.5 |
 | M11 | Rust debugger, same feature set | 0.6 |
 | M12 | TypeScript debugger, same feature set | 0.7 |

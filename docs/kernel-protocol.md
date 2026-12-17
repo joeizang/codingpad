@@ -362,6 +362,14 @@ discovery. An absent/null path uses the host working directory and compiles as
 document path verbatim without changing NuGet discovery (used when debugging an
 unsaved scratch tab).
 
+The C# adapter defaults to dncdbg 1.4.0 (D84). In development,
+`just fetch-dncdbg` verifies the pinned archive and installs it in
+`target/tools/dncdbg`. The supervisor checks `CODINGPAD_NETCOREDBG` first
+for the explicit netcoredbg fallback, then `CODINGPAD_DNCDBG`, then the
+development directory and finally `tools/dncdbg` under the app data directory.
+An invalid environment override reports an error. To stop, the host bounds the
+DAP disconnect, closes adapter stdin and kills the process tree if needed.
+
 When launched under a debug adapter (M9.1), the C# kernel inherits the same
 working directory as normal Run and supports an authenticated loopback TCP
 channel instead of stdio: the supervisor passes a `127.0.0.1` port and a
@@ -388,8 +396,31 @@ a thread, the host accepts `debug_step_over` (DAP `next`), `debug_step_into`
 and any supplied `threadId` to match the paused thread, returning
 `"The debugger is not currently paused."` otherwise.
 
+**dncdbg: resuming after a thread has exited.** Before every resume, dncdbg
+1.4.0 sets the debug state of every thread it enumerates, and abandons the
+command if one call fails. A thread that has exited, but whose exit the runtime
+has not reported yet, is still enumerated and fails with
+`CORDBG_E_BAD_THREAD_STATE` (`0x8013132d`), so `continue` or a step is refused.
+The report only arrives while the debuggee runs. On that error the host
+evaluates `""`, which creates a string by function evaluation and so runs the
+debuggee without running script code, then sends the command again. The
+evaluation can finish before the exiting thread has had a turn, so the host
+repeats the pair for up to five seconds. It stops sooner if the evaluation
+fails, and then returns the adapter's error as for any other failed command.
+This covers the user's Continue and steps and the host's own resumes (false
+breakpoint conditions and Just My Code). netcoredbg needs none of it.
+
+When the host's own resume after a breakpoint condition fails, the script stays
+paused and a stderr note says so, with the adapter's error.
+
+dncdbg can also write the `continued` event of one resume after the `stopped`
+event that ends it, which would clear the new pause. The host drops a
+`continued` that follows that stop. It holds one that arrives while a resume is
+awaiting its response until the response reports success, and drops it if the
+resume failed. A failed resume leaves the previous stop in force.
+
 Just My Code is enforced across three layers:
-1. `netcoredbg` is launched with `"justMyCode": true` (keeping its default
+1. The debug adapter is launched with `"justMyCode": true` (keeping its default
    property/operator step filtering).
 2. The bundled `CodingPad` runtime (`CodingPad` assembly), `CodingPad.Kernel`,
    and generated data-context models are annotated with
@@ -423,9 +454,10 @@ Just My Code is enforced across three layers:
 Each `Paused` debug event includes `frames` (script-only frames for the default
 call stack view, with Roslyn compiler-generated names such as `<Main>$`,
 `>g__` local functions, `>b__` lambdas, and `>d__` async state machines cleaned
-for display) and `allFrames` (the full call stack including external .NET,
-package, runtime, and kernel frames, each with `id`, `name`, `line`, `column`,
-`source`, and `script`).
+for display, with parameter signatures normalized to `()`) and `allFrames`
+(the adapter's call stack, with external .NET, package, runtime and kernel
+frames). dncdbg can collapse groups of non-script frames into `[External Code]`.
+Each frame carries `id`, `name`, `line`, `column`, `source`, and `script`.
 
 For Variables (M9.3), `Paused` also carries a `generation` identifying that
 pause, unique across debug runs in the host. The desktop sends
@@ -439,17 +471,24 @@ While a step or Continue is in progress, inspection reports that variables
 are unavailable. A new pause or frame selection loads that frame's scopes
 and discards the previous tree and any pending replies.
 
-The adapter request uses `variablesReference`, a zero-based `start`, and a
-positive `count` of at most 100. netcoredbg 3.2.0 honors unfiltered paging and
-reports array elements as `namedVariables`. The Variables view groups large
-collections into lazy ranges and shows their logical totals where known. A
-100,000-item collection has 1,000-item groups containing 100-item pages, and
-only opening a page requests its entries. For `List<T>`, the view uses `_size`
-and `_items` to page the backing array up to the list's logical size when both
-members are usable, and an empty list shows no members. Otherwise it pages the
-adapter's members. Dictionary, HashSet and LINQ iterator views show the
-adapter's CLR members, with the same bounded paging for arrays such as a
-Dictionary's `_entries`.
+The host exposes a zero-based `start` and a positive `count` of at most 100.
+dncdbg provides collection entries through `DebuggerTypeProxy` for lists,
+dictionaries and hash sets, and chains pages through a `[More]` reference.
+The host follows that chain and records page offsets for the current pause.
+For a distant offset in a one-dimensional array or a `List<T>`, the host reads
+the page directly when its `evaluateName` is a local (or parameter or `this`)
+followed only by fields. It captures the local and the kernel helper follows
+the fields by reflection, then copies up to 100 items, so none of the script's
+code runs. Every other case chains `[More]`: a collection reached through a
+property (auto-properties included), an array element, a static member or a
+debugger proxy, and dictionaries, hash sets and other collection types. A
+distant page then takes one request per 100 items before it, about 20 seconds
+for the end of a 100,000-item array. The
+Variables tree shows the logical collection total and loads another page on
+demand. With netcoredbg 3.2.0, which honors DAP offsets, the Variables tree
+groups large collections into lazy ranges and uses the list's `_size` and
+`_items` fields to page its backing array up to the logical size. Other
+collections use the members returned by the adapter.
 
 A DAP value of `null` is a leaf even when the adapter supplies a reference.
 String previews use the dump tree's 10,000-character cap and truncation marker.
@@ -461,33 +500,28 @@ source names.
 For conditional breakpoints (M9.5), the desktop sends C# breakpoints as
 `{ line, condition?, revision? }` objects when starting Debug and when editing
 an active session. These edits use the same startup queue as plain breakpoints.
-The host sends `line` and optional `condition` in DAP
-`setBreakpoints.arguments.breakpoints[]`. An empty condition in the editor
-clears it. Adding a conditional breakpoint creates nothing until Save: the draft
-is never sent to the adapter, and Cancel or Escape leaves no breakpoint.
+An empty condition in the editor clears it. Adding a conditional breakpoint
+creates nothing until Save. Cancel or Escape leaves no breakpoint.
 Breakpoints and their conditions live only while the tab is open (D79).
 
-Conditions must evaluate to a Boolean in netcoredbg's expression evaluator,
-which does not support lambdas or LINQ. netcoredbg 3.2.0 verifies the source
-location independently of the condition. If evaluation fails on a hit, it
-emits a `breakpoint` changed event with the evaluation error and then sends an
-ordinary `stopped` event. The host recognizes the condition-error messages
-from netcoredbg and dncdbg. It matches the adapter breakpoint ID and the
-echoed condition against the current request before emitting
-`{ kind: "breakpointError", breakpoint, message }` with the requested line,
-condition, and editor revision. The editor marks the breakpoint and displays
-the error. The host disables the failed condition for the current run.
+Conditions must produce a Boolean in the adapter's expression evaluator.
+The adapter's expression evaluator has limited C# support, including no
+lambdas. dncdbg can exit while resolving a name in a native breakpoint
+callback, so CodingPad binds the source line once and uses DAP `evaluate`
+on each matching hit. Evaluating a condition adds one DAP round trip per hit
+under dncdbg. False hits also need a resume request and never reach the
+desktop. Conditions share Evaluate's timeout and abort handling. The
+netcoredbg fallback receives `condition` in `setBreakpoints` and emits a
+changed-breakpoint event followed by a stop when evaluation fails.
 
-The following breakpoint stop can resume automatically when its top frame
-is in the script on the failed breakpoint's bound line and no other enabled
-breakpoint is bound there. If the stop includes `hitBreakpointIds`, they
-must identify only the failed breakpoint. An intervening breakpoint edit or
-an interrupted step keeps the stop visible. The host writes a one-line note
-to stderr when it resumes. Like any resume, this ends the pause, so earlier
-`generation` values and variable references are rejected. A matched
-condition-error stop that interrupts a step or fails to resume can pause with
-reason `breakpointConditionError`. Editing the condition or starting another
-debug run retries it.
+CodingPad emits `{ kind: "breakpointError", breakpoint, message }` with the
+failed condition and its editor revision. The editor marks the breakpoint
+and displays the error. CodingPad disables the failed condition for the run.
+With dncdbg, it resumes unless another enabled breakpoint at that stop is
+unconditional, its condition is true, or the error interrupted a step.
+With netcoredbg, a shared native binding can report a stop alongside the error.
+The host uses `hitBreakpointIds` when present and writes a one-line note when
+it resumes. Editing the condition or starting another run retries it.
 
 ### Hover and Evaluate (M9.4)
 
@@ -507,20 +541,23 @@ frame has gone, or the session has had to end. Lazy members and further pages of
 a `dump` result use `debug_evaluate_expand({scriptId, generation, frameId,
 handle, cursor, limit})`, with `limit` from 1 to 100. Handles last for one pause.
 
-**Hover runs no code.** netcoredbg runs property getters even for a DAP
-`evaluate` with context `hover`, so hover sends none and never uses the Roslyn
-helper. With `hover`, `expression` is one name. The host reads the rows of the
-frame's `Locals` scope and replies with the local, parameter or `this` of that
-name. Anything else, including `a.b`, is null. Expanding it is a
-`debug_variables` request, the same as in the Variables view, and expanding an
-object runs its getters.
+**Hover reads locals.** The host looks up a single local, parameter or `this`
+in the selected frame. Member expressions such as `a.b` have no hover value.
+Under dncdbg, listing Locals formats `DebuggerDisplay` once per frame and the
+host keeps the rows. Hover uses those cached rows and adds no evaluations. A
+hover before Locals arrives has no value yet. Running or expanding an Evaluate
+result can change anything, so it discards the pause's cached rows. The next
+hover or Locals read of a discarded frame fetches them again, formatting
+`DebuggerDisplay` anew. After each evaluation the desktop also reloads the
+Variables view and collapses what was expanded, so a node can't keep showing,
+or paging, an object the evaluation replaced. Implicit `ToString()` summaries
+are disabled.
+Expanding an object in `debug_variables` can run its getters.
 
 **Evaluate is Roslyn first.** Every expression in the Evaluate box is compiled
-by Roslyn inside the paused kernel and run at most once. netcoredbg never
-evaluates it: netcoredbg can run part of an expression and then fail, and it
-knows neither the script's `using`s nor lambdas. It is used only to reach the
-helper and hand it the frame's locals. (netcoredbg still serves the Variables
-view, hover and breakpoint conditions.)
+by Roslyn inside the paused kernel and run at most once. The debug adapter
+invokes the helper and hands it the frame's locals. It also serves the Variables
+view, hover and breakpoint conditions.
 
 An expression that does not compile runs nothing, and the reply is the
 compiler's diagnostics, such as `CS0103: The name 'nope' does not exist in the
@@ -548,28 +585,27 @@ leaves to run after the script resumes is not.
 
 **The Roslyn helper.** `CodingPad.Kernel.DebugEval` is compiled into the kernel
 and configured only in the debug kernel, while a script is running; a normal Run
-never calls it. netcoredbg function evaluation matches argument types exactly,
-without boxing or upcasts, so the host hands over locals one at a time:
+never calls it. The host hands over locals one at a time:
 
 1. It reads the frame's `Locals` and picks the names that appear in the
    expression's text, plus `this`.
-2. A reference goes through `DebugEval.Current.Stash(name)`. netcoredbg compares
-   an extension method's later arguments only by element kind, so four overloads
-   accept any reference.
-3. A value type is assigned to `DebugEval.Box<T>.Value` with DAP
-   `setExpression`, then collected with `DebugEval.Current.Take<T>()`.
-4. `DebugEval.Current.Compile(pause, expression, locals, frame)` compiles the
-   expression against the script's assembly, with the captured values as typed
-   locals, and returns base64 JSON holding a handle or the diagnostics. It runs
-   none of the script's code. `frame` is the frame's displayed name, from which
-   it finds the paused class.
-5. `DebugEval.Current.Run(handle)` runs what was compiled, once, and returns
-   base64 JSON holding the dump. It is a separate function evaluation so that
-   Roslyn's time does not count against the 5 seconds the code may run for.
+2. With dncdbg, the helper captures most values with a generic method whose
+   type argument comes from the local itself. An extension captures enumerable
+   references such as arrays. A typed temporary field transfers values that
+   can't be passed directly, such as struct `this` and anonymous objects.
+3. With netcoredbg, references go through `DebugEval.Current.Stash(name)`, using
+   its extension argument matching. Value types are assigned to
+   `DebugEval.Box<T>.Value` with DAP `setExpression` and collected by `Take<T>()`.
+4. `DebugEval.Current.Compile(pause, expression, locals, frame)` compiles
+   against the script's assembly and returns base64 JSON containing a handle or
+   diagnostics. Expression text, locals and the frame name are sent as base64
+   UTF-8 to avoid differences in C# string literal parsing.
+5. `DebugEval.Current.Run(handle)` runs what was compiled once and returns
+   base64 JSON containing the dump. The separate request gives the script's
+   code its own five-second function-evaluation budget.
 
-If the first call into the helper fails, the reply says CodingPad can't run code
-in this frame, with netcoredbg's reason. There is no fallback to netcoredbg's
-evaluator. Only script frames can be selected, so external and native frames are
+If the first helper call fails, the reply says CodingPad can't run code in
+this frame and includes the adapter's reason. Only script frames can be selected, so external and native frames are
 never asked. A local that cannot be read is still declared to Roslyn, so that a
 member or type of the same name is never used in its place. If the expression
 binds to it, nothing is run and the reply names it. The same word in a string or
@@ -604,7 +640,7 @@ script, as do other side effects, such as adding to a list.
 
 The helper and the generated code are
 `[DebuggerNonUserCode]`, emit no symbols, and are never stopping points.
-netcoredbg ignores breakpoints during an evaluation. The debug kernel compiles a
+The adapter ignores breakpoints during an evaluation. The debug kernel compiles a
 small expression at start-up, so the first evaluation at a breakpoint does not
 pay for Roslyn's start-up.
 
@@ -612,7 +648,7 @@ pay for Roslyn's start-up.
 
 - Call the script's top-level local functions.
 - Read a `Span<T>` or other `ref struct`, or an `nint` local.
-- See an outer variable from a local function that netcoredbg lists no variable
+- See an outer variable from a local function that the adapter lists no variable
   for (a capture that no lambda or `async` method shares).
 - Use a tuple's element names: write `Item1`.
 - Use a method's type parameter, such as `typeof(T)`.
@@ -625,23 +661,22 @@ pay for Roslyn's start-up.
 
 **Limits and failures.**
 
-- netcoredbg runs a function evaluation with the other threads suspended and
-  aborts it after 5 seconds. What it says afterwards cannot be trusted (a looping
-  getter "does not exist"), so the host goes by time: a reply that netcoredbg
-  spent 5 seconds or more on was aborted. Time queued behind another request does
+- The adapters run function evaluation with the other threads suspended and
+  abort it after five seconds. The host uses elapsed adapter time to identify
+  an abort because the reply may describe it as a lookup error. Time queued behind another request does
   not count. This applies to each function evaluation on its own. The reply is
   then "The evaluation took too long and was stopped.", or, when it was the
   compile, "Compiling the expression took too long and was stopped, so nothing
   was run." Nothing is retried. A page of variables still arrives, with
   `<error>` for the getter, and counts when it has such a row.
 - A second abort in a session ends it and says why in the run output.
-  netcoredbg 3.2.0 hangs on one. The same happens when netcoredbg cannot abort a
+  netcoredbg 3.2.0 hangs on one. The session also ends when an adapter cannot abort a
   blocked call (`Thread.Sleep(-1)`, an unset wait handle).
 - An evaluation that ends the process (`Environment.Exit`, a stack overflow,
   which also crashes netcoredbg) ends the session with its own message.
 - An expression that needs another thread (a contended lock, `Task.Result`,
   `Parallel`) returns an error.
-- netcoredbg cancels a running evaluation when a resume command arrives, so
+- The adapters can cancel a running evaluation when a resume command arrives, so
   Continue and Step wait for it to finish. Stop does not wait.
 
 **In the app.** Resting the pointer on a local, parameter or `this` while paused

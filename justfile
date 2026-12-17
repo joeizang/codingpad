@@ -43,3 +43,7 @@ smoke application="target/debug/codingpad-desktop":
 # Download and verify netcoredbg into target/tools/netcoredbg for local C# debugging.
 fetch-netcoredbg:
     uv run --offline --no-project --no-config --no-python-downloads python tools/fetch-netcoredbg.py
+
+# Download and verify the default C# debug adapter.
+fetch-dncdbg:
+    uv run --offline --no-project --no-config --no-python-downloads python tools/fetch-dncdbg.py

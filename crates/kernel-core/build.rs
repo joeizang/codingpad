@@ -5,6 +5,7 @@ fn main() {
         "kernels/csharp/Program.cs",
         "kernels/csharp/DumpSession.cs",
         "kernels/csharp/DebugEval.cs",
+        "kernels/csharp/IgnoresAccessChecksToAttribute.cs",
         "kernels/csharp/ScriptDirectives.cs",
         "kernels/csharp/ScriptDependencies.cs",
         "kernels/csharp/CodingPad.Kernel.csproj",

@@ -49,6 +49,9 @@ export function DebugSidePanel({
   onSelectFrame,
 }: DebugSidePanelProps) {
   const [showExternal, setShowExternal] = useState(false);
+  // An evaluation can change what Variables shows, and dncdbg pages a large
+  // list by its path, so reload instead of paging a replaced object.
+  const [evaluations, setEvaluations] = useState(0);
 
   const externalCount = Math.max(0, allFrames.length - frames.length);
   const visibleFrames = showExternal && allFrames.length > 0 ? allFrames : frames;
@@ -88,7 +91,7 @@ export function DebugSidePanel({
           <div className="debug-section-body">
             {inspected ? (
               <DebugVariables
-                key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId])}
+                key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId, evaluations])}
                 {...inspected}
               />
             ) : (
@@ -103,7 +106,10 @@ export function DebugSidePanel({
               <span>Evaluate</span>
             </h3>
           </div>
-          <EvaluateBox inspection={inspected} />
+          <EvaluateBox
+            inspection={inspected}
+            onEvaluated={() => setEvaluations((count) => count + 1)}
+          />
         </section>
         <section className="debug-section debug-call-stack" aria-label="Call stack">
           <div className="debug-section-header">

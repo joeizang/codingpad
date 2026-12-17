@@ -302,30 +302,35 @@ async fn run_script(
     path: Option<String>,
     on_event: Channel<KernelEvent>,
 ) -> Result<RunResult, String> {
-    let language = language.unwrap_or_default();
-    let (data, data_error) = attached_data_context(sql.inner().as_ref(), &source, language).await;
-    if let Some(error) = data_error {
-        let _ = on_event.send(KernelEvent {
-            method: "stream".into(),
-            params: serde_json::json!({
-                "runId": 0,
-                "stream": "stderr",
-                "text": format!("{error}\n"),
-            }),
-        });
-    }
-    supervisor
-        .run_language_at_with_data(
-            &script_id,
-            &source,
-            language,
-            path.as_deref(),
-            data,
-            |event| {
-                let _ = on_event.send(event);
-            },
-        )
-        .await
+    // Boxed: see `debug_script`.
+    Box::pin(async move {
+        let language = language.unwrap_or_default();
+        let (data, data_error) =
+            attached_data_context(sql.inner().as_ref(), &source, language).await;
+        if let Some(error) = data_error {
+            let _ = on_event.send(KernelEvent {
+                method: "stream".into(),
+                params: serde_json::json!({
+                    "runId": 0,
+                    "stream": "stderr",
+                    "text": format!("{error}\n"),
+                }),
+            });
+        }
+        supervisor
+            .run_language_at_with_data(
+                &script_id,
+                &source,
+                language,
+                path.as_deref(),
+                data,
+                |event| {
+                    let _ = on_event.send(event);
+                },
+            )
+            .await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -340,47 +345,53 @@ async fn debug_script(
     breakpoints: Vec<DebugBreakpoint>,
     on_event: Channel<DebugEvent>,
 ) -> Result<RunResult, String> {
-    let language = language.unwrap_or_default();
-    let reservation = supervisor
-        .reserve_debug_session_with_breakpoints(&script_id, language, &breakpoints)
-        .await?;
-    let Some((data, data_error)) = reservation
-        .prepare(attached_data_context(
-            sql.inner().as_ref(),
-            &source,
-            language,
-        ))
-        .await
-    else {
-        return Ok(RunResult {
-            ok: false,
-            stopped: true,
-            cache_cleared: false,
-        });
-    };
-    if let Some(error) = data_error {
-        let _ = on_event.send(DebugEvent::Kernel {
-            event: KernelEvent {
-                method: "stream".into(),
-                params: serde_json::json!({
-                    "runId": 0,
-                    "stream": "stderr",
-                    "text": format!("{error}\n"),
-                }),
-            },
-        });
-    }
-    supervisor
-        .debug_reserved_language_at_with_data(
-            reservation,
-            &source,
-            path.as_deref(),
-            data,
-            |event| {
-                let _ = on_event.send(event);
-            },
-        )
-        .await
+    // Tauri builds each command's future on the main thread and moves it
+    // there several times before tokio boxes it. The debug future is large,
+    // and Windows gives the main thread 1 MB, so keep it on the heap (#202).
+    Box::pin(async move {
+        let language = language.unwrap_or_default();
+        let reservation = supervisor
+            .reserve_debug_session_with_breakpoints(&script_id, language, &breakpoints)
+            .await?;
+        let Some((data, data_error)) = reservation
+            .prepare(attached_data_context(
+                sql.inner().as_ref(),
+                &source,
+                language,
+            ))
+            .await
+        else {
+            return Ok(RunResult {
+                ok: false,
+                stopped: true,
+                cache_cleared: false,
+            });
+        };
+        if let Some(error) = data_error {
+            let _ = on_event.send(DebugEvent::Kernel {
+                event: KernelEvent {
+                    method: "stream".into(),
+                    params: serde_json::json!({
+                        "runId": 0,
+                        "stream": "stderr",
+                        "text": format!("{error}\n"),
+                    }),
+                },
+            });
+        }
+        supervisor
+            .debug_reserved_language_at_with_data(
+                reservation,
+                &source,
+                path.as_deref(),
+                data,
+                |event| {
+                    let _ = on_event.send(event);
+                },
+            )
+            .await
+    })
+    .await
 }
 
 #[tauri::command]

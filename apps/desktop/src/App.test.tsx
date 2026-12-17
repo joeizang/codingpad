@@ -407,6 +407,31 @@ test("tabs preserve source and close their kernel", async () => {
   );
 });
 
+test("Run and Debug wait while a tab is closing", async () => {
+  let finishClose!: () => void;
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "close_script") {
+      return await new Promise<void>((resolve) => {
+        finishClose = resolve;
+      });
+    }
+    return undefined;
+  });
+  render(<App />);
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: "Close Scratch 1.py" }));
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("close_script", expect.anything()),
+  );
+  expect(screen.getByRole("button", { name: /^Run/ })).toBeDisabled();
+  expect(screen.getByRole("button", { name: /^Debug/ })).toBeDisabled();
+  await act(async () => finishClose());
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: /^Run/ })).toBeEnabled(),
+  );
+  expect(invoke).not.toHaveBeenCalledWith("run_script", expect.anything());
+});
+
 test("running script cannot be submitted twice", async () => {
   let finish!: (value: { ok: boolean }) => void;
   invoke.mockReturnValue(
@@ -2366,6 +2391,51 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
   expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("");
   expect(screen.getByRole("button", { name: /^Debug/ })).toBeEnabled();
   expect(within(screen.getByRole("region", { name: "Results" })).getByRole("status")).toHaveTextContent("Finished");
+});
+
+test.each(["paused", "running"])("Stop clears %s debug state and ignores a late pause", async (state) => {
+  let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
+  let finishDebug: (() => void) | undefined;
+
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_scopes") return [];
+    if (command === "debug_script") {
+      debugChannel = args?.onEvent as typeof debugChannel;
+      return await new Promise((resolve) => {
+        finishDebug = () => resolve({ ok: false, stopped: true, cacheCleared: false });
+      });
+    }
+    if (command === "stop_script") finishDebug?.();
+    return undefined;
+  });
+
+  render(<App />);
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  const pause: DebugEvent = {
+    kind: "paused",
+    generation: 1,
+    threadId: 7,
+    line: 2,
+    source: "script.cs",
+    reason: "breakpoint",
+  };
+  if (state === "paused") {
+    act(() => debugChannel!.onmessage(pause));
+    expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("2");
+  } else {
+    act(() => debugChannel!.onmessage({ kind: "continued", threadId: 7 }));
+  }
+
+  fireEvent.click(screen.getByRole("button", { name: /^Stop/ }));
+  await screen.findByText("Stopped");
+
+  act(() => debugChannel!.onmessage({ ...pause, generation: 2 }));
+  act(() => debugChannel!.onmessage({ kind: "continued", threadId: 7 }));
+  expect(within(screen.getByRole("region", { name: "Results" })).getByRole("status")).toHaveTextContent(/^Stopped$/);
+  expect(screen.getByRole("button", { name: /^Run/ })).toBeEnabled();
+  expect(screen.queryByRole("complementary", { name: "Debugger" })).not.toBeInTheDocument();
+  expect(screen.getByTestId("editor-paused-line")).toBeEmptyDOMElement();
 });
 
 test("Results labels what the Evaluate box wrote", async () => {

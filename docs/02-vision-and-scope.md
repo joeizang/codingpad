@@ -57,7 +57,7 @@ Every language except SQL gets a debugger, one per release: C#, then Python, Rus
 - Margin breakpoints (conditional too), step over/into/out, continue, hover values, an evaluate box.
 - Variables (built from the dump tree) and the call stack in a side panel on the right, shown only while debugging.
 - Stepping stays inside your script. Breakpoints last while the tab is open.
-- Adapters are bundled in the installer. Stop while paused restarts the kernel.
+- Adapters are bundled in the installer. Stop while paused ends the session at once; the debug run's own kernel is discarded and the warm Run kernel keeps its `cache()` values (D81).
 - Later: break on exceptions, a watch list.
 
 ## Later, not yet scheduled

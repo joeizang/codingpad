@@ -646,7 +646,8 @@ export default function App() {
     if (
       installingToolchain.current ||
       running.current.has(script.id) ||
-      script.controlling
+      script.controlling ||
+      closing
     )
       return;
     if (scriptLanguage(script) === "plaintext") {
@@ -798,7 +799,8 @@ export default function App() {
     if (
       installingToolchain.current ||
       running.current.has(script.id) ||
-      script.controlling
+      script.controlling ||
+      closing
     )
       return;
     if (scriptLanguage(script) !== "csharp") return;
@@ -845,6 +847,7 @@ export default function App() {
         }));
       }
     };
+    let finished = false;
     const onEvent = new Channel<DebugEvent>();
     onEvent.onmessage = (event) => {
       if (generation.current.get(script.id) !== version) return;
@@ -880,6 +883,7 @@ export default function App() {
         }));
         return;
       }
+      if (finished) return;
       if (event.kind === "paused") {
         flush();
         const frames: DebugStackFrame[] =
@@ -939,7 +943,6 @@ export default function App() {
       const result = await invoke<{
         ok: boolean;
         stopped?: boolean;
-        cacheCleared?: boolean;
       }>("debug_script", {
         scriptId: script.id,
         source: script.source,
@@ -950,13 +953,7 @@ export default function App() {
       });
       update(script.id, (item) => ({
         ...item,
-        status: result.cacheCleared
-          ? "Stopped · cache cleared"
-          : result.stopped
-            ? "Stopped"
-            : result.ok
-              ? "Finished"
-              : "Script error",
+        status: result.stopped ? "Stopped" : result.ok ? "Finished" : "Script error",
       }));
     } catch (error) {
       const message = String(error);
@@ -967,6 +964,8 @@ export default function App() {
         missingToolchain: missingToolchainFor(message),
       }));
     } finally {
+      // A channel event can arrive after the debug command has returned.
+      finished = true;
       flush();
       running.current.delete(script.id);
       const elapsed = performance.now() - started;
@@ -1840,10 +1839,11 @@ export default function App() {
     selectedDebugFrame.line !== active.debug?.pausedLine
       ? selectedDebugFrame.line
       : null;
+  // A run started while a tab closes could outlive the tab.
   const runDisabled =
-    !runnable || active.running || active.controlling || installProgress !== null;
+    !runnable || active.running || active.controlling || closing || installProgress !== null;
   const debugDisabled =
-    !debuggable || active.running || active.controlling || installProgress !== null;
+    !debuggable || active.running || active.controlling || closing || installProgress !== null;
   const sidebarToggleLabel = sidebarCollapsed ? "Show sidebar" : "Hide sidebar";
 
   return (

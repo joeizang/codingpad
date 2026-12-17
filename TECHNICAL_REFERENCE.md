@@ -604,7 +604,10 @@ breakpoint, shows the error on its marker and in the condition editor, and
 disables that condition for the run. With dncdbg, execution normally resumes.
 A step interrupted by the error or another matching breakpoint can still
 pause, and netcoredbg can also report a stop alongside the error. Edit the
-condition or start another debug run to retry it.
+condition or start another debug run to retry it. Under dncdbg, conditions
+share the Evaluate time limit: a condition still running after five seconds is
+stopped, disabled for the run with "The evaluation took too long and was
+stopped.", and counts as the session's one allowed abort (see below).
 
 | Control | Shortcut | While paused |
 | --- | --- | --- |
@@ -631,12 +634,19 @@ the **Call stack**, with **Results** still below the editor. Variables uses the
 same expandable tree as a dump. Expand a value in the selected script frame
 to inspect its contents. With dncdbg, lists, `Dictionary<TKey, TValue>` and
 `HashSet<T>` show their entries and logical collection counts. **Show more**
-loads another page of up to 100 entries. The netcoredbg fallback groups large
+loads another page of up to 100 entries. A page far into a large array or
+`List<T>` loads directly when it's a local, a parameter or `this`, or is
+reached from one through fields only. Other
+collections, including those reached through a property, load each earlier
+page first, which takes about 20 seconds for the end of a 100,000-item array.
+The netcoredbg fallback groups large
 arrays and lists into expandable ranges and shows dictionaries and sets using
 the members it returns. Expanding object members can run property getters.
 
 Hover over a plain local, parameter, or `this` while paused to look up its value.
-The lookup doesn't evaluate expressions. Use **Evaluate** for member values
+The lookup doesn't evaluate expressions. With dncdbg, hover reads the values
+Variables has loaded for the frame, so a hover before they arrive shows
+nothing. Use **Evaluate** for member values
 such as `person.Name`. The hover popover previews arrays and lists and lets you
 expand other values using the same inspection as Variables. Those previews
 identify arrays and lists by type name. If a script defines a lookalike type
@@ -673,7 +683,9 @@ locals unreadable.
 The adapter suspends other threads during function evaluation and attempts to
 abort each call after five seconds. An expression that needs another thread,
 such as one waiting on a contended lock or `Task.Result`, can fail. A timeout
-is reported without retrying. A second abort, a call the adapter can't abort,
+is reported without retrying. A property getter that times out while
+expanding Variables shows `<error>` for that member and also counts as an
+abort. A second abort, a call the adapter can't abort,
 or an expression that exits the process ends the session. Step and Continue
 wait for an evaluation to finish, and their shortcuts are inactive while the
 Evaluate input has focus.

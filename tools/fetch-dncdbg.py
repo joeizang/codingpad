@@ -127,8 +127,13 @@ def prepare_bundle_config(os_name: str, arch: str) -> None:
             "windows": "dbgshim.dll",
             "darwin": "libdbgshim.dylib",
         }[os_name]
-        if not (dest / shim_name).is_file():
+        shim = dest / shim_name
+        if not shim.is_file():
             raise RuntimeError(f"Missing {shim_name} in the verified dncdbg archive")
+
+        if os_name == "linux":
+            # The upstream tar records the shim as world-writable.
+            shim.chmod(0o755)
 
         if os_name == "darwin":
             # Tauri copies resources before signing the app, but only signs

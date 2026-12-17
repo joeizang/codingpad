@@ -140,10 +140,13 @@ jobs:
             local resources="$1/usr/lib/CodingPad"
             echo "Checking $1 resources"
             ls -l "$resources/tools/dncdbg/dncdbg" "$resources/tools/dncdbg/libdbgshim.so"
-            if [ ! -x "$resources/tools/dncdbg/dncdbg" ]; then
-              echo "::error::dncdbg in $1 is not executable"
-              exit 1
-            fi
+            for name in dncdbg libdbgshim.so; do
+              mode=$(stat -c %a "$resources/tools/dncdbg/$name")
+              if [ "$mode" != 755 ]; then
+                echo "::error::Expected mode 0755 for $name in $1, found $mode"
+                exit 1
+              fi
+            done
             cmp THIRD_PARTY_NOTICES.md "$resources/THIRD_PARTY_NOTICES.md"
           }
 

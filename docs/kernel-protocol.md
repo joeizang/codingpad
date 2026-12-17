@@ -365,8 +365,11 @@ unsaved scratch tab).
 The C# adapter defaults to dncdbg 1.4.0 (D84). In development,
 `just fetch-dncdbg` verifies the pinned archive and installs it in
 `target/tools/dncdbg`. The supervisor checks `CODINGPAD_NETCOREDBG` first
-for the explicit netcoredbg fallback, then `CODINGPAD_DNCDBG`, then the
-development directory and finally `tools/dncdbg` under the app data directory.
+for the explicit netcoredbg fallback, then `CODINGPAD_DNCDBG`, then
+`tools/dncdbg` in the installed app's resources (#184), then the development
+directory and finally `tools/dncdbg` under the app data directory. The Intel
+Mac build bundles no adapter (D83); there the error says C# debugging is not
+included in that build.
 An invalid environment override reports an error. To stop, the host bounds the
 DAP disconnect, closes adapter stdin and kills the process tree if needed.
 

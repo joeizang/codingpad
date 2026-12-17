@@ -3817,7 +3817,7 @@ Console.WriteLine(number);
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "slow: 240 debug sessions under CPU load"]
 async fn csharp_debug_kernel_connects_under_load() {
-    if skip_without_netcoredbg("csharp_debug_kernel_connects_under_load") {
+    if skip_without_debug_adapter("csharp_debug_kernel_connects_under_load") {
         return;
     }
     const ROUNDS: usize = 30;

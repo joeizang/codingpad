@@ -93,8 +93,10 @@ fn dncdbg_executable_name() -> &'static str {
     }
 }
 
-/// Locate the C# adapter, preferring explicit overrides, then development
-/// tools and tools in the app data directory.
+/// Locate the C# adapter: `CODINGPAD_NETCOREDBG`, then `CODINGPAD_DNCDBG`, then
+/// the installed app's resources, then `target/tools/dncdbg` for development,
+/// then `tools/dncdbg` in the app data directory. The Intel Mac build ships no
+/// adapter (D83), so there the not-found error says so instead.
 pub fn resolve_csharp_debug_adapter(data_dir: Option<&Path>) -> Result<CsharpDebugAdapter, String> {
     resolve_csharp_debug_adapter_with_resources(data_dir, None)
 }
@@ -185,7 +187,7 @@ fn resolve_csharp_debug_adapter_from(
     }
 
     if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        return Err("C# debugging is not available on this Intel Mac yet.".into());
+        return Err("C# debugging is not included in the Intel Mac build of CodingPad yet.".into());
     }
 
     Err(format!(
@@ -415,7 +417,7 @@ mod tests {
             |netcoredbg, dncdbg| resolve(netcoredbg, dncdbg, &roots, Some(&data), Some(&resources));
         let missing = resolve(None, None).unwrap_err();
         if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-            assert!(missing.contains("not available on this Intel Mac yet"));
+            assert!(missing.contains("not included in the Intel Mac build"));
         } else {
             assert!(missing.contains("just fetch-dncdbg"));
         }

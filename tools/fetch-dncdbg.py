@@ -131,10 +131,6 @@ def prepare_bundle_config(os_name: str, arch: str) -> None:
         if not shim.is_file():
             raise RuntimeError(f"Missing {shim_name} in the verified dncdbg archive")
 
-        if os_name == "linux":
-            # The upstream tar records the shim as world-writable.
-            shim.chmod(0o755)
-
         if os_name == "darwin":
             # Tauri copies resources before signing the app, but only signs
             # frameworks and sidecars individually. Sign both Mach-O files first.
@@ -207,7 +203,13 @@ def fetch(os_name: str, arch: str, dest: Path, *, force: bool) -> None:
             raise RuntimeError(f"Expected {exe_name} inside {asset_name}, not found")
 
         if os_name != "windows":
-            staged_exe.chmod(0o755)
+            # Upstream archives can record files as writable by everyone (the
+            # Linux tar has libdbgshim.so at 0777). Stage nothing that way.
+            shim_name = {"linux": "libdbgshim.so", "darwin": "libdbgshim.dylib"}[os_name]
+            for path in payload.rglob("*"):
+                if path.is_file():
+                    executable = path.name in (exe_name, shim_name)
+                    path.chmod(0o755 if executable else path.stat().st_mode & 0o644)
 
         (payload / ".version").write_text(f"{VERSION}\n", encoding="utf-8")
 

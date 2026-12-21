@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/joeizang/codingpad/security/advisories/new
+    about: Please report security issues privately instead of opening a public issue.
+  - name: Documentation & usage questions
+    url: https://github.com/joeizang/codingpad/blob/master/TECHNICAL_REFERENCE.md
+    about: Check the README and Technical Reference first; if something is broken or missing, open a Bug Report or Feature Request.

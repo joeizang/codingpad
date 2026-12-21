@@ -29,8 +29,9 @@ gh api -X PATCH "repos/$repo" --silent --input - <<'JSON'
 }
 JSON
 
-echo "Dependabot alerts"
+echo "Dependabot alerts and private vulnerability reporting"
 gh api -X PUT "repos/$repo/vulnerability-alerts" --silent
+gh api -X PUT "repos/$repo/private-vulnerability-reporting" --silent
 
 echo "Actions: read-only token, no PR approvals by workflows, approve every outside contributor's runs"
 gh api -X PUT "repos/$repo/actions/permissions/workflow" --silent \
@@ -53,25 +54,28 @@ upsert_ruleset() {
   fi
 }
 
-# master: PRs only (zero approvals), CI green and up to date, linear history, no force push or delete.
-# Nobody bypasses it, including admins.
+# master: PRs only (1 code-owner approval, stale reviews dismissed, threads resolved),
+# CI green (pinned to GitHub Actions; note Windows only runs while the repo is public)
+# and up to date, linear history, squash-only, no force push or delete.
+# Repository admins (actor_id 5) may bypass only inside a pull request (no direct pushes).
+# If an older manually created ruleset (e.g. "Mainrepo Rule") exists, remove it to avoid duplicates.
 upsert_ruleset "master" "$(cat <<JSON
 {
   "name": "master",
   "target": "branch",
   "enforcement": "active",
   "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
-  "bypass_actors": [],
+  "bypass_actors": [ { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" } ],
   "rules": [
     { "type": "deletion" },
     { "type": "non_fast_forward" },
     { "type": "required_linear_history" },
     { "type": "pull_request", "parameters": {
-        "required_approving_review_count": 0,
-        "dismiss_stale_reviews_on_push": false,
-        "require_code_owner_review": false,
+        "required_approving_review_count": 1,
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": true,
         "require_last_push_approval": false,
-        "required_review_thread_resolution": false,
+        "required_review_thread_resolution": true,
         "allowed_merge_methods": ["squash"] } },
     { "type": "required_status_checks", "parameters": {
         "strict_required_status_checks_policy": true,
@@ -104,6 +108,7 @@ JSON
 
 cat <<EOF
 
-Done. One setting has no API yet; set it by hand:
-  https://github.com/$repo/settings > General > Features > Pull requests > "Collaborators only"
+Done. Check one manual setting in GitHub:
+  https://github.com/$repo/settings > General > Features > Pull requests
+  Ensure "Collaborators only" is OFF if you want outside contributors to open PRs.
 EOF

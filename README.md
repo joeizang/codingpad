@@ -109,5 +109,7 @@ collection views, Evaluate limits, and adapter setup.
 - See the [technical reference](TECHNICAL_REFERENCE.md) for
   [building from source](TECHNICAL_REFERENCE.md#develop-locally), the repository
   layout, and release and development workflows.
+- Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md), our
+  [Code of Conduct](CODE_OF_CONDUCT.md), and our [Security Policy](SECURITY.md).
 
 CodingPad is dual-licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).

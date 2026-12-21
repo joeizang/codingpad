@@ -11,16 +11,17 @@
 
 <!-- Describe how you tested this change (e.g., `just check` output, manual steps, screenshots for UI changes). -->
 
-## AI Assistance
+## AI Assistance (Required)
 
-<!-- Disclose whether AI tools were used to author any part of this PR. -->
-- [ ] No AI tools were used, OR
-- [ ] AI tools were used, and I have personally reviewed, understood, and tested every line of the diff.
+<!-- Replace the placeholder below. PRs missing this disclosure may be closed. -->
+**AI used:** No / Yes (specify tool and which parts were AI-generated)
 
 ## Checklist
 
-- [ ] I have read [CONTRIBUTING.md](../CONTRIBUTING.md).
-- [ ] If this adds a feature or changes behavior, it has an approved issue linked above.
+- [ ] I have read [CONTRIBUTING.md](https://github.com/joeizang/codingpad/blob/master/CONTRIBUTING.md).
+- [ ] If this adds a feature or changes behavior, it has an approved issue (`accepted` label or maintainer approval) linked above.
 - [ ] `just check` passes locally.
 - [ ] Tests have been added or updated to cover the changes.
+- [ ] If any third-party dependencies were added, they are approved and recorded in `THIRD_PARTY_NOTICES.md`.
+- [ ] I have personally reviewed, understood, and tested every line of the diff.
 - [ ] This PR is focused on a single concern and contains no unrelated edits.

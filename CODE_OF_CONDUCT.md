@@ -25,10 +25,15 @@ This Code of Conduct applies across all project spaces, including GitHub issues,
 
 ## Enforcement
 
-The project maintainer is responsible for enforcing this Code of Conduct and may take any action deemed appropriate in response to violations, including:
+The project maintainer (`@joeizang`) is responsible for enforcing this Code of Conduct and may take any action deemed appropriate in response to violations, including:
 
 1. Issuing a warning or editing/removing inappropriate comments.
 2. Locking or closing issues and pull requests.
 3. Temporarily or permanently banning an account from contributing to the repository.
 
-If you witness or experience unacceptable behavior, please contact the project maintainer via GitHub (`@joeizang`).
+## Reporting
+
+Please do not report misconduct in public issue or pull request threads. To report unacceptable behavior privately:
+
+- Use GitHub's built-in **Report content** menu on any offending comment, issue, or pull request (this also applies if a report concerns the project maintainer).
+- You may also reach the maintainer privately via the contact information listed on `@joeizang`'s GitHub profile, or use [GitHub Abuse Reporting](https://support.github.com/contact/report-abuse).

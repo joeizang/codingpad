@@ -1,3 +1,3 @@
 # Default code owner for the entire repository.
-# Paired with branch rulesets, all PRs require review from the project maintainer.
+# Every outside contribution requires review from @joeizang.
 * @joeizang

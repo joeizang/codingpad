@@ -141,9 +141,12 @@ Intel Macs (D71).
 
 ### CI and releases (D63)
 
-- **Pull requests** to `master` run `just check` on Linux and Windows. Both checks
-  must pass on an up-to-date branch before the squash merge; no review approval is
-  required. A private repository runs Linux only.
+- **Pull requests** to `master` run `just check` (plus additional integration
+  and debugger checks) on Linux and Windows. Both checks must pass on an
+  up-to-date branch, all review threads must be resolved, and code-owner
+  approval (`.github/CODEOWNERS`) is required before the squash merge.
+  Repository admins may bypass review inside a pull request. A private
+  repository runs Linux only.
 - **Releases** follow a version tag. Bump `version` in `apps/desktop/src-tauri/tauri.conf.json` (and
   the workspace `Cargo.toml`), merge, then push a matching tag:
   `git tag v0.2.0 && git push origin v0.2.0`. The release workflow builds the
@@ -152,8 +155,9 @@ Intel Macs (D71).
 - After each stable release, [update the Homebrew tap](Casks/README.md) with
   the cask generated from the published disk images.
 - **Repository protections** (rulesets, merge and Actions settings, secret
-  scanning, CodeQL) are applied by `tools/github/configure-repo.sh` on a public
-  repository; set **Pull requests → Collaborators only** by hand in Settings.
+  scanning, private vulnerability reporting, CodeQL) are applied by
+  `tools/github/configure-repo.sh` on a public repository. See
+  [CONTRIBUTING.md](CONTRIBUTING.md) for contributor rules.
 
 [M3 verification results](docs/m3-verification.md) record the Linux and Windows database,
 vault and benchmark runs for the M3 close.

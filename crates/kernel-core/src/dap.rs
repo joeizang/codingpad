@@ -602,7 +602,7 @@ impl DapClient {
 
     /// Send a command that resumes the debuggee.
     ///
-    /// dncdbg 1.4.0 marks every thread as running before it resumes, and gives
+    /// dncdbg 1.4.x marks every thread as running before it resumes, and gives
     /// up if one has exited while the debugger has yet to hear of it. The exit
     /// is only reported once the debuggee runs again, so each further attempt
     /// follows an evaluation that runs it. A short evaluation can finish before

@@ -696,7 +696,7 @@ Evaluate input has focus.
 
 ### Adapter and availability
 
-The Linux, Windows, and Apple-silicon macOS installers bundle dncdbg 1.4.0
+The Linux, Windows, and Apple-silicon macOS installers bundle dncdbg 1.4.1
 (D84, #184). The Intel macOS build has no C# debugging (D83).
 For a development build, run `just fetch-dncdbg` to install the pinned adapter
 under `target/tools/dncdbg`. To override adapter discovery, set

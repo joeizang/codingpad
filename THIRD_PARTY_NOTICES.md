@@ -1,8 +1,8 @@
 # Third-party notices
 
-## dncdbg 1.4.0
+## dncdbg 1.4.1
 
-[Upstream license](https://raw.githubusercontent.com/viewizard/dncdbg/v1.4.0/LICENSE)
+[Upstream license](https://raw.githubusercontent.com/viewizard/dncdbg/v1.4.1/LICENSE)
 
 ```text
 MIT License

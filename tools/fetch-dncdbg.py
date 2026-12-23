@@ -24,33 +24,33 @@ ROOT = Path(__file__).resolve().parent.parent
 TAURI_DIR = ROOT / "apps" / "desktop" / "src-tauri"
 BUNDLE_DIR = ROOT / "target" / "bundle-tools"
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 BASE_URL = f"https://github.com/viewizard/dncdbg/releases/download/v{VERSION}"
 
 ASSETS: dict[tuple[str, str], tuple[str, str]] = {
     ("linux", "x86_64"): (
-        "dncdbg-1.4.0-linux-x64.tar.gz",
-        "c84b73256ad308e8ef19237dc2bbc348f63adef13310fe9fc1a4d7e477afb9e7",
+        "dncdbg-1.4.1-linux-x64.tar.gz",
+        "a62370497cbf5956f78f7ee43056fd62b3b020d1b9ad21c422c4a3f51bc64b9d",
     ),
     ("linux", "arm64"): (
-        "dncdbg-1.4.0-linux-arm64.tar.gz",
-        "d849a2d01126780c700d3e50d9c0b92f1fbefaf0b9ba390a299e557e6a451ce0",
+        "dncdbg-1.4.1-linux-arm64.tar.gz",
+        "205d10e351c63315dfb68200335660e0d8c11aef9e7b21a30eb06a61c9684ebf",
     ),
     ("windows", "x86_64"): (
-        "dncdbg-1.4.0-windows-x64.zip",
-        "be68d80cc3ebfc792cdebabb994f4ddaf01acc6f7ad82ad5a30fc90426e0a87a",
+        "dncdbg-1.4.1-windows-x64.zip",
+        "69cfaa2bcef3e2299ead0e672cd50c4c52cceadb7fcbbf84e47412993a3bd856",
     ),
     ("windows", "arm64"): (
-        "dncdbg-1.4.0-windows-arm64.zip",
-        "4bceeb1d7469687ee56771116de0fbc4727487a9a9d7a9dd46a857b080d5650a",
+        "dncdbg-1.4.1-windows-arm64.zip",
+        "e5553723ec8868fe017dde979191e9a7cda2489eb3f89934858728ce86529c57",
     ),
     ("darwin", "arm64"): (
-        "dncdbg-1.4.0-macos-arm64.zip",
-        "e7c137862f2cbffd2c2c5e0a7e16b5189b13cb06b9061ce578c58bd223ff7fb9",
+        "dncdbg-1.4.1-macos-arm64.zip",
+        "bf752b9720e5edc8123ce8ad8bbc3c1f7aa514874fb356d739cfeb4c0edb003e",
     ),
     ("darwin", "x86_64"): (
-        "dncdbg-1.4.0-macos-x64.zip",
-        "f2a9e350e039bb317a5969808ab960df5e8292d2a08a155946fa1cd5c7ede427",
+        "dncdbg-1.4.1-macos-x64.zip",
+        "7696d015d0152db19e803bda9fda70329d979fb2073d89cb17ead2b464f99d81",
     ),
 }
 

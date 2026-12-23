@@ -1961,7 +1961,7 @@ async fn csharp_debug_continues_immediately_after_conditional_loop() {
 }
 
 // Every iteration retires a thread right before the breakpoint: `IsAlive` turns
-// false while the debugger may not have heard of the exit yet. dncdbg 1.4.0
+// false while the debugger may not have heard of the exit yet. dncdbg 1.4.x
 // fails a resume in that window with CORDBG_E_BAD_THREAD_STATE (0x8013132d).
 const THREAD_CHURN: &str = concat!(
     "var count = 0;\n",

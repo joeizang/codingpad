@@ -362,7 +362,7 @@ discovery. An absent/null path uses the host working directory and compiles as
 document path verbatim without changing NuGet discovery (used when debugging an
 unsaved scratch tab).
 
-The C# adapter defaults to dncdbg 1.4.0 (D84). In development,
+The C# adapter defaults to dncdbg 1.4.1 (D84). In development,
 `just fetch-dncdbg` verifies the pinned archive and installs it in
 `target/tools/dncdbg`. The supervisor checks `CODINGPAD_NETCOREDBG` first
 for the explicit netcoredbg fallback, then `CODINGPAD_DNCDBG`, then
@@ -400,7 +400,7 @@ and any supplied `threadId` to match the paused thread, returning
 `"The debugger is not currently paused."` otherwise.
 
 **dncdbg: resuming after a thread has exited.** Before every resume, dncdbg
-1.4.0 sets the debug state of every thread it enumerates, and abandons the
+1.4.x sets the debug state of every thread it enumerates, and abandons the
 command if one call fails. A thread that has exited, but whose exit the runtime
 has not reported yet, is still enumerated and fails with
 `CORDBG_E_BAD_THREAD_STATE` (`0x8013132d`), so `continue` or a step is refused.
@@ -509,8 +509,8 @@ Breakpoints and their conditions live only while the tab is open (D79).
 
 Conditions must produce a Boolean in the adapter's expression evaluator.
 The adapter's expression evaluator has limited C# support, including no
-lambdas. dncdbg can exit while resolving a name in a native breakpoint
-callback, so CodingPad binds the source line once and uses DAP `evaluate`
+lambdas. dncdbg 1.4.x aborts on an unknown name in a native breakpoint
+condition, so CodingPad binds the source line once and uses DAP `evaluate`
 on each matching hit. Evaluating a condition adds one DAP round trip per hit
 under dncdbg. False hits also need a resume request and never reach the
 desktop. Conditions share Evaluate's timeout and abort handling. The

@@ -9,18 +9,8 @@ to try an idea, explore a database, or save a script you want to run again.
 Download the installer for your operating system from the
 [latest release](https://github.com/joeizang/codingpad/releases/latest).
 
-### macOS
-
-Open the `_aarch64.dmg` on Apple silicon or the `_x64.dmg` on Intel and drag
-**CodingPad** into **Applications**. If macOS blocks the first launch, see
-the [first-launch steps for macOS](TECHNICAL_REFERENCE.md#macos).
-
-You can also install with Homebrew:
-
-```sh
-brew tap joeizang/codingpad https://github.com/joeizang/codingpad.git
-brew install --cask joeizang/codingpad/codingpad
-```
+CodingPad releases support Linux and Windows. macOS is shelved for now (D85);
+0.4.0 was the last release with Mac disk images.
 
 ### Windows
 
@@ -92,9 +82,8 @@ can pin other folders to keep frequently used scripts on hand.
    written by the expression **Evaluate:**.
 
 **Stop** discards the debug kernel and preserves the warm Run kernel's
-`Cache()` values. Debugging is available in the desktop app only. The 0.4
-installers bundle dncdbg on Linux, Windows, and Apple-silicon macOS. The
-Intel Mac build has no C# debugging.
+`Cache()` values. Debugging is available in the desktop app only. The Linux
+and Windows installers bundle dncdbg.
 Breaking on exceptions and a watch list are planned for later. Python, Rust,
 and TypeScript debugging are planned for 0.5, 0.6, and 0.7 respectively.
 See the [debugger reference](TECHNICAL_REFERENCE.md#c-debugging-m9) for

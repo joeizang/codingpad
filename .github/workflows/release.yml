@@ -1,4 +1,5 @@
-# Builds the installers for a `v*` tag and publishes them as a GitHub Release.
+# Builds the Linux and Windows installers for a `v*` tag and publishes them as a GitHub Release.
+# macOS is shelved (D85): no disk images and no Homebrew cask.
 # Pull requests that touch release packaging build the installers for verification.
 # A plain `vX.Y.Z` tag is a normal release, which the in-app update notice offers; a tag with a
 # suffix such as `v0.2.0-rc.1` is a pre-release, which it ignores.
@@ -17,8 +18,6 @@ on:
       - justfile
       - THIRD_PARTY_NOTICES.md
       - tools/fetch-dncdbg.py
-      - apps/desktop/src-tauri/icons/icon.icns
-      - tools/github/render-homebrew-cask.sh
   push:
     tags: ["v*"]
 
@@ -48,12 +47,6 @@ jobs:
           - name: Windows
             os: windows-latest
             bundles: target/release/bundle/nsis/*-setup.exe
-          - name: macOS (Apple silicon)
-            os: macos-15
-            bundles: target/release/bundle/dmg/*.dmg
-          - name: macOS (Intel)
-            os: macos-15-intel
-            bundles: target/release/bundle/dmg/*.dmg
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,29 +61,6 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match tauri.conf.json version $version"
             exit 1
           fi
-
-      - name: Check the rendered Homebrew cask
-        if: github.event_name == 'pull_request' && runner.os == 'macOS' && runner.arch == 'ARM64'
-        shell: bash
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: |
-          fixture=$(mktemp -d)
-          trap 'rm -r "$fixture"' EXIT
-          mkdir "$fixture/Casks"
-          printf 'Apple silicon fixture\n' > "$fixture/CodingPad_0.1.0_aarch64.dmg"
-          printf 'Intel fixture\n' > "$fixture/CodingPad_0.1.0_x64.dmg"
-          tools/github/render-homebrew-cask.sh v0.1.0 "$fixture" > "$fixture/Casks/codingpad.rb"
-
-          git -C "$fixture" init --quiet
-          git -C "$fixture" add Casks/codingpad.rb
-          git -C "$fixture" -c user.name=CI -c user.email=ci@example.invalid commit --quiet -m 'Create cask fixture'
-          tap=local/codingpad-fixture
-          brew tap "$tap" "file://$fixture"
-          brew trust --cask "$tap/codingpad"
-          brew style --cask "$tap/codingpad"
-          # Online audits need a published release and real disk images.
-          brew audit --cask --strict --arch=all "$tap/codingpad"
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -121,10 +91,6 @@ jobs:
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
-
-      - name: Verify the private Rust installation on macOS
-        if: runner.os == 'macOS'
-        run: cargo test -p codingpad-kernel-core --lib private_install_recovers_and_compiles_after_promotion --locked -- --ignored
 
       - name: just bundle
         run: just bundle
@@ -183,41 +149,6 @@ jobs:
           "Main thread stack reserve: $reserve bytes"
           if ($reserve -lt 8MB) { throw "Main thread stack reserve is $reserve bytes; expected at least 8 MB" }
 
-      - name: Verify the macOS installer
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          version=$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)
-          case "$RUNNER_ARCH" in
-            ARM64) arch=aarch64 ;;
-            X64) arch=x64 ;;
-            *) echo "Unsupported macOS runner architecture $RUNNER_ARCH" >&2; exit 1 ;;
-          esac
-          dmg="target/release/bundle/dmg/CodingPad_${version}_${arch}.dmg"
-          hdiutil verify "$dmg"
-          mount=$(mktemp -d)
-          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
-          trap 'hdiutil detach "$mount" && rmdir "$mount"' EXIT
-          app="$mount/CodingPad.app"
-          resources="$app/Contents/Resources"
-          codesign --verify --deep --strict "$app"
-          cmp THIRD_PARTY_NOTICES.md "$resources/THIRD_PARTY_NOTICES.md"
-          if [ "$RUNNER_ARCH" = ARM64 ]; then
-            adapter="$resources/tools/dncdbg"
-            test -x "$adapter/dncdbg"
-            for binary in "$adapter/dncdbg" "$adapter/libdbgshim.dylib"; do
-              codesign --verify --strict "$binary"
-            done
-            ls -l "$adapter"
-          else
-            unexpected=$(find "$app" \( -name 'dncdbg*' -o -name 'libdbgshim.dylib' \) -print)
-            if [ -n "$unexpected" ]; then
-              echo "::error::Unexpected dncdbg payload in Intel DMG: $unexpected"
-              exit 1
-            fi
-            echo "Intel DMG omits dncdbg"
-          fi
-
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installers-${{ matrix.name }}
@@ -243,10 +174,6 @@ jobs:
           pattern: installers-*
           path: installers
           merge-multiple: true
-
-      - name: Generate the Homebrew cask for stable releases
-        if: ${{ !contains(github.ref_name, '-') }}
-        run: tools/github/render-homebrew-cask.sh "$GITHUB_REF_NAME" installers > installers/codingpad.rb
 
       - name: Create the GitHub Release
         env:

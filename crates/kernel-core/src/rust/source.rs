@@ -1,3 +1,4 @@
+use crate::dap::{InlineCode, LineMap};
 use serde_json::{json, Value};
 use syn::{parse::ParseStream, spanned::Spanned, Attribute, Expr, Item, Stmt};
 use unicode_width::UnicodeWidthChar;
@@ -9,6 +10,11 @@ pub(crate) struct Source {
     pub(crate) generated: String,
     segments: Vec<(usize, usize, usize)>,
     frontmatter: std::ops::Range<usize>,
+    /// The script has no `main` of its own, so its statements are in a
+    /// generated one.
+    pub(super) top_level: bool,
+    /// Where the generated start of a native `main` is in its line.
+    guard: std::ops::Range<usize>,
 }
 
 impl Source {
@@ -44,13 +50,17 @@ impl Source {
             generated: String::new(),
             segments: Vec::new(),
             frontmatter: 0..0,
+            top_level: false,
+            guard: 0..0,
         };
         // Native Rust programs retain their entry point and crate-level items.
         if let Some(entry) = native_entry(&original[prefix..]).map(|entry| prefix + entry) {
             staged.copy(0, entry);
+            let guard = staged.generated.len();
             staged.generated.push_str(&format!(
                 " let __codingpad_panic_guard = ::{runtime}::__start(); "
             ));
+            staged.guard = guard..staged.generated.len();
             staged.copy(entry, original.len());
             return staged;
         }
@@ -75,6 +85,7 @@ impl Source {
                 (body, tail)
             })
             .unwrap_or((prefix, None));
+        staged.top_level = true;
         staged.copy(0, body);
         staged.generated.push_str(&format!(
             "\nfn main() {{ let __codingpad_panic_guard = ::{runtime}::__start();\n"
@@ -116,6 +127,51 @@ impl Source {
         let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
         let column = prefix.rsplit('\n').next()?.encode_utf16().count() + 1;
         Some((line, column))
+    }
+
+    /// Match whole lines for the debugger. A generated line counts as the
+    /// script's if any of its text was copied from there, other than from the
+    /// frontmatter, which Cargo reads instead.
+    pub(super) fn line_map(&self) -> LineMap {
+        let breaks: Vec<usize> = self
+            .original
+            .match_indices('\n')
+            .map(|(offset, _)| offset)
+            .collect();
+        let mut end = 0;
+        let lines = self.generated.split_inclusive('\n').map(|line| {
+            let start = end;
+            end += line.len();
+            let offset = self.segments.iter().find_map(|&(from, to, original)| {
+                let first = from.max(start);
+                (first < to.min(end)).then_some(original + first - from)
+            })?;
+            if self.frontmatter.contains(&offset) {
+                return None;
+            }
+            u32::try_from(breaks.partition_point(|&at| at < offset) + 1).ok()
+        });
+        let mut map = LineMap::new(lines.collect());
+        map.inline = self.inline_code();
+        map
+    }
+
+    fn inline_code(&self) -> Option<InlineCode> {
+        if self.guard.is_empty() {
+            return None;
+        }
+        let before = &self.generated[..self.guard.start];
+        let start = before.rfind('\n').map_or(0, |at| at + 1);
+        let column = |offset: usize| u32::try_from(offset - start + 1).ok();
+        let rest = self.generated[self.guard.end..].lines().next();
+        Some(InlineCode {
+            line: u32::try_from(before.matches('\n').count() + 1).ok()?,
+            columns: column(self.guard.start)?..column(self.guard.end)?,
+            alone: rest.is_none_or(|rest| {
+                let rest = rest.trim();
+                rest.is_empty() || rest.starts_with("//")
+            }),
+        })
     }
 
     fn generated_line(&self, line: usize) -> Option<(usize, &str)> {
@@ -446,6 +502,105 @@ mod tests {
                 }
             })
         );
+    }
+
+    fn line_containing(text: &str, needle: &str) -> u32 {
+        let offset = text.find(needle).unwrap();
+        text[..offset].matches('\n').count() as u32 + 1
+    }
+
+    #[track_caller]
+    fn assert_same_line(source: &Source, map: &LineMap, needle: &str) {
+        let editor = line_containing(&source.original, needle);
+        let shadow = line_containing(&source.generated, needle);
+        assert_eq!(map.to_adapter(editor), Some(shadow), "{needle}");
+        assert_eq!(map.to_editor(shadow), Some(editor), "{needle}");
+    }
+
+    #[test]
+    fn maps_lines_of_a_top_level_script_around_the_generated_main() {
+        let original = "#![allow(unused)]\n\nlet a = 1;\n// é\nlet b = a;\na + b\n";
+        let source = Source::with_frontmatter(original, 0..0, "codingpad");
+        assert!(source.top_level);
+        let map = source.line_map();
+        for needle in ["let a", "// é", "let b", "a + b"] {
+            assert_same_line(&source, &map, needle);
+        }
+        // The wrapper is on lines of its own, before and after the script.
+        assert_ne!(map.to_adapter(3), Some(3));
+        let wrapper = line_containing(&source.generated, "fn main()");
+        assert_eq!(map.to_editor(wrapper), None);
+        let end = source.generated.lines().count() as u32;
+        assert_eq!(source.generated.lines().last(), Some("}"));
+        assert_eq!(map.to_editor(end), None);
+        for outside in [0, end + 1, u32::MAX] {
+            assert_eq!(map.to_editor(outside), None);
+            assert_eq!(map.to_adapter(outside), None);
+        }
+    }
+
+    #[test]
+    fn maps_a_line_shared_with_a_crate_attribute_to_its_statement() {
+        let original = "#![allow(unused)] let a = 1;\nlet b = 2;";
+        let source = Source::with_frontmatter(original, 0..0, "codingpad");
+        let map = source.line_map();
+        let statement = line_containing(&source.generated, "let a");
+        assert_eq!(map.to_adapter(1), Some(statement));
+        assert_eq!(map.to_editor(statement), Some(1));
+        assert_eq!(map.to_editor(1), Some(1));
+        assert_same_line(&source, &map, "let b");
+    }
+
+    #[test]
+    fn maps_every_line_of_a_native_main_to_itself() {
+        let original =
+            "fn add(a: i32) -> i32 {\r\n    a + 1\r\n}\r\n\r\nfn main() {\r\n    add(1);\r\n}\r\n";
+        let source = Source::with_frontmatter(original, 0..0, "codingpad");
+        assert!(!source.top_level);
+        let map = source.line_map();
+        for line in 1..=7 {
+            assert_eq!(map.to_adapter(line), Some(line));
+            assert_eq!(map.to_editor(line), Some(line));
+        }
+    }
+
+    #[test]
+    fn finds_the_generated_code_on_the_first_line_of_a_native_main() {
+        for (rest, alone) in [("\n", true), (" // é\r\n", true), (" let a = 1;\n", false)] {
+            let original = format!("struct É;\nfn main() {{{rest}}}\n");
+            let source = Source::with_frontmatter(&original, 0..0, "codingpad");
+            let inline = source.line_map().inline.unwrap();
+            assert_eq!(inline.line, 2);
+            let line = source.generated.lines().nth(1).unwrap();
+            let columns = inline.columns.start as usize - 1..inline.columns.end as usize - 1;
+            assert_eq!(
+                &line[columns],
+                " let __codingpad_panic_guard = ::codingpad::__start(); "
+            );
+            assert_eq!(inline.alone, alone, "{rest:?}");
+        }
+        let top_level = Source::with_frontmatter("let a = 1;", 0..0, "codingpad");
+        assert!(top_level.line_map().inline.is_none());
+    }
+
+    #[test]
+    fn frontmatter_lines_have_no_counterpart_for_the_debugger() {
+        let original = "---cargo\n[dependencies]\n---\nlet a = 1;\nprintln!(\"{a}\");\n";
+        let manifest = crate::rust::Manifest::parse(original, None).unwrap();
+        let source = Source::with_frontmatter(original, manifest.frontmatter, "codingpad");
+        let map = source.line_map();
+        for line in 1..=3 {
+            assert_eq!(map.to_adapter(line), None, "line {line}");
+        }
+        assert_same_line(&source, &map, "let a");
+        assert_same_line(&source, &map, "println!");
+
+        let native = original.replace("let a", "fn main() { let a") + "}";
+        let manifest = crate::rust::Manifest::parse(&native, None).unwrap();
+        let map = Source::with_frontmatter(&native, manifest.frontmatter, "codingpad").line_map();
+        assert_eq!(map.to_adapter(2), None);
+        assert_eq!(map.to_editor(2), None);
+        assert_eq!(map.to_adapter(5), Some(5));
     }
 
     #[test]

@@ -239,6 +239,8 @@ pub(super) fn debug_launch(
         thread_exit_drain: (adapter.kind == AdapterKind::Dncdbg).then_some("\"\""),
         format_script_frame_name: Some(format_csharp_frame_name),
         watch_reply: Some(crate::csharp_debug_eval::watch_reply),
+        line_map: None,
+        native_code: false,
     }
 }
 

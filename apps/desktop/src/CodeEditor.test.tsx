@@ -734,6 +734,39 @@ test.each(['"', '[', '`'])("SQL quoted suggestions survive Monaco's real filter 
   view.unmount();
 });
 
+test.each([
+  ["csharp", true],
+  ["rust", true],
+  ["python", false],
+  ["typescript", false],
+])("breakpoints in a %s editor: %s", (language, debuggable) => {
+  const onToggleBreakpoint = vi.fn();
+  render(
+    <CodeEditor
+      id="debuggable"
+      language={language}
+      source={"one\ntwo\nthree\n"}
+      breakpoints={[{ line: 1 }]}
+      pausedLine={2}
+      inspectedLine={3}
+      onChange={vi.fn()}
+      onRun={vi.fn()}
+      onToggleBreakpoint={onToggleBreakpoint}
+    />,
+  );
+  expect(mounted.options?.glyphMargin).toBe(debuggable);
+  const { editor, getDecorations, mouseDown } = mountEditor();
+  const glyphs = debuggable ? ["debug-breakpoint-glyph", "debug-paused-glyph", "debug-frame-glyph"] : [];
+  expect(getDecorations()).toEqual(glyphs.map((glyphMarginClassName, index) => expect.objectContaining({
+    range: expect.objectContaining({ startLineNumber: index + 1 }),
+    options: expect.objectContaining({ glyphMarginClassName }),
+  })));
+  mouseDown({ event: { leftButton: true }, target: { type: 2, position: { lineNumber: 3 } } });
+  expect(onToggleBreakpoint).toHaveBeenCalledTimes(debuggable ? 1 : 0);
+  const actions = editor.addAction.mock.calls.map(([action]) => action.id);
+  expect(actions.includes("codingpad.toggleBreakpoint")).toBe(debuggable);
+});
+
 test("C# editor enables the glyph margin, toggles breakpoints on margin click, and highlights the paused line", () => {
   const onToggleBreakpoint = vi.fn();
   const onDebug = vi.fn();

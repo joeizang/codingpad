@@ -438,40 +438,644 @@ async fn stepping_a_native_main_skips_its_generated_start() {
     supervisor.shutdown().await;
 }
 
+impl Debugged {
+    /// Rows of a container in the paused frame.
+    async fn variables(
+        &self,
+        pause: &Pause,
+        container: &Value,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<Value>, String> {
+        let reference = container["variablesReference"].as_i64().unwrap();
+        self.supervisor
+            .debug_variables(SCRIPT_ID, pause.generation, reference, start, count)
+            .await
+    }
+
+    async fn scopes(&self, pause: &Pause) -> Vec<Value> {
+        self.supervisor
+            .debug_scopes(SCRIPT_ID, pause.generation, pause.frames[0].id)
+            .await
+            .unwrap()
+    }
+
+    async fn locals(&self, pause: &Pause) -> Vec<Value> {
+        let scopes = self.scopes(pause).await;
+        assert_eq!(scopes[0]["name"], "Local");
+        self.variables(pause, &scopes[0], 0, 100).await.unwrap()
+    }
+
+    /// The name and value of each row of a container.
+    async fn children(&self, pause: &Pause, container: &Value) -> Vec<(String, String)> {
+        let rows = self.variables(pause, container, 0, 100).await.unwrap();
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        rows.iter()
+            .map(|row| (text(&row["name"]), text(&row["value"])))
+            .collect()
+    }
+
+    async fn ask(&self, pause: &Pause, expression: &str, hover: bool) -> Value {
+        let frame = pause.frames[0].id;
+        self.supervisor
+            .debug_evaluate(SCRIPT_ID, pause.generation, frame, expression, hover)
+            .await
+            .unwrap()
+    }
+
+    async fn evaluate(&self, pause: &Pause, expression: &str) -> Value {
+        self.ask(pause, expression, false).await
+    }
+
+    async fn set_breakpoints(&self, breakpoints: &[DebugBreakpoint]) {
+        self.supervisor
+            .debug_set_breakpoints(SCRIPT_ID, breakpoints)
+            .await
+            .unwrap();
+    }
+
+    fn breakpoint_errors(&self) -> Vec<(u32, &str)> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                DebugEvent::BreakpointError {
+                    breakpoint,
+                    message,
+                } => Some((breakpoint.line, message.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn row<'a>(rows: &'a [Value], name: &str) -> &'a Value {
+    rows.iter()
+        .find(|row| row["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {rows:#?}"))
+}
+
+fn pairs<const N: usize>(pairs: [(&str, &str); N]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
 #[tokio::test]
-async fn variables_come_in_bounded_pages_and_evaluation_is_declined() {
-    if skip_without_debug_adapter("variables_come_in_bounded_pages_and_evaluation_is_declined") {
+async fn variables_show_rust_values_and_nothing_internal() {
+    if skip_without_debug_adapter("variables_show_rust_values_and_nothing_internal") {
         return;
     }
     let supervisor = Arc::new(Supervisor::default());
-    let source = "let many: Vec<u32> = (0..150).collect();\nprintln!(\"{}\", many.len());\n";
-    let mut script = Debugged::start(&supervisor, source, &[2]);
+    let source = concat!(
+        "use std::collections::{BTreeMap, BTreeSet, HashMap};\n",
+        "static LEVEL: i32 = 7;\n",
+        "#[derive(Debug, Clone)] struct Point { x: i32, label: String }\n",
+        "#[derive(Debug)] enum Shape { Unit, Circle(f64), Rect { w: u32 } }\n",
+        "let owned = String::from(\"say \\\"hi\\\"\\n\\\\n\");\n",
+        "let borrowed = \"héllo\";\n",
+        "let point = Point { x: 3, label: \"pt\".into() };\n",
+        "let shapes = [Shape::Unit, Shape::Circle(2.0), Shape::Rect { w: 4 }];\n",
+        "let points = vec![point.clone(), point.clone()];\n",
+        "let slice = &points[1..];\n",
+        "let bytes = [1u8, 2];\n",
+        "let some = Some(5); let none: Option<i32> = None;\n",
+        "let failed: Result<i32, String> = Err(\"bad\".into());\n",
+        "let hash = HashMap::from([(\"k\", 1)]);\n",
+        "let ages: BTreeMap<String, u8> = (0..40).map(|n| (format!(\"{n:02}\"), n)).collect();\n",
+        "let set = BTreeSet::from(['b', 'a']);\n",
+        "let empty: BTreeMap<i32, i32> = BTreeMap::new();\n",
+        "let letter = '\\n'; let tenth = 0.1f32;\n",
+        "let cell = std::cell::RefCell::new(5);\n",
+        "println!(\"{owned}{borrowed}{point:?}{shapes:?}{slice:?}{bytes:?}{some:?}{none:?}{failed:?}\");\n",
+        "println!(\"{hash:?}{ages:?}{set:?}{empty:?}{letter}{tenth}{cell:?}{LEVEL}\");\n", // 21
+    );
+    let mut script = Debugged::start(&supervisor, source, &[21]);
     let pause = script.pause().await;
-    let frame = pause.frames[0].id;
-    let scopes = supervisor
-        .debug_scopes(SCRIPT_ID, pause.generation, frame)
+    let scopes = script.scopes(&pause).await;
+    // Registers and the libraries' globals would hide the script's own values.
+    let names: Vec<_> = scopes.iter().map(|scope| &scope["name"]).collect();
+    assert_eq!(names, ["Local", "Static"]);
+    assert_eq!(scopes[1]["expensive"], true);
+    assert_eq!(
+        script.children(&pause, &scopes[1]).await,
+        pairs([("LEVEL", "7")])
+    );
+
+    let locals = script.locals(&pause).await;
+    for name in ["__codingpad_panic_guard", "[raw]"] {
+        assert!(locals.iter().all(|row| row["name"] != name), "{locals:#?}");
+    }
+    for (name, ty, value) in [
+        ("owned", "String", r#""say \"hi\"\n\\n""#),
+        ("borrowed", "&str", "\"héllo\""),
+        ("some", "Option<i32>", "Some(5)"),
+        ("none", "Option<i32>", "None"),
+        ("failed", "Result<i32, String>", "Err(\"bad\")"),
+        ("letter", "char", "'\\n'"),
+        ("tenth", "f32", "0.1"),
+        ("bytes", "[u8; 2]", "size=2"),
+        ("points", "Vec<Point>", "size=2"),
+        ("slice", "&[Point]", "size=1"),
+        ("hash", "HashMap<&str, i32>", "size=1"),
+        ("ages", "BTreeMap<String, u8>", "size=40"),
+        ("set", "BTreeSet<char>", "size=2"),
+        ("empty", "BTreeMap<i32, i32>", "size=0"),
+    ] {
+        let row = row(&locals, name);
+        assert_eq!((&row["type"], &row["value"]), (&json!(ty), &json!(value)));
+    }
+    // A string is one value, not a list of bytes.
+    assert_eq!(row(&locals, "owned")["variablesReference"], 0);
+    assert_eq!(row(&locals, "points")["indexedVariables"], 2);
+
+    for (name, children) in [
+        ("point", pairs([("x", "3"), ("label", "\"pt\"")])),
+        ("some", pairs([("0", "5")])),
+        ("none", pairs([])),
+        ("failed", pairs([("0", "\"bad\"")])),
+        ("bytes", pairs([("[0]", "1"), ("[1]", "2")])),
+        (
+            "shapes",
+            pairs([
+                ("[0]", "Unit"),
+                ("[1]", "Circle(2.0)"),
+                ("[2]", "Rect{w:4}"),
+            ]),
+        ),
+        ("hash", pairs([("[0]", "(\"k\", 1)")])),
+        ("set", pairs([("[0]", "'a'"), ("[1]", "'b'")])),
+        ("empty", pairs([])),
+    ] {
+        let found = script.children(&pause, row(&locals, name)).await;
+        assert_eq!(found, children, "{name}");
+    }
+    // Entries of a map in order, across its nodes.
+    let ages = script.children(&pause, row(&locals, "ages")).await;
+    let expected: Vec<_> = (0..40)
+        .map(|n| (format!("\"{n:02}\""), n.to_string()))
+        .collect();
+    assert_eq!(ages, expected);
+    let points = script
+        .variables(&pause, row(&locals, "points"), 0, 100)
         .await
         .unwrap();
-    let page = |reference: &Value, start| {
-        let reference = reference.as_i64().unwrap();
-        supervisor.debug_variables(SCRIPT_ID, pause.generation, reference, start, 100)
-    };
-    let locals = page(&scopes[0]["variablesReference"], 0).await.unwrap();
-    let many = locals.iter().find(|row| row["name"] == "many").unwrap();
-    let first = page(&many["variablesReference"], 0).await.unwrap();
-    assert_eq!(first.len(), 100);
-    assert_eq!(first[99]["value"], "99");
-    let second = page(&many["variablesReference"], 100).await.unwrap();
-    assert_eq!(second[0]["value"], "100");
-    assert_eq!(second[49]["value"], "149");
-
-    let error = supervisor
-        .debug_evaluate(SCRIPT_ID, pause.generation, frame, "many", false)
+    assert_eq!(
+        script.children(&pause, &points[1]).await,
+        pairs([("x", "3"), ("label", "\"pt\"")])
+    );
+    // The toolchain's formatter can't read this one, so its members are shown.
+    let cell = script
+        .variables(&pause, row(&locals, "cell"), 0, 100)
         .await
-        .unwrap_err();
-    assert!(error.contains("not available for Rust"), "{error}");
+        .unwrap();
+    let members = script.children(&pause, &cell[0]).await;
+    assert!(
+        members.contains(&("value".into(), "{value:5}".into())),
+        "{members:?}"
+    );
+
     script.resume().await;
     assert!(script.finish().await.unwrap().ok);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn collections_come_in_bounded_pages() {
+    if skip_without_debug_adapter("collections_come_in_bounded_pages") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    // CodeLLDB alone gives up on the longest of these after 5 seconds, and with the
+    // toolchain's formatters `hash` also costs it the variables after it.
+    let source = concat!(
+        "use std::collections::{BTreeMap, HashMap, HashSet};\n",
+        "struct Holder { many: Vec<Vec<u32>> }\n",
+        "let some: Vec<u32> = (0..150).collect();\n",
+        "let holder = Holder { many: vec![vec![], (0..1_000_000).collect()] };\n",
+        "let tree: BTreeMap<u32, String> = (0..5_000).map(|n| (n * 2, format!(\"v{n}\"))).collect();\n",
+        "let hash: HashMap<u32, u32> = (0..200_000).map(|n| (n, n + 1)).collect();\n",
+        "let named: HashMap<String, u32> = (0..10_000).map(|n| (format!(\"k{n}\"), n)).collect();\n",
+        "let mut set: HashSet<u16> = (0..300).collect(); set.retain(|n| n % 100 == 7);\n",
+        "println!(\"{} {} {} {}\", some.len(), holder.many.len(), tree.len(), hash.len());\n", // 9
+        "println!(\"{} {}\", named.len(), set.len());\n",
+    );
+    let mut script = Debugged::start(&supervisor, source, &[9]);
+    let pause = script.pause().await;
+    let locals = script.locals(&pause).await;
+
+    let some = row(&locals, "some");
+    let first = script.variables(&pause, some, 0, 100).await.unwrap();
+    assert_eq!(first.len(), 100);
+    assert_eq!(first[99]["value"], "99");
+    let second = script.variables(&pause, some, 100, 100).await.unwrap();
+    assert_eq!(second.len(), 50);
+    assert_eq!(second[49]["value"], "149");
+
+    let holder = script
+        .variables(&pause, row(&locals, "holder"), 0, 100)
+        .await
+        .unwrap();
+    let many = script.variables(&pause, &holder[0], 0, 100).await.unwrap();
+    assert_eq!(many[1]["indexedVariables"], 1_000_000);
+    let evaluated = script.evaluate(&pause, "holder.many[1]").await;
+    for million in [&many[1], &evaluated] {
+        for (start, length) in [(0, 100), (999_950, 50), (1_000_000, 0)] {
+            let page = script.variables(&pause, million, start, 100).await.unwrap();
+            assert_eq!(page.len(), length);
+            for (offset, item) in page.iter().enumerate() {
+                let index = start as usize + offset;
+                assert_eq!(item["name"], format!("[{index}]"));
+                assert_eq!(item["value"], index.to_string());
+                assert_eq!(item["type"], "u32");
+            }
+        }
+    }
+
+    let tree = script
+        .variables(&pause, row(&locals, "tree"), 4_990, 100)
+        .await
+        .unwrap();
+    assert_eq!(tree.len(), 10);
+    assert_eq!(tree[9]["name"], "9998");
+    assert_eq!(tree[9]["value"], "\"v4999\"");
+    let hash = script
+        .variables(&pause, row(&locals, "hash"), 199_900, 100)
+        .await
+        .unwrap();
+    assert_eq!(hash.len(), 100);
+    let entry = script.children(&pause, &hash[0]).await;
+    let number = |(_, value): &(String, String)| value.parse::<u32>().unwrap();
+    assert_eq!(number(&entry[0]) + 1, number(&entry[1]));
+    let mut set = script.children(&pause, row(&locals, "set")).await;
+    set.sort_by_key(|(_, value)| value.len());
+    let set: Vec<_> = set.iter().map(|(_, value)| value.as_str()).collect();
+    assert!(matches!(set[..], ["7", "107" | "207", "107" | "207"]));
+
+    for (expression, value) in [
+        ("hash.len()", "200000"),
+        ("hash[&777]", "778"),
+        ("named[\"k9999\"]", "9999"),
+        ("tree[&9998]", "\"v4999\""),
+    ] {
+        let result = script.evaluate(&pause, expression).await;
+        assert_eq!(result["value"], value, "{expression}: {result}");
+    }
+    let missing = script.evaluate(&pause, "named[\"nope\"]").await;
+    assert_eq!(missing["message"], "There is no entry with that key.");
+
+    script.resume().await;
+    assert!(script.finish().await.unwrap().ok);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn conditional_breakpoints_pause_only_when_true() {
+    if skip_without_debug_adapter("conditional_breakpoints_pause_only_when_true") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "#[derive(PartialEq)] enum State { Even, Odd }\n", // 1
+        "let names = vec![\"zero\", \"one\", \"two\", \"three\", \"four\"];\n", // 2 <- breakpoint
+        "for i in 0..5usize {\n",                          // 3
+        "    let state = if i % 2 == 0 { State::Even } else { State::Odd };\n", // 4
+        "    let last = i == 4;\n",                        // 5
+        "    let letter = names[i].chars().next().unwrap();\n", // 6
+        "    println!(\"{i} {last} {letter} {}\", state == State::Odd);\n", // 7
+        "}\n",                                             // 8
+    );
+    // Each of these gives CodeLLDB's own evaluator trouble, but the first.
+    for (condition, matching) in [
+        ("i == 3", vec!["3"]),
+        ("last", vec!["4"]),
+        ("!last && i / 2 == 1", vec!["2", "3"]),
+        ("letter == 't'", vec!["2", "3"]),
+        (
+            "names[i] == \"four\" || state == State::Odd",
+            vec!["1", "3", "4"],
+        ),
+        ("i > 10", vec![]),
+    ] {
+        let mut script = Debugged::start(&supervisor, source, &[2]);
+        assert_eq!(script.pause().await.line, Some(2));
+        script
+            .set_breakpoints(&[DebugBreakpoint {
+                condition: Some(condition.into()),
+                ..DebugBreakpoint::from(7)
+            }])
+            .await;
+        script.resume().await;
+        for value in matching {
+            // println! has several locations, but the line runs once.
+            let pause = script.pause().await;
+            assert_eq!((pause.line, pause.reason.as_str()), (Some(7), "breakpoint"));
+            let i = script.evaluate(&pause, "i").await;
+            assert_eq!(i["value"], value, "{condition}");
+            script.resume().await;
+        }
+        assert!(script.finish().await.unwrap().ok, "{:#?}", script.events);
+        assert_eq!(script.output("stdout").lines().count(), 5);
+        assert_eq!(script.breakpoint_errors(), []);
+    }
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_condition_that_fails_is_reported_and_the_script_goes_on() {
+    if skip_without_debug_adapter("a_condition_that_fails_is_reported_and_the_script_goes_on") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "let start = 1;\n",                 // 1 <- breakpoint
+        "for i in start..5 {\n",            // 2
+        "    let twice = i * 2;\n",         // 3 <- the condition
+        "    println!(\"{i} {twice}\");\n", // 4
+        "}\n",                              // 5
+        "println!(\"done\");\n",            // 6 <- breakpoint
+    );
+    for (condition, message) in [
+        ("nope == 1", "Cannot find `nope` in this scope."),
+        ("i ==", "The expression is incomplete."),
+        ("i = 3", "Values can't be changed"),
+        ("i", "Expected a `bool`, found `i32`."),
+        ("i.pow(2) == 9", "Can't call `pow`."),
+        // Only once the first values have passed.
+        ("i < 3 || nope", "Cannot find `nope` in this scope."),
+    ] {
+        let mut script = Debugged::start(&supervisor, source, &[1]);
+        assert_eq!(script.pause().await.line, Some(1));
+        let failing = DebugBreakpoint {
+            condition: Some(condition.into()),
+            ..DebugBreakpoint::from(3)
+        };
+        script
+            .set_breakpoints(&[failing.clone(), DebugBreakpoint::from(6)])
+            .await;
+        script.resume().await;
+        let mut pause = script.pause().await;
+        if condition.starts_with("i <") {
+            for i in ["1", "2"] {
+                assert_eq!(pause.line, Some(3));
+                assert_eq!(script.evaluate(&pause, "i").await["value"], i);
+                assert_eq!(script.breakpoint_errors(), []);
+                script.resume().await;
+                pause = script.pause().await;
+            }
+        }
+        assert_eq!(pause.line, Some(6), "{condition}: {:#?}", script.events);
+        let errors = script.breakpoint_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].0, 3);
+        assert!(errors[0].1.contains(message), "{errors:?}");
+        assert_eq!(script.output("stdout").lines().count(), 4);
+        // The session is as usable as before.
+        assert_eq!(script.evaluate(&pause, "start + 1").await["value"], "2");
+        script.resume().await;
+        assert!(script.finish().await.unwrap().ok);
+    }
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn hover_reads_locals_and_runs_nothing() {
+    if skip_without_debug_adapter("hover_reads_locals_and_runs_nothing") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "struct Counter { count: i32 }\n",                 // 1
+        "impl Counter {\n",                                // 2
+        "    fn add(&mut self, amount: i32) -> i32 {\n",   // 3
+        "        self.count += amount;\n",                 // 4 <- breakpoint
+        "        println!(\"ran\"); self.count\n",         // 5
+        "    }\n",                                         // 6
+        "}\n",                                             // 7
+        "static LIMIT: i32 = 9;\n",                        // 8
+        "let mut counter = Counter { count: 1 };\n",       // 9
+        "let r#type = \"shadowed\"; let value = 1;\n",     // 10
+        "let value = vec![value, 2];\n",                   // 11
+        "println!(\"{} {LIMIT} {:?}\", r#type, value);\n", // 12 <- breakpoint
+        "counter.add(2);\n",                               // 13
+    );
+    let mut script = Debugged::start(&supervisor, source, &[4, 12]);
+    let pause = script.pause().await;
+    assert_eq!(pause.line, Some(12));
+
+    // Before Variables has been read, and after.
+    for _ in 0..2 {
+        let value = script.ask(&pause, "value", true).await;
+        assert_eq!(value["kind"], "value");
+        assert_eq!(value["value"], "size=2");
+        assert_eq!(value["type"], "Vec<i32>");
+        assert_eq!(value["indexedVariables"], 2);
+        assert_eq!(
+            script.children(&pause, &value).await,
+            pairs([("[0]", "1"), ("[1]", "2")])
+        );
+        script.locals(&pause).await;
+    }
+    for name in ["type", "r#type"] {
+        assert_eq!(
+            script.ask(&pause, name, true).await["value"],
+            "\"shadowed\""
+        );
+    }
+    for nothing in [
+        "nope",
+        "counter.count",
+        "counter.add(1)",
+        "value[0]",
+        "1 + 1",
+        "LIMIT",
+        "__codingpad_panic_guard",
+        "/nat 1",
+        "",
+    ] {
+        assert_eq!(script.ask(&pause, nothing, true).await, Value::Null);
+    }
+    assert_eq!(script.output("stdout"), "");
+    let count = script.evaluate(&pause, "counter.count").await;
+    assert_eq!(count["value"], "1");
+
+    script.resume().await;
+    let inside = script.pause().await;
+    assert_eq!(inside.stack()[0], ("<Counter>::add", 4));
+    assert_eq!(script.ask(&inside, "amount", true).await["value"], "2");
+    let this = script.ask(&inside, "self", true).await;
+    assert_eq!(
+        script.children(&inside, &this).await,
+        pairs([("count", "1")])
+    );
+    // The earlier pause is over.
+    let frame = pause.frames[0].id;
+    for hover in [true, false] {
+        supervisor
+            .debug_evaluate(SCRIPT_ID, pause.generation, frame, "value", hover)
+            .await
+            .unwrap_err();
+    }
+    script.resume().await;
+    assert!(script.finish().await.unwrap().ok);
+    assert_eq!(script.output("stdout").matches("ran").count(), 1);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn evaluate_follows_the_rules_of_rust() {
+    if skip_without_debug_adapter("evaluate_follows_the_rules_of_rust") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "use std::{collections::{BTreeMap, HashMap}, rc::Rc};\n",
+        "static LEVEL: i32 = 7;\n",
+        "mod inner { pub static LEVEL: i32 = 8; }\n",
+        "#[derive(Debug, Clone)] struct Point { x: i32, tags: Vec<String> }\n",
+        "#[derive(Debug, Clone, Copy)] enum Color { Red, Green }\n",
+        "#[derive(Debug)] enum Shape { Unit, Circle(i32) }\n",
+        "impl Point { fn len(&self) -> i32 { println!(\"ran\"); 1 } }\n",
+        "let point = Point { x: 3, tags: vec![\"a\".into(), \"é\".into()] };\n",
+        "let shared = Rc::new(point.clone()); let borrowed = &point; let boxed = Box::new(5);\n",
+        "let numbers = vec![10, 20, 30]; let pair = (1, (2.5, 'x'));\n",
+        "let yes = true; let byte = 250u8; let index = 1usize; let small = -7i8;\n",
+        "let some = Some(4); let none: Option<i32> = None;\n",
+        "let color = Color::Green; let shape = Shape::Circle(1); let unit = Shape::Unit;\n",
+        "let hash = HashMap::from([(\"k\", vec![1, 2])]); let tree = BTreeMap::from([(5, 'z')]);\n",
+        "let third = 0.1f32; let huge = u128::MAX;\n",
+        "println!(\"{point:?}{shared:?}{borrowed:?}{boxed}{numbers:?}{pair:?}{yes}{byte}{index}{small}\");\n",
+        "println!(\"{some:?}{none:?}{color:?}{:?}{shape:?}{unit:?}{hash:?}{tree:?}{third}{huge}{}\", Color::Red, LEVEL + inner::LEVEL);\n",
+        "println!(\"{}\", point.len());\n", // 18
+    );
+    let mut script = Debugged::start(&supervisor, source, &[18]);
+    let pause = script.pause().await;
+    let before = script.output("stdout");
+    for (expression, ty, value) in [
+        ("point.x", "i32", "3"),
+        (" point . tags [ index ] ", "String", "\"é\""),
+        ("borrowed.tags[0]", "String", "\"a\""),
+        ("shared.x + *boxed", "i32", "8"),
+        ("pair.1.0", "f64", "2.5"),
+        ("pair.1.1 == 'x'", "bool", "true"),
+        ("numbers[numbers.len() - 1]", "i32", "30"),
+        ("numbers.len()", "u64", "3"),
+        ("point.tags[1].len()", "u64", "2"),
+        ("yes", "bool", "true"),
+        ("!yes", "bool", "false"),
+        ("yes == true && !none.is_some()", "bool", "true"),
+        ("small / 2", "i8", "-3"),
+        ("small % 4", "i8", "-3"),
+        ("7 / 2", "i32", "3"),
+        ("7.0 / 2.0", "f64", "3.5"),
+        ("1 + 2 * 3 - 4 << 1", "i32", "6"),
+        ("1 | 6 & 3 ^ 1", "i32", "3"),
+        ("byte as i8", "i8", "-6"),
+        ("byte as i32 + 10", "i32", "260"),
+        ("b'a' as char", "char", "'a'"),
+        ("-1 as f64 / 4.0", "f64", "-0.25"),
+        ("0xff_u8", "u8", "255"),
+        ("1_000 == 1e3 as i32", "bool", "true"),
+        ("third == 0.1", "bool", "true"),
+        ("huge > 1", "bool", "true"),
+        ("huge", "u128", "340282366920938463463374607431768211455"),
+        ("some.unwrap() + 1", "i32", "5"),
+        ("some.is_some()", "bool", "true"),
+        ("none == None", "bool", "true"),
+        ("color == Color::Green", "bool", "true"),
+        ("color as i32", "i32", "1"),
+        ("shape == Shape::Unit", "bool", "false"),
+        ("unit == Shape::Unit", "bool", "true"),
+        ("hash[\"k\"][1]", "i32", "2"),
+        ("tree[&5]", "char", "'z'"),
+        ("point.tags[0] == r#\"a\"#", "bool", "true"),
+        ("LEVEL", "i32", "7"),
+        ("inner::LEVEL + 1", "i32", "9"),
+        ("'\\u{e9}'", "char", "'é'"),
+        ("\"a\\\"b\"", "&str", "\"a\\\"b\""),
+        // The right side isn't reached.
+        ("yes || nope", "bool", "true"),
+    ] {
+        let result = script.evaluate(&pause, expression).await;
+        assert_eq!(
+            (&result["kind"], &result["type"], &result["value"]),
+            (&json!("value"), &json!(ty), &json!(value)),
+            "{expression}: {result}"
+        );
+        assert_eq!(result["variablesReference"], 0, "{expression}");
+    }
+
+    // Results expand like variables, one level at a time.
+    let result = script.evaluate(&pause, "&shared").await;
+    let result = script.variables(&pause, &result, 0, 100).await.unwrap();
+    let tags = script.variables(&pause, &result[0], 0, 100).await.unwrap();
+    let tags = row(&tags, "tags");
+    assert_eq!(tags["type"], "Vec<String>");
+    assert_eq!(
+        script.children(&pause, tags).await,
+        pairs([("[0]", "\"a\""), ("[1]", "\"é\"")])
+    );
+
+    for (expression, message) in [
+        ("nope", "Cannot find `nope` in this scope."),
+        ("LIMIT", "can't see constants"),
+        ("point.nope", "There is no field `nope`"),
+        (
+            "numbers[3]",
+            "index out of bounds: the len is 3 but the index is 3",
+        ),
+        ("hash[\"z\"]", "There is no entry with that key."),
+        ("byte + 10", "attempt to add with overflow"),
+        ("index / 0", "attempt to divide by zero"),
+        ("index + 1.5", "Mismatched types"),
+        ("point.x == \"3\"", "Mismatched types"),
+        ("point == point", "can be compared"),
+        ("color == Color::Blue", "There is no variant `Color::Blue`."),
+        ("none.unwrap()", "unwrap() would panic"),
+        ("point.len()", "Can't call `len`."),
+        ("numbers.push(4)", "Can't call `push`."),
+        ("println!(\"ran\")", "Can't call `println!`."),
+        ("std::process::exit(3)", "Can't call `exit`."),
+        ("point.x = 5", "Values can't be changed"),
+        ("point.x += 5", "Values can't be changed"),
+        ("point.", "The expression is incomplete."),
+        ("(1", "The expression is incomplete."),
+        ("1 2", "Syntax error"),
+        ("'ab'", "Syntax error"),
+        // CodeLLDB's own syntax, which can run code and LLDB commands.
+        ("/nat point.len()", "Syntax error"),
+        ("/cmd process kill", "Syntax error"),
+        ("`process kill", "Syntax error"),
+        ("${point.x}", "Syntax error"),
+        ("", "Type an expression"),
+    ] {
+        let result = script.evaluate(&pause, expression).await;
+        assert_eq!(result["kind"], "error", "{expression}: {result}");
+        let found = result["message"].as_str().unwrap();
+        assert!(found.contains(message), "{expression}: {found}");
+    }
+    let long = script.evaluate(&pause, &"1+".repeat(3_000)).await;
+    assert_eq!(long["kind"], "error");
+    // Rust gives no dumps to expand.
+    let expanded = supervisor
+        .debug_evaluate_expand(
+            SCRIPT_ID,
+            pause.generation,
+            pause.frames[0].id,
+            "1",
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(expanded["kind"], "error");
+
+    // None of that ran or changed the script, or ended the pause.
+    assert_eq!(script.evaluate(&pause, "point.x").await["value"], "3");
+    assert_eq!(script.output("stdout"), before);
+    script.resume().await;
+    assert!(script.finish().await.unwrap().ok);
+    assert_eq!(script.output("stdout").matches("ran").count(), 1);
     supervisor.shutdown().await;
 }
 

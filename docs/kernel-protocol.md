@@ -1057,4 +1057,26 @@ app data directory.
   adapter runs in a job object that ends with everything in it. So nothing
   survives even a Stop that arrives while the script is starting.
 
-Evaluate and hover aren't available for Rust yet.
+#### Inspecting a paused script (M11.2)
+
+CodeLLDB's own expressions give wrong answers for Rust: a `bool` variable used as
+a condition is always false, `7 / 2` is 3.5, and an index past the end of a `Vec`
+reads whatever is there. So each run loads `codingpad_debug.py` into CodeLLDB's
+Python. It evaluates Rust syntax by Rust's rules, only reads memory, and never
+runs code in the script.
+
+- **Variables.** `debug_scopes` returns `Local` and `Static`. CodingPad's panic
+  guard, registers and CodeLLDB's `[raw]` rows are left out. Types are written as
+  in Rust, except that a `usize` shows as `u64`, which LLDB can't tell apart.
+  Collections of more than 1,000 items are read item by item for the page asked
+  for, because CodeLLDB cuts off a list that takes over 5 seconds.
+- **Hover.** `debug_evaluate` with `hover: true` looks a name up among the paused
+  frame's locals and evaluates nothing. It returns `value` or null.
+- **Evaluate.** Fields, indexes, map keys, statics, comparisons, arithmetic with
+  Rust's overflow rules, `as`, `&`, `*`, and the methods `len`, `is_empty`,
+  `is_some`, `is_none`, `is_ok`, `is_err` and `unwrap`. Other calls, macros and
+  assignments are refused with a message. The result is a `value`, which expands
+  through `debug_variables`; `debug_evaluate_expand` is for C# only.
+- **Conditions.** The adapter evaluates a condition at each hit and stops if it is
+  true or fails. The host then evaluates it again to tell which: a failure sends
+  `breakpointError`, turns that breakpoint off, and the script goes on.

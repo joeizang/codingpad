@@ -31,20 +31,20 @@ def open_debug_channel():
     """Connect to the supervisor that started a debug run, or return None."""
     port = os.environ.pop("CODINGPAD_KERNEL_PORT", None)
     token = os.environ.pop("CODINGPAD_KERNEL_TOKEN", None)
+    environment = os.environ.pop("CODINGPAD_KERNEL_ENV", None)
     if port is None and token is None:
         return None
     key = bytes.fromhex(token or "")
     if not port or len(key) != 32:
         raise RuntimeError("Invalid CodingPad kernel channel environment.")
-    # debugpy adds these for its own use. Scripts and the processes they start
-    # should see the same environment as in a normal run.
-    for name in (
-        "DEBUGPY_RUNNING",
-        "PYDEVD_USE_FRAME_EVAL",
-        "PYTHONIOENCODING",
-        "PYTHONUNBUFFERED",
-    ):
-        os.environ.pop(name, None)
+    # debugpy sets some variables for its own use. Scripts and the processes they
+    # start should see the same environment as in a normal run, so put back what
+    # the supervisor had for each, where null means not set.
+    for name, value in json.loads(environment or "{}").items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
     import socket
 
     channel = socket.create_connection(("127.0.0.1", int(port)))
@@ -406,17 +406,23 @@ def error_causes(error):
     return causes
 
 
-def error_node(error, filename):
-    """Turn a script exception into a dump node with clickable script frames."""
+def error_node(error, filename, reported):
+    """Turn a script exception into a dump node with clickable script frames.
+
+    The script was compiled as `filename`, and its frames name it `reported`.
+    """
     if isinstance(error, SyntaxError):
+        script = (error.filename or filename) == filename
+        if error.filename == filename:
+            error.filename = reported  # The message names the file too.
         frames = [
             {
-                "file": error.filename or filename,
+                "file": reported if script else error.filename,
                 "line": error.lineno or 0,
                 "column": error.offset or 0,
                 "function": "<module>",
                 "text": (error.text or "").strip(),
-                "script": (error.filename or filename) == filename,
+                "script": script,
             }
         ]
     else:
@@ -424,14 +430,15 @@ def error_node(error, filename):
         for frame in traceback.extract_tb(error.__traceback__)[-30:]:
             if os.path.realpath(frame.filename) == _KERNEL_FILE:
                 continue
+            script = frame.filename == filename
             frames.append(
                 {
-                    "file": frame.filename,
+                    "file": reported if script else frame.filename,
                     "line": frame.lineno or 0,
                     "column": 0,
                     "function": frame.name,
                     "text": (frame.line or "").strip(),
-                    "script": frame.filename == filename,
+                    "script": script,
                 }
             )
     return {
@@ -551,7 +558,10 @@ def run(request):
     run_id = request["id"]
     source = request["params"]["source"]
     # A debug run compiles under the path its breakpoints were set in.
-    filename = request["params"].get("source_path") or "<codingpad>"
+    source_path = request["params"].get("source_path")
+    filename = source_path or "<codingpad>"
+    # With unsaved edits that is a temporary copy, so report the saved file.
+    reported = (source_path and request["params"].get("path")) or filename
     linecache.cache[filename] = (
         len(source),
         None,
@@ -675,7 +685,7 @@ def run(request):
             except BaseException as error:
                 # Finish preceding output before reporting the script failure.
                 # SystemExit/KeyboardInterrupt must not kill the kernel either.
-                emit_dump(error_node(error, filename))
+                emit_dump(error_node(error, filename, reported))
     finally:
         database.close()
         codingpad._end()

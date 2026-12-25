@@ -1,10 +1,21 @@
 //! The debugpy adapter for Python scripts.
-use serde_json::json;
-use std::path::{Path, PathBuf};
+use serde_json::{json, Map, Value};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use crate::{dap::DapAdapterLaunch, toolchains, PythonLaunch};
 
 const DEBUGPY_ENV: &str = "CODINGPAD_DEBUGPY";
+
+/// Variables debugpy sets for its own use in the process it debugs.
+const DEBUGPY_VARIABLES: [&str; 4] = [
+    "DEBUGPY_RUNNING",
+    "PYDEVD_USE_FRAME_EVAL",
+    "PYTHONIOENCODING",
+    "PYTHONUNBUFFERED",
+];
 
 /// Locate the `debugpy` package: `CODINGPAD_DEBUGPY`, then the installed app's
 /// resources, then `target/tools/debugpy` for development, then `tools/debugpy`
@@ -62,6 +73,20 @@ fn resolve_python_debug_adapter_from(
     })
 }
 
+/// What `DEBUGPY_VARIABLES` hold in the app's own environment, as a JSON object
+/// of each name and its value, or null where it isn't set. The kernel puts them
+/// back, so that a script sees the same environment as in a normal run.
+fn original_environment(variable: impl Fn(&str) -> Option<OsString>) -> String {
+    let variables: Map<String, Value> = DEBUGPY_VARIABLES
+        .iter()
+        .map(|name| {
+            let value = variable(name).map(|value| value.to_string_lossy().into_owned());
+            ((*name).to_owned(), json!(value))
+        })
+        .collect();
+    Value::Object(variables).to_string()
+}
+
 /// Build the DAP launch description for starting a fresh Python kernel under
 /// debugpy. Both use the script's own interpreter, so packages match a run's.
 pub(super) fn debug_launch(
@@ -80,6 +105,10 @@ pub(super) fn debug_launch(
         "env": {
             "CODINGPAD_KERNEL_PORT": port.to_string(),
             "CODINGPAD_KERNEL_TOKEN": token_hex,
+            "CODINGPAD_KERNEL_ENV": original_environment(|name| std::env::var_os(name)),
+            // Null unsets it. debugpy never connects to the adapter if this was
+            // inherited, as when the app itself was started under debugpy.
+            "DEBUGPY_RUNNING": null,
         },
         "console": "internalConsole",
         // Child processes would each wait for a debug session of their own.
@@ -171,6 +200,24 @@ mod tests {
         install(&package);
         assert_eq!(resolve(Some(&wheel)).unwrap(), package);
         assert_eq!(resolve(Some(&package)).unwrap(), package);
+    }
+
+    #[test]
+    fn the_kernel_is_told_which_of_debugpys_variables_were_already_set() {
+        let environment = original_environment(|name| match name {
+            "PYTHONUNBUFFERED" => Some("yes".into()),
+            "PYTHONIOENCODING" => Some("".into()),
+            _ => None,
+        });
+        assert_eq!(
+            serde_json::from_str::<Value>(&environment).unwrap(),
+            json!({
+                "DEBUGPY_RUNNING": null,
+                "PYDEVD_USE_FRAME_EVAL": null,
+                "PYTHONIOENCODING": "",
+                "PYTHONUNBUFFERED": "yes",
+            })
+        );
     }
 
     #[test]

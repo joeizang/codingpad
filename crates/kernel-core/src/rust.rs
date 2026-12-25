@@ -528,7 +528,7 @@ struct RunningChild {
     finished: bool,
     pid: u32,
     #[cfg(windows)]
-    job: Option<std::os::windows::io::OwnedHandle>,
+    job: Option<crate::windows_job::Job>,
 }
 
 impl RunningChild {
@@ -545,11 +545,7 @@ impl RunningChild {
         #[cfg(windows)]
         {
             if let Some(job) = &self.job {
-                use std::os::windows::io::AsRawHandle;
-                use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-                if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                job.terminate()?;
             } else if self.process.id().is_some() {
                 let kill = || terminate_windows_tree(self.pid);
                 if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
@@ -590,37 +586,6 @@ fn terminate_windows_tree(pid: u32) -> io::Result<()> {
     }
 }
 
-#[cfg(windows)]
-fn assign_job(process: &Child) -> Option<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-
-    let child = process.raw_handle()?;
-    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if handle.is_null() {
-        return None;
-    }
-    let job = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let configured = unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&limits).cast(),
-            std::mem::size_of_val(&limits) as u32,
-        )
-    };
-    if configured == 0 || unsafe { AssignProcessToJobObject(job.as_raw_handle(), child) } == 0 {
-        return None;
-    }
-    Some(job)
-}
-
 // Callers choose whether to pipe output for Results or discard it for warmup.
 fn spawn(command: &mut Command) -> io::Result<RunningChild> {
     command.stdin(Stdio::null()).kill_on_drop(true);
@@ -635,7 +600,7 @@ fn spawn(command: &mut Command) -> io::Result<RunningChild> {
     Ok(RunningChild {
         pid,
         #[cfg(windows)]
-        job: assign_job(&process),
+        job: crate::windows_job::Job::assign(&process),
         process,
         finished: false,
     })

@@ -24,6 +24,8 @@ pub mod toolchains;
 mod ts7;
 mod typescript;
 pub mod updates;
+#[cfg(windows)]
+mod windows_job;
 
 pub use csharp::{resolve_csharp_debug_adapter, CsharpDebugAdapter};
 pub use dap::{DebugBreakpoint, DebugEvent, DebugStackFrame};
@@ -604,7 +606,8 @@ impl DebugTarget<'_> {
 /// can have a short 8.3 form.
 struct DebugSource {
     dap_path: String,
-    /// The run request's `path` and `source_path`.
+    /// The run request's `path` and `source_path`. Script frames are reported
+    /// under `path`, if there is one, since `dap_path` can be a temporary copy.
     path: Option<String>,
     source_path: Option<String>,
     scratch_dir: Option<TempDir>,
@@ -1621,6 +1624,7 @@ impl Supervisor {
         let (session, buffered_events, mut dap_events) = match dap::DapSession::start(
             launch,
             debug_source.dap_path,
+            debug_source.path.clone(),
             &active.breakpoints,
             &mut stop_rx,
         )

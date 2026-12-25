@@ -922,7 +922,8 @@ class DebugChannelTests(unittest.TestCase):
         self.addCleanup(process.kill)
         return process
 
-    def test_speaks_the_protocol_over_an_authenticated_socket(self):
+    def connect(self, **environment):
+        """Start the kernel and return its process, channel and reader."""
         token = os.urandom(32)
         listener = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(listener.close)
@@ -930,7 +931,7 @@ class DebugChannelTests(unittest.TestCase):
         process = self.start(
             CODINGPAD_KERNEL_PORT=str(listener.getsockname()[1]),
             CODINGPAD_KERNEL_TOKEN=token.hex(),
-            DEBUGPY_RUNNING="true",
+            **environment,
         )
         channel, _ = listener.accept()
         self.addCleanup(channel.close)
@@ -939,28 +940,38 @@ class DebugChannelTests(unittest.TestCase):
         while len(received) < 32:
             received += channel.recv(32 - len(received))
         self.assertEqual(received, token)
+        lines = channel.makefile("r", encoding="utf-8", newline="\n")
+        self.addCleanup(lines.close)
+        return process, channel, lines
 
+    def run_script(self, channel, lines, **params):
+        """Run a script and return its messages and dumped nodes."""
+        request = {"jsonrpc": "2.0", "id": 1, "method": "run", "params": params}
+        channel.sendall((json.dumps(request) + "\n").encode())
+        messages = []
+        while not messages or "id" not in messages[-1]:
+            messages.append(json.loads(lines.readline()))
+        nodes = [
+            message["params"]["node"]
+            for message in messages
+            if message.get("method") == "dump"
+        ]
+        return messages, nodes
+
+    def test_speaks_the_protocol_over_an_authenticated_socket(self):
+        process, channel, lines = self.connect()
         path = "/scripts/näme [1].py"
         source = (
             "import os\n"
             "print('héllo')\n"
             "os.write(1, b'native\\n')\n"
-            "dump([k for k in os.environ if k.startswith(('CODINGPAD_KERNEL', 'DEBUGPY'))])\n"
+            "dump([k for k in os.environ if k.startswith('CODINGPAD_KERNEL')])\n"
             "dump(__file__)\n"
             "raise ValueError('no')\n"
         )
-        lines = channel.makefile("r", encoding="utf-8", newline="\n")
-        self.addCleanup(lines.close)
-        request = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "run",
-            "params": {"source": source, "source_path": path},
-        }
-        channel.sendall((json.dumps(request) + "\n").encode())
-        messages = []
-        while not messages or "id" not in messages[-1]:
-            messages.append(json.loads(lines.readline()))
+        messages, nodes = self.run_script(
+            channel, lines, source=source, source_path=path
+        )
         self.assertEqual(messages[-1]["result"], {"ok": False})
         text = "".join(
             message["params"]["text"]
@@ -968,11 +979,7 @@ class DebugChannelTests(unittest.TestCase):
             if message.get("method") == "stream"
         )
         self.assertEqual(text, "héllo\nnative\n")
-        environment, file, error = (
-            message["params"]["node"]
-            for message in messages
-            if message.get("method") == "dump"
-        )
+        environment, file, error = nodes
         # The token stays out of the script's reach, and of its child processes.
         self.assertEqual(environment["items"], [])
         self.assertEqual(file["v"], "<codingpad>")
@@ -985,6 +992,47 @@ class DebugChannelTests(unittest.TestCase):
         channel.shutdown(socket.SHUT_RDWR)
         output, _ = process.communicate(timeout=10)
         self.assertEqual(output, "")
+
+    def test_restores_the_environment_from_before_the_debugger(self):
+        _, channel, lines = self.connect(
+            CODINGPAD_KERNEL_ENV=json.dumps(
+                {"DEBUGPY_RUNNING": None, "PYTHONUNBUFFERED": "yes", "PYTHONUTF8": "0"}
+            ),
+            DEBUGPY_RUNNING="true",
+            PYTHONUNBUFFERED="1",
+        )
+        source = (
+            "import os\n"
+            "for name in ('CODINGPAD_KERNEL_ENV', 'DEBUGPY_RUNNING', "
+            "'PYTHONUNBUFFERED', 'PYTHONUTF8'):\n"
+            "    dump(str(os.environ.get(name)))\n"
+        )
+        _, nodes = self.run_script(channel, lines, source=source)
+        self.assertEqual([node["v"] for node in nodes], ["None", "None", "yes", "0"])
+
+    def test_errors_in_a_temporary_copy_name_the_saved_script(self):
+        _, channel, lines = self.connect()
+        for source, message in (
+            ("raise ValueError('no')", "no"),
+            ("a = = 1", "invalid syntax (saved.py, line 1)"),
+        ):
+            with self.subTest(source):
+                _, nodes = self.run_script(
+                    channel,
+                    lines,
+                    source=source,
+                    path="/scripts/saved.py",
+                    source_path="/tmp/copy/script.py",
+                )
+                (error,) = nodes
+                self.assertEqual(error["message"], message)
+                self.assertEqual(
+                    [
+                        (frame["file"], frame["line"], frame["text"], frame["script"])
+                        for frame in error["traceback"]
+                    ],
+                    [("/scripts/saved.py", 1, source, True)],
+                )
 
     def test_refuses_an_incomplete_channel(self):
         for environment in (

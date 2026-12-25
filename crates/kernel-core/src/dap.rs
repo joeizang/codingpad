@@ -5,6 +5,8 @@
 //! Language-specific adapter discovery and launch configuration live in their
 //! own modules.
 
+#[cfg(windows)]
+use crate::windows_job::Job;
 use crate::{kill_process_tree, KernelEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -314,6 +316,9 @@ pub(crate) struct DapClient {
     resumes: Arc<std::sync::Mutex<Resumes>>,
     child: Arc<Mutex<Option<Child>>>,
     debuggee_pid: Arc<AtomicU32>,
+    /// Holds the adapter and everything it starts. Closing it ends them.
+    #[cfg(windows)]
+    job: Option<Job>,
 }
 
 impl DapClient {
@@ -348,6 +353,10 @@ impl DapClient {
                 program.display()
             )
         })?;
+        // Before anything else, as only what the adapter starts from now on is
+        // included. It starts a debuggee once asked to.
+        #[cfg(windows)]
+        let job = Job::assign(&child);
         let stdin = child.stdin.take().ok_or("Debug adapter has no stdin")?;
         let stdout = child.stdout.take().ok_or("Debug adapter has no stdout")?;
         if let Some(mut stderr) = child.stderr.take() {
@@ -361,7 +370,13 @@ impl DapClient {
                 }
             });
         }
-        Ok(Self::from_streams(stdout, stdin, Some(child)))
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let (mut client, events) = Self::from_streams(stdout, stdin, Some(child));
+        #[cfg(windows)]
+        {
+            client.job = job;
+        }
+        Ok((client, events))
     }
 
     /// Build a DAP client over arbitrary async streams (also used by unit tests).
@@ -473,6 +488,8 @@ impl DapClient {
             resumes,
             child: Arc::new(Mutex::new(child)),
             debuggee_pid,
+            #[cfg(windows)]
+            job: None,
         };
         (client, event_rx)
     }
@@ -696,7 +713,7 @@ impl DapClient {
             kill_process_tree(&mut child);
             if let Some(session) = session {
                 let _ = timeout(DAP_KILL_TIMEOUT, async {
-                    while kill_session(session) {
+                    while self.kill_session(session) {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
@@ -719,10 +736,27 @@ impl DapClient {
                 let session = child.id();
                 kill_process_tree(&mut child);
                 if let Some(session) = session {
-                    kill_session(session);
+                    self.kill_session(session);
                 }
             }
         }
+    }
+
+    /// Kill what is left of the session the adapter `leader` started, and return
+    /// whether there was anything. This reaches a debuggee that the adapter
+    /// hadn't reported yet, even one that `kill_process_tree` missed: on Linux
+    /// because it is in a process group of its own, and on Windows because its
+    /// parent had already exited or it started while the tree was being listed.
+    /// `leader` must not have been waited for, so that its ID can't belong to a
+    /// newer process.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn kill_session(&self, leader: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        return kill_linux_session(leader);
+        #[cfg(windows)]
+        return self.job.as_ref().is_some_and(Job::kill);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        return false;
     }
 }
 
@@ -744,13 +778,10 @@ fn parse_dap_response(message: &Value) -> Result<Value, String> {
     Err(detail.to_owned())
 }
 
-/// Kill what is left of the session the adapter `leader` started, and return
-/// whether there was anything. This reaches a debuggee in a process group of
-/// its own that the adapter hadn't reported yet. `leader` must not have been
-/// waited for, so that its ID can't belong to a newer process. Windows needs no
-/// equivalent: `taskkill /T` follows parent processes, not groups.
+/// Kill every process in the session `leader` started, and return whether there
+/// was any.
 #[cfg(target_os = "linux")]
-fn kill_session(leader: u32) -> bool {
+fn kill_linux_session(leader: u32) -> bool {
     let Ok(processes) = std::fs::read_dir("/proc") else {
         return false;
     };
@@ -781,11 +812,6 @@ fn kill_session(leader: u32) -> bool {
         }
     }
     found
-}
-
-#[cfg(not(target_os = "linux"))]
-fn kill_session(_leader: u32) -> bool {
-    false
 }
 
 fn kill_pid(pid: u32) {
@@ -1349,6 +1375,9 @@ struct ExternalStopSignature {
 pub(crate) struct DapSession {
     client: DapClient,
     source_path: String,
+    /// The saved script, if there is one. `source_path` is either the same file
+    /// or a temporary copy with its unsaved edits.
+    saved_path: Option<String>,
     format_script_frame_name: Option<fn(&str) -> String>,
     watch_reply: Option<ReplyWatcher>,
     continuation_paging: bool,
@@ -1385,6 +1414,7 @@ impl DapSession {
     pub(crate) async fn start(
         launch: DapAdapterLaunch,
         source_path: String,
+        saved_path: Option<String>,
         breakpoints: &BreakpointState,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(Self, Vec<Value>, mpsc::UnboundedReceiver<Value>), String> {
@@ -1402,6 +1432,7 @@ impl DapSession {
             stop,
         )
         .await?;
+        session.saved_path = saved_path;
         session.watch_reply = launch.watch_reply;
         session.continuation_paging = launch.continuation_paging;
         session.capture_runtime_type = launch.capture_runtime_type;
@@ -1513,6 +1544,7 @@ impl DapSession {
             Self {
                 client,
                 source_path,
+                saved_path: None,
                 format_script_frame_name,
                 watch_reply: None,
                 continuation_paging: false,
@@ -1614,7 +1646,14 @@ impl DapSession {
         };
         let all_frames = stack_body.as_ref().map_or_else(
             |_| Vec::new(),
-            |body| parse_stack_frames(body, &self.source_path, self.format_script_frame_name),
+            |body| {
+                parse_stack_frames(
+                    body,
+                    &self.source_path,
+                    self.saved_path.as_deref(),
+                    self.format_script_frame_name,
+                )
+            },
         );
         let script_frames: Vec<DebugStackFrame> = all_frames
             .iter()
@@ -2376,9 +2415,12 @@ impl DapSession {
     }
 }
 
+/// The frames of a `stackTrace` response. Those in `expected_source` are the
+/// script's, and are reported under `saved_path` if there is one.
 fn parse_stack_frames(
     stack_trace_body: &Value,
     expected_source: &str,
+    saved_path: Option<&str>,
     format_script_frame_name: Option<fn(&str) -> String>,
 ) -> Vec<DebugStackFrame> {
     let Some(frames) = stack_trace_body
@@ -2405,14 +2447,14 @@ fn parse_stack_frames(
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|value| *value > 0);
-            let source = frame
-                .pointer("/source/path")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let script = line.is_some()
-                && source
-                    .as_deref()
-                    .is_some_and(|path| paths_match(path, expected_source));
+            let source = frame.pointer("/source/path").and_then(Value::as_str);
+            let in_script = source.is_some_and(|path| paths_match(path, expected_source));
+            let script = line.is_some() && in_script;
+            let source = match saved_path {
+                Some(saved) if in_script => Some(saved),
+                _ => source,
+            }
+            .map(ToOwned::to_owned);
             let name = match (script, format_script_frame_name) {
                 (true, Some(formatter)) => formatter(raw_name),
                 _ => raw_name.to_owned(),
@@ -2441,6 +2483,60 @@ fn paths_match(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `taskkill /T` can't find a process whose parent has exited.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn killing_an_adapter_ends_processes_it_left_behind() {
+        let powershell = |script: String| {
+            ["-NoProfile", "-NonInteractive", "-Command", &script].map(String::from)
+        };
+        // An address no other process pings identifies this one.
+        let address = format!("127.77.{}.1", std::process::id() / 4 % 250);
+        let is_running = || {
+            let output = std::process::Command::new("powershell.exe")
+                .args(powershell(
+                    "(Get-CimInstance Win32_Process -Filter \"Name='ping.exe'\").CommandLine"
+                        .into(),
+                ))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            String::from_utf8_lossy(&output.stdout).contains(&address)
+        };
+        // `cmd` exits as soon as it has started `ping`.
+        let adapter = powershell(format!(
+            "cmd.exe /c 'start /b ping.exe -n 120 {address}'; Start-Sleep 600"
+        ));
+        let (client, _events) = DapClient::spawn(Path::new("powershell.exe"), &adapter).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !is_running() {
+            assert!(Instant::now() < deadline, "ping did not start");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        client.kill().await;
+        assert!(!is_running());
+    }
+
+    #[test]
+    fn reports_script_frames_under_the_saved_path() {
+        let body = json!({ "stackFrames": [
+            { "id": 1, "name": "f", "line": 2, "source": { "path": "/tmp/copy/script.py" } },
+            { "id": 2, "name": "g", "line": 3, "source": { "path": "/lib/other.py" } },
+        ]});
+        let sources = |saved| {
+            parse_stack_frames(&body, "/tmp/copy/script.py", saved, None)
+                .into_iter()
+                .map(|frame| (frame.source.unwrap(), frame.script))
+                .collect::<Vec<_>>()
+        };
+        let other = ("/lib/other.py".to_owned(), false);
+        assert_eq!(
+            sources(Some("/work/saved.py")),
+            [("/work/saved.py".into(), true), other.clone()]
+        );
+        assert_eq!(sources(None), [("/tmp/copy/script.py".into(), true), other]);
+    }
 
     #[test]
     fn matches_netcoredbg_condition_errors() {
@@ -3197,6 +3293,7 @@ mod tests {
         let session = DapSession {
             client,
             source_path: "/work/script.cs".into(),
+            saved_path: None,
             format_script_frame_name: None,
             watch_reply: None,
             continuation_paging: false,

@@ -67,6 +67,7 @@ struct Pause {
     source: Option<String>,
     reason: String,
     frames: Vec<DebugStackFrame>,
+    all_frames: Vec<DebugStackFrame>,
 }
 
 impl Pause {
@@ -142,7 +143,7 @@ impl Session {
                         source,
                         reason,
                         frames,
-                        ..
+                        all_frames,
                     } => {
                         return Some(Pause {
                             thread_id,
@@ -151,6 +152,7 @@ impl Session {
                             source,
                             reason,
                             frames,
+                            all_frames,
                         })
                     }
                     _ => {}
@@ -347,9 +349,37 @@ async fn python_debug_uses_the_editor_text_for_unsaved_and_edited_scripts() {
     let folder = tempfile::tempdir().unwrap();
     let path = save(folder.path(), "edited.py", "a = 1\nb = 5\n\n\n\ndump(b)\n");
     let mut edited = Session::start(&supervisor, "edited", source, Some(&path), &[4]);
-    edited.pause_at(4).await;
+    let pause = edited.pause_at(4).await;
+    // The temporary copy it runs from is never reported.
+    let saved = canonical(&path);
+    assert_eq!(pause.source.as_ref(), Some(&saved));
+    assert_eq!(pause.frames[0].source.as_ref(), Some(&saved));
+    assert_eq!(pause.all_frames[0].source.as_ref(), Some(&saved));
+    assert!(pause.frames[0].script && pause.all_frames[0].script);
     edited.resume().await;
     assert_eq!(edited.finish_ok().await.values(), [json!(2)]);
+
+    for (source, line, message) in [
+        ("def f():\n    raise ValueError('no')\nf()\n", 2, "no"),
+        ("a = 1\nb = = 2\n", 2, "invalid syntax (edited.py, line 2)"),
+    ] {
+        let failing = Session::start(&supervisor, "edited", source, Some(&path), &[]);
+        let (result, output) = failing.finish().await;
+        assert!(!result.ok);
+        let error = output
+            .dumps
+            .iter()
+            .find(|node| node["kind"] == "error")
+            .unwrap_or_else(|| panic!("no error in {:?}", output.dumps));
+        assert_eq!(error["message"], message);
+        let frames = error["traceback"].as_array().unwrap();
+        assert!(!frames.is_empty());
+        for frame in frames {
+            assert_eq!(frame["file"], saved);
+            assert_eq!(frame["script"], true);
+        }
+        assert_eq!(frames.last().unwrap()["line"], line);
+    }
     // Debugging must not save the file.
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -657,7 +687,7 @@ async fn python_debug_sees_the_same_environment_as_run() {
     }
     let source = concat!(
         "import os, sys\n",
-        "dump('\\n'.join(sorted(os.environ)))\n",
+        "dump('\\n'.join(f'{name}={os.environ[name]}' for name in sorted(os.environ)))\n",
         "dump(os.getcwd())\n",
         "dump(__file__)\n",
         "dump(__name__)\n",
@@ -668,6 +698,8 @@ async fn python_debug_sees_the_same_environment_as_run() {
         "dump(' '.join(sorted(k for k in globals() if 'codingpad' not in k)))\n",
         "import subprocess\n",
         "subprocess.run([sys.executable, '-c', 'print(\"child\")'], check=True)\n",
+        "names = ['DEBUGPY_RUNNING', 'PYDEVD_USE_FRAME_EVAL', 'PYTHONIOENCODING', 'PYTHONUNBUFFERED']\n",
+        "dump(' '.join(str(os.environ.get(name)) for name in names))\n",
     );
     let folder = tempfile::tempdir().unwrap();
     let path = save(folder.path(), "environment.py", source);
@@ -678,8 +710,47 @@ async fn python_debug_sees_the_same_environment_as_run() {
         .await;
     assert_eq!(debugged.values(), ran.values());
     assert_eq!(debugged.stdout, ran.stdout);
-    assert_eq!(debugged.stdout, "child\n");
+    assert_eq!(debugged.stdout.trim_end(), "child"); // Windows adds a CR.
+    if std::env::var_os(DEBUGPY_VARIABLES_SET).is_some() {
+        let values = DEBUGPY_VARIABLES.map(|(_, value)| value).join(" ");
+        assert_eq!(debugged.values().last().unwrap(), &json!(values));
+    }
     supervisor.shutdown().await;
+}
+
+const DEBUGPY_VARIABLES_SET: &str = "CODINGPAD_TEST_DEBUGPY_VARIABLES_SET";
+/// The variables debugpy sets for itself, with values it wouldn't choose.
+const DEBUGPY_VARIABLES: [(&str, &str); 4] = [
+    ("DEBUGPY_RUNNING", "true"),
+    ("PYDEVD_USE_FRAME_EVAL", "0"),
+    ("PYTHONIOENCODING", "ascii"),
+    ("PYTHONUNBUFFERED", "yes"),
+];
+
+/// The same again where the app was started with those variables already set.
+/// That takes another process, since every test here shares one environment.
+#[tokio::test]
+async fn python_debug_keeps_the_variables_debugpy_would_replace() {
+    if skip_without_debug_adapter("python_debug_keeps_the_variables_debugpy_would_replace") {
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "python_debug_sees_the_same_environment_as_run",
+            "--exact",
+            "--nocapture",
+        ])
+        .envs(DEBUGPY_VARIABLES)
+        .env(DEBUGPY_VARIABLES_SET, "1")
+        .kill_on_drop(true)
+        .output();
+    let output = timeout(WAIT * 2, output).await.expect("timed out").unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test]
@@ -1083,37 +1154,81 @@ async fn python_debug_shutdown_ends_active_and_retained_processes() {
         .await;
 }
 
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+/// The command lines of running processes that contain `text`.
+#[cfg(target_os = "linux")]
+async fn commands_containing(text: &str) -> Vec<String> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|process| std::fs::read(process.path().join("cmdline")).ok())
+        .map(|command| String::from_utf8_lossy(&command).replace('\0', " "))
+        .filter(|command| command.contains(text))
+        .collect()
+}
+
+#[cfg(windows)]
+async fn commands_containing(text: &str) -> Vec<String> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance Win32_Process).CommandLine",
+        ])
+        .output()
+        .await
+        .expect("Could not list processes");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|command| command.contains(text))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 /// Stop has to work at every point of the startup, including after debugpy has
 /// started the kernel but before it has reported the process.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn python_debug_stop_while_starting_leaves_no_processes() {
     if skip_without_debug_adapter("python_debug_stop_while_starting_leaves_no_processes") {
         return;
     }
-    // A path to debugpy that no other test uses identifies the processes.
-    let resources = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(resources.path().join("tools/debugpy")).unwrap();
-    let debugpy = resources.path().join("tools/debugpy/debugpy");
-    std::os::unix::fs::symlink(resolve_python_debug_adapter(None).unwrap(), &debugpy).unwrap();
-    let processes = || -> Vec<String> {
-        std::fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter_map(|process| std::fs::read(process.path().join("cmdline")).ok())
-            .map(|command| String::from_utf8_lossy(&command).replace('\0', " "))
-            .filter(|command| command.contains(debugpy.to_str().unwrap()))
-            .collect()
-    };
+    // A copy of debugpy that no other test uses identifies the processes.
+    let resources = tempfile::Builder::new()
+        .prefix("codingpad-starting-")
+        .tempdir()
+        .unwrap();
+    copy_folder(
+        &resolve_python_debug_adapter(None).unwrap(),
+        &resources.path().join("tools/debugpy/debugpy"),
+    );
+    let name = resources.path().file_name().unwrap().to_str().unwrap();
 
     let supervisor =
         Arc::new(Supervisor::default().with_resource_dir(Some(resources.path().into())));
+    let source = "import time\ntime.sleep(600)\n";
     let mut most = 0;
     for delay in (0..1200).step_by(50) {
-        let source = "import time\ntime.sleep(600)\n";
         let session = Session::start(&supervisor, "starting", source, None, &[]);
         tokio::time::sleep(Duration::from_millis(delay)).await;
-        most = most.max(processes().len());
+        if cfg!(target_os = "linux") {
+            // Listing processes takes too long on Windows to do it here.
+            most = most.max(commands_containing(name).await.len());
+        }
         let result = timeout(Duration::from_secs(3), async {
             supervisor.stop("starting").await;
             session.run.await.unwrap().unwrap()
@@ -1121,7 +1236,18 @@ async fn python_debug_stop_while_starting_leaves_no_processes() {
         .await
         .unwrap_or_else(|_| panic!("Stop after {delay} ms hung"));
         assert!(result.stopped, "after {delay} ms");
-        assert_eq!(processes(), Vec::<String>::new(), "after {delay} ms");
+        assert_eq!(
+            commands_containing(name).await,
+            Vec::<String>::new(),
+            "after {delay} ms"
+        );
+    }
+    if cfg!(windows) {
+        let session = Session::start(&supervisor, "starting", source, None, &[]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        most = commands_containing(name).await.len();
+        supervisor.stop("starting").await;
+        assert!(session.run.await.unwrap().unwrap().stopped);
     }
     // Adapter, launcher and kernel.
     assert_eq!(most, 3);

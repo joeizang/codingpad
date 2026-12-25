@@ -309,6 +309,7 @@ fn array_length(name: &str) -> Option<u32> {
 pub(super) fn without_msvc_names(name: &str) -> String {
     const WRAPPERS: &[&str] = &[
         "array$<",
+        "assoc$<",
         "dyn$<",
         "enum2$<",
         "ptr_const$<",
@@ -317,6 +318,7 @@ pub(super) fn without_msvc_names(name: &str) -> String {
         "ref_mut$<",
         "slice2$<",
         "tuple$<",
+        "unsafe$<",
     ];
     let starts_word = |start: usize| {
         !name[..start].ends_with(|character: char| character.is_alphanumeric() || character == '_')
@@ -359,6 +361,7 @@ pub(super) fn without_msvc_names(name: &str) -> String {
         .collect();
     let written = match wrapper {
         "array$<" => format!("[{}]", arguments.join("; ")),
+        "assoc$<" => arguments.join(" = "),
         "dyn$<" => format!("dyn {}", arguments.join(" + ")),
         "enum2$<" => arguments.join(", "),
         "ptr_const$<" => format!("*const {}", arguments.join(", ")),
@@ -366,6 +369,7 @@ pub(super) fn without_msvc_names(name: &str) -> String {
         "ref$<" => format!("&{}", arguments.join(", ")),
         "ref_mut$<" => format!("&mut {}", arguments.join(", ")),
         "slice2$<" => format!("[{}]", arguments.join(", ")),
+        "unsafe$<" => format!("unsafe {}", arguments.join(", ")),
         _ => {
             if arguments.len() == 1 && !arguments[0].is_empty() {
                 arguments.push(String::new());
@@ -613,6 +617,19 @@ mod tests {
                 "alloc::boxed::Box<dyn$<core::fmt::Debug>,alloc::alloc::Global>",
                 "Box<dyn Debug>",
             ),
+            (
+                "alloc::boxed::Box<dyn$<core::iter::traits::iterator::Iterator<assoc$<Item,u8> > >,alloc::alloc::Global>",
+                "Box<dyn Iterator<Item = u8>>",
+            ),
+            (
+                "alloc::boxed::Box<dyn$<core::iter::traits::iterator::Iterator<assoc$<Item,alloc::vec::Vec<enum2$<core::option::Option<char> >,alloc::alloc::Global> > >,core::marker::Send>,alloc::alloc::Global>",
+                "Box<dyn Iterator<Item = Vec<Option<char>>> + Send>",
+            ),
+            (
+                "ref$<dyn$<core::ops::function::Fn<tuple$<i32,u8>,assoc$<Output,bool> > > >",
+                "&dyn Fn<(i32, u8), Output = bool>",
+            ),
+            ("unsafe$<ref$<u8> >", "unsafe &u8"),
             ("enum2$<core::result::Result<u8,never$> >", "Result<u8, !>"),
             // Neither cut short nor a name that rustc gives.
             ("ref$<str$", "ref$<str"),

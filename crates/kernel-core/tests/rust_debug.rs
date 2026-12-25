@@ -606,21 +606,55 @@ async fn close_and_shutdown_end_every_process() {
     assert_exited(running).await;
 }
 
+/// Set in the process that `stop_ends_a_script_that_is_compiling_or_starting`
+/// runs itself in, to a value of its own. Everything started from there inherits
+/// it, which tells a process that outlives its parent from those of other tests.
+const ISOLATED: &str = "CODINGPAD_TEST_ISOLATED_RUN";
+
 #[tokio::test]
 async fn stop_ends_a_script_that_is_compiling_or_starting() {
-    if skip_without_debug_adapter("stop_ends_a_script_that_is_compiling_or_starting") {
+    const NAME: &str = "stop_ends_a_script_that_is_compiling_or_starting";
+    if skip_without_debug_adapter(NAME) {
         return;
     }
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(ISOLATED, format!("{NAME}-{}", std::process::id()))
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("waits.rs");
     let path = path.to_str();
     let source = "loop { std::thread::sleep(std::time::Duration::from_millis(10)); }\n";
     let supervisor = Arc::new(Supervisor::default());
-    // Nothing is built yet, so this one is compiling the runtime crate.
-    let mut script = Debugged::start_at(&supervisor, source, path, &[]);
+    // The compiler works on this for far longer than the check afterwards waits,
+    // so Cargo and the compiler can't be gone just because they finished.
+    let slow = concat!(
+        "#![allow(long_running_const_eval)]\n",
+        "const SLOW: u64 = { let mut n = 0; while n < 2_000_000_000 { n += 1; } n };\n",
+        "println!(\"{SLOW}\");\n",
+    );
+    let mut script = Debugged::start_at(&supervisor, slow, path, &[]);
+    #[cfg(target_os = "linux")]
+    until_started(&[("cargo", ""), ("rustc", "--crate-name codingpad_")]).await;
+    #[cfg(not(target_os = "linux"))]
     tokio::time::sleep(Duration::from_millis(300)).await;
     stop(&supervisor, &mut script).await;
     assert!(!script.reached_the_debugger());
+    #[cfg(target_os = "linux")]
+    assert_nothing_left("compiling").await;
 
     // Then stop at ever later points between building and running.
     let mut script = Debugged::start_at(&supervisor, source, path, &[]);
@@ -628,22 +662,78 @@ async fn stop_ends_a_script_that_is_compiling_or_starting() {
         .until(|event| matches!(event, DebugEvent::Dap { .. }).then_some(()))
         .await;
     #[cfg(target_os = "linux")]
-    assert_eq!(processes_in(directory.path()), 1);
+    until_started(&[("codelldb", ""), ("lldb-server", ""), ("codingpad-", "")]).await;
     stop(&supervisor, &mut script).await;
+    #[cfg(target_os = "linux")]
+    assert_nothing_left("running").await;
     for delay in (0..1800).step_by(150) {
         let mut script = Debugged::start_at(&supervisor, source, path, &[]);
         tokio::time::sleep(Duration::from_millis(delay)).await;
         stop(&supervisor, &mut script).await;
         #[cfg(target_os = "linux")]
-        timeout(Duration::from_secs(1), async {
-            while processes_in(directory.path()) > 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the script survived Stop after {delay} ms"));
+        assert_nothing_left(&format!("starting for {delay} ms")).await;
     }
     supervisor.shutdown().await;
+}
+
+/// Wait until each of these is running, given the start of its name and part of
+/// its arguments. The script and its crate are called `codingpad` and a hash.
+#[cfg(target_os = "linux")]
+async fn until_started(wanted: &[(&str, &str)]) {
+    timeout(WAIT, async {
+        loop {
+            let running = isolated_processes();
+            if wanted.iter().all(|(name, arguments)| {
+                running
+                    .iter()
+                    .any(|process| process.0.starts_with(name) && process.1.contains(arguments))
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{wanted:?} not all in {:#?}", isolated_processes()));
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_nothing_left(stopped_while: &str) {
+    timeout(Duration::from_secs(1), async {
+        while !isolated_processes().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let left = isolated_processes();
+        panic!("survived Stop while {stopped_while}: {left:#?}")
+    });
+}
+
+/// The name and arguments of every other process of this isolated run: the adapter,
+/// its server, the script, Cargo and compilers, whoever their parent is now.
+/// One that has exited but still has to be reaped has no environment.
+#[cfg(target_os = "linux")]
+fn isolated_processes() -> Vec<(String, String)> {
+    let marker = format!("{ISOLATED}={}", std::env::var(ISOLATED).unwrap());
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let environment = std::fs::read(entry.path().join("environ")).ok()?;
+            let marked = environment
+                .split(|&byte| byte == 0)
+                .any(|variable| variable == marker.as_bytes());
+            let name = std::fs::read_to_string(entry.path().join("comm")).ok()?;
+            let arguments = std::fs::read(entry.path().join("cmdline")).ok()?;
+            (marked && pid != std::process::id()).then(|| {
+                let arguments = String::from_utf8_lossy(&arguments).replace('\0', " ");
+                (name.trim().to_owned(), arguments)
+            })
+        })
+        .collect()
 }
 
 async fn stop(supervisor: &Supervisor, script: &mut Debugged) {
@@ -655,18 +745,6 @@ async fn stop(supervisor: &Supervisor, script: &mut Debugged) {
     .expect("Stop took too long");
     assert!(result.stopped && !result.ok && !result.cache_cleared);
     assert_eq!(script.reports("run_finished")[0]["ok"], false);
-}
-
-/// The debugged processes that run in this directory, as saved scripts do.
-#[cfg(target_os = "linux")]
-fn processes_in(directory: &std::path::Path) -> usize {
-    let directory = std::fs::canonicalize(directory).unwrap();
-    std::fs::read_dir("/proc")
-        .unwrap()
-        .flatten()
-        .filter_map(|entry| std::fs::read_link(entry.path().join("cwd")).ok())
-        .filter(|cwd| *cwd == directory)
-        .count()
 }
 
 #[tokio::test]

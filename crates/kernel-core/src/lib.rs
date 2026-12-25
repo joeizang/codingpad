@@ -379,6 +379,8 @@ const PYTHON_EXECUTABLE_PROBE: &str =
 const KERNEL: &str = include_str!("../../../kernels/python/kernel.py");
 pub(crate) const RUNTIME: &str = include_str!("../../../runtimes/python/codingpad/__init__.py");
 
+const PYTHON_DEBUG_RUNTIME: &str = include_str!("../../../runtimes/python/codingpad/_debug.py");
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
@@ -2457,6 +2459,8 @@ impl PythonLaunch {
         let runtime = files.path().join("runtime/codingpad");
         std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
         std::fs::write(runtime.join("__init__.py"), RUNTIME).map_err(|e| e.to_string())?;
+        std::fs::write(runtime.join("_debug.py"), PYTHON_DEBUG_RUNTIME)
+            .map_err(|e| e.to_string())?;
         let kernel = files.path().join("kernel.py");
         std::fs::write(&kernel, KERNEL).map_err(|e| e.to_string())?;
         Ok(Self {

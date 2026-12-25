@@ -62,6 +62,7 @@ if _debug_channel is None:
 else:
     _protocol_out = _debug_channel.makefile("w", encoding="utf-8", newline="\n")
     _protocol_in = _debug_channel.makefile("r", encoding="utf-8", newline="\n")
+    from codingpad import _debug  # noqa: E402
 _KERNEL_FILE = os.path.realpath(__file__)
 _MAX_MESSAGE = 10000
 
@@ -133,7 +134,13 @@ def send(message):
         _protocol_out.flush()
 
 
+# "evaluate" while the debugger's Evaluate box runs code, to label its output.
+_output_origin = None
+
+
 def notify(method, params):
+    if _output_origin is not None and method in {"stream", "dump"}:
+        params = {**params, "origin": _output_origin}
     send({"method": method, "params": params})
 
 
@@ -485,6 +492,8 @@ def check_cancelled(event):
 
 
 def handle_interrupt(signum, frame):
+    if _debug_channel is not None:
+        _evaluation_deadline.check()
     with _cancel_gate:
         event = _executing_cancel
         if event is None or not event.is_set():
@@ -496,6 +505,10 @@ def handle_interrupt(signum, frame):
                 check_cancelled(event)
                 return
             frame = frame.f_back
+
+
+if _debug_channel is not None:
+    _evaluation_deadline = _debug.Deadline(IOThread, handle_interrupt)
 
 
 @contextlib.contextmanager
@@ -554,6 +567,19 @@ def insert_cancel_check(tree, scope, cancelled):
     ast.fix_missing_locations(tree)
 
 
+@contextlib.contextmanager
+def evaluation_output(drain):
+    """Label what is written in this block as coming from the Evaluate box."""
+    global _output_origin
+    drain()  # What the script wrote before stays its own.
+    _output_origin = "evaluate"
+    try:
+        yield
+    finally:
+        drain()
+        _output_origin = None
+
+
 def run(request):
     run_id = request["id"]
     source = request["params"]["source"]
@@ -596,6 +622,7 @@ def run(request):
     previous_input = sys.stdin
     sys.stdin = NoInput()
     ok = False
+    debugging = True
     try:
         with (
             capture_native(run_id) as (drain, ordered_write),
@@ -614,6 +641,18 @@ def run(request):
                     "dump_update",
                     {"runId": run_id, "nodeId": node_id, "node": node},
                 )
+
+            def report_condition(breakpoint, message):
+                with _write_lock:
+                    if debugging:
+                        notify(
+                            "breakpoint_error",
+                            {
+                                "runId": run_id,
+                                "breakpoint": breakpoint,
+                                "message": message,
+                            },
+                        )
 
             secrets = request["params"].get("secrets") or {}
             errors = request["params"].get("secret_errors") or {}
@@ -678,6 +717,13 @@ def run(request):
                     # Stop ends a debug run's process, so it needs no check,
                     # which stepping would otherwise visit.
                     insert_cancel_check(tree, scope, cancelled)
+                else:
+                    scope[_debug.NAME] = _debug.Inspector(
+                        scope,
+                        _evaluation_deadline,
+                        lambda: evaluation_output(drain),
+                        report_condition,
+                    )
                 code = compile(tree, filename, "exec")
                 with script_cancellation(cancelled, filename):
                     exec(code, scope)
@@ -691,6 +737,8 @@ def run(request):
         codingpad._end()
         sys.stdin = previous_input
         sys.modules["__main__"] = previous_main
+        with _write_lock:
+            debugging = False  # A thread the script left may still hit a condition.
     notify("run_finished", {"runId": run_id, "ok": ok})
     send({"id": run_id, "result": {"ok": ok}})
 

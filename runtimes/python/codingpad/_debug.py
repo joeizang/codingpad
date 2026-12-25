@@ -1,0 +1,585 @@
+"""The debugger's view of a paused script. Loaded by debug runs only.
+
+The supervisor calls `Inspector.call` through a DAP `evaluate` request, which
+debugpy runs on the paused thread. debugpy's own variables request isn't used:
+it calls `__repr__` and property getters, stops at 500 items and can't page.
+Here, Variables and hover run none of the script's code. Only Evaluate and
+breakpoint conditions do.
+"""
+
+import ast
+import base64
+import collections
+import ctypes
+import enum
+import inspect
+import json
+import signal
+import sys
+import threading
+import types
+import weakref
+from itertools import count, islice
+
+import codingpad
+
+NAME = "__codingpad_debug__"
+
+# How long an evaluation may run. The supervisor waits longer than this before
+# it gives up on the session.
+_LIMIT = 5
+_MAX_TEXT = 1000
+_NO_VALUE = "(no value)"
+_TIMED_OUT = (
+    "The evaluation took too long and was stopped. If it waits for another "
+    "thread, that can't run while the debugger is paused."
+)
+_MISSING = object()
+
+_DEBUGGER_PREFIXES = ("__codingpad_", "__pydevd", "_pydev")
+# Names that Python itself puts in a namespace.
+_PYTHON_NAMES = frozenset(
+    "__annotate__ __annotate_func__ __annotations__ __builtins__ __class__ "
+    "__classdict__ __conditional_annotations__ __doc__ __firstlineno__ "
+    "__module__ __qualname__ __static_attributes__ __type_params__".split()
+)
+
+_SEQUENCES = (list, tuple, set, frozenset, collections.deque)
+_FUNCTIONS = (types.FunctionType, types.BuiltinFunctionType)
+# Types to show by their repr, which runs no script code.
+_PLAIN_TYPES = (complex, range, memoryview)
+_PLAIN_MODULES = frozenset(
+    "datetime decimal fractions ipaddress pathlib re uuid zoneinfo".split()
+)
+
+
+class EvaluationTimeout(BaseException):
+    """Raised inside an evaluation to stop it."""
+
+
+class _Unavailable(Exception):
+    """A failure to explain to the user as it is."""
+
+
+def _interrupt_main():
+    """Send SIGINT to the main thread, so that it also ends a `time.sleep`."""
+    if sys.platform == "win32":
+        signal.raise_signal(signal.SIGINT)  # `interrupt_main` wouldn't wake it.
+    else:
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+
+class Deadline:
+    """Runs work on the paused thread and interrupts it after `_LIMIT` seconds."""
+
+    def __init__(self, thread_type, handler):
+        self._thread_type = thread_type
+        self._handler = handler
+        self._gate = threading.Lock()
+        self._expired = False
+
+    def check(self):
+        """Called by the kernel's SIGINT handler, on the main thread."""
+        if self._expired:
+            self._expired = False
+            raise EvaluationTimeout
+
+    def run(self, work):
+        thread = threading.get_ident()
+        done = threading.Event()
+
+        def interrupt():
+            # Only a signal ends a blocking call, and only on the main thread.
+            if (
+                thread == threading.main_thread().ident
+                and signal.getsignal(signal.SIGINT) is self._handler
+            ):
+                self._expired = True
+                _interrupt_main()
+            else:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(thread), ctypes.py_object(EvaluationTimeout)
+                )
+
+        def watch():
+            wait = _LIMIT
+            while not done.wait(wait):
+                with self._gate:
+                    if not done.is_set():
+                        interrupt()
+                wait = 1  # Script code can catch the exception and carry on.
+
+        self._thread_type(target=watch, daemon=True).start()
+        try:
+            return work()
+        finally:
+            finished = False
+            while not finished:
+                try:
+                    with self._gate:
+                        self._expired = False
+                        done.set()
+                    # Python raises one that is still pending no later than when
+                    # a loop repeats. Withdrawing it instead hangs Python 3.11.
+                    for _ in range(3):
+                        pass
+                    finished = True
+                except EvaluationTimeout:
+                    pass
+
+
+class _Reply(str):
+    """An answer to the supervisor. debugpy keeps what an evaluation returned
+    until the script resumes, and with it the values the answer refers to."""
+
+    __slots__ = ("pause",)
+
+
+class _Pause:
+    """What the replies during one pause refer to. Lives as long as they do, so
+    they keep none of a script's values alive while it runs. Before Python 3.13 a
+    function's frame may: Python stores the `f_locals` it returned in the frame."""
+
+    _numbers = count(1)
+
+    def __init__(self):
+        self.containers = []
+        self.references = {}
+        # Its own registry, so handles from another pause or the run don't match.
+        self.registry = codingpad._Registry()
+        self.registry.reset(f"debug{next(self._numbers)}")
+
+    def refer(self, container):
+        reference = self.references.get(id(container))
+        if reference is None:
+            self.containers.append(container)
+            reference = self.references[id(container)] = len(self.containers)
+        return reference
+
+    def container(self, reference):
+        if not 0 < reference <= len(self.containers):
+            raise _Unavailable("Variables are not available for this pause.")
+        return self.containers[reference - 1]
+
+    def dump(self, build, *arguments):
+        """Build a dump node whose handles belong to this pause."""
+        run = codingpad._registry
+        codingpad._registry = self.registry
+        try:
+            return build(*arguments)
+        finally:
+            codingpad._registry = run
+
+
+class _Scope:
+    """The names of one of a frame's scopes, as they were when it was read."""
+
+    def __init__(self, variables):
+        self.variables = variables
+
+
+class Inspector:
+    """Answers the supervisor about the paused script. `scope` holds the
+    script's globals before it runs, `labelled` marks output as Evaluate's, and
+    `report` sends the supervisor a failed breakpoint condition."""
+
+    __slots__ = ("_initial", "_deadline", "_labelled", "_report", "_pause", "_conditions")
+
+    def __init__(self, scope, deadline, labelled, report):
+        self._initial = dict(scope)
+        self._deadline = deadline
+        self._labelled = labelled
+        self._report = report
+        self._pause = lambda: None
+        self._conditions = {}
+
+    def __repr__(self):
+        return "<CodingPad debugger>"
+
+    def call(self, payload):
+        """Run one of the methods below: base64 JSON in, base64 JSON out."""
+        pause = self._pause()
+        if pause is None:
+            pause = _Pause()
+            self._pause = weakref.ref(pause)
+        try:
+            method, *arguments = json.loads(base64.b64decode(payload))
+            reply = {"result": self._METHODS[method](self, pause, *arguments)}
+        except EvaluationTimeout:
+            reply = {"error": _TIMED_OUT}
+        except _Unavailable as error:
+            reply = {"error": str(error)}
+        except BaseException as error:
+            reply = {"error": _message(error)}
+        text = json.dumps(reply, ensure_ascii=False).encode("utf-8", "replace")
+        result = _Reply(base64.b64encode(text).decode("ascii"))
+        result.pause = pause
+        return result
+
+    # Variables and hover. None of these may run the script's code.
+
+    def _scopes(self, pause, frame_id):
+        frame = _find_frame(frame_id)
+        scopes = [("Locals", self._variables(frame.f_locals, frame), False)]
+        if frame.f_locals is not frame.f_globals:
+            # Collapsed at first.
+            scopes.append(("Globals", self._variables(frame.f_globals, frame), True))
+        return [
+            {
+                "name": name,
+                "expensive": expensive,
+                "variablesReference": pause.refer(_Scope(variables)),
+                "namedVariables": len(variables),
+            }
+            for name, variables, expensive in scopes
+        ]
+
+    def _children(self, pause, reference, start, size):
+        container = pause.container(reference)
+        return [
+            {"name": name, **_describe(pause, value)}
+            for name, value in _items(container, start, start + size)
+        ]
+
+    def _hover(self, pause, frame_id, name):
+        frame = _find_frame(frame_id)
+        # A local without a value yet still hides a global of that name.
+        namespace = frame.f_locals
+        if name not in namespace and name not in _local_names(frame):
+            namespace = frame.f_globals
+        value = namespace.get(name, _MISSING)
+        if value is _MISSING or not self._is_shown(name, value, namespace, frame):
+            return None
+        return _describe(pause, value)
+
+    def _variables(self, namespace, frame):
+        return [
+            (name, value)
+            for name, value in list(namespace.items())
+            if self._is_shown(name, value, namespace, frame)
+        ]
+
+    def _is_shown(self, name, value, namespace, frame):
+        # Python and debugpy also store values under names no script can use.
+        if (
+            not isinstance(name, str)
+            or not name.isidentifier()
+            or name in _PYTHON_NAMES
+            or name.startswith(_DEBUGGER_PREFIXES)
+        ):
+            return False
+        if namespace is not frame.f_globals:
+            return True
+        if self._initial.get(name, _MISSING) is value:
+            return False  # `dump`, `db` and so on, unless the script replaced it.
+        # The script's imports, functions and classes aren't its data.
+        kind = type(value)
+        if issubclass(kind, type):
+            return type.__getattribute__(value, "__name__") != name
+        if kind in _FUNCTIONS:
+            return value.__name__ != name
+        return kind is not types.ModuleType and kind.__module__ != "__future__"
+
+    # Evaluate.
+
+    def _evaluate(self, pause, frame_id, text):
+        frame = _find_frame(frame_id)
+
+        def work():
+            try:
+                code = compile(text, "<evaluate>", "eval", dont_inherit=True)
+            except SyntaxError:
+                _run(_compile_statement(text, frame), frame)
+                return {"message": _NO_VALUE}
+            return {"node": pause.dump(codingpad._tree, _run(code, frame))}
+
+        return self._limited(work)
+
+    def _expand(self, pause, handle, cursor, size):
+        def work():
+            try:
+                return {"node": pause.dump(codingpad._expand, handle, cursor, size)}
+            except KeyError:
+                if handle in pause.registry.values:
+                    raise  # The script's own.
+                raise _Unavailable(
+                    "That result is no longer available. Evaluate the expression again."
+                ) from None
+
+        return self._limited(work)
+
+    def _limited(self, work):
+        def described():
+            try:
+                return work()
+            except (EvaluationTimeout, _Unavailable):
+                raise
+            except BaseException as error:
+                # Describing it runs code too.
+                raise _Unavailable(_message(error)) from None
+
+        with self._labelled():
+            return self._deadline.run(described)
+
+    _METHODS = {
+        "scopes": _scopes,
+        "variables": _children,
+        "hover": _hover,
+        "evaluate": _evaluate,
+        "expand": _expand,
+    }
+
+    # Breakpoint conditions.
+
+    def stops(self, payload):
+        """Whether to stop at a line, given its breakpoints. debugpy calls this
+        as the condition, and would itself stop at a condition that fails."""
+        caller = sys._getframe(1)
+        breakpoints = self._conditions.get(payload)
+        if breakpoints is None:
+            decoded = json.loads(base64.b64decode(payload))
+            breakpoints = [[item, None] for item in decoded["breakpoints"]]
+            self._conditions[payload] = breakpoints
+        stop = False
+        for entry in list(breakpoints):
+            breakpoint, code = entry
+            condition = (breakpoint.get("condition") or "").strip()
+            if not condition:
+                stop = True
+                continue
+            try:
+                if code is None:
+                    code = entry[1] = compile(
+                        condition, "<condition>", "eval", dont_inherit=True
+                    )
+                names = caller.f_globals
+                if caller.f_locals is not names:
+                    names = {**names, **caller.f_locals}
+                if eval(code, names):
+                    stop = True
+            except BaseException as error:
+                # Report it once. The supervisor then removes the breakpoint.
+                if entry in breakpoints:
+                    breakpoints.remove(entry)
+                self._report(breakpoint, _message(error))
+        return stop
+
+
+def _message(error):
+    name = type(error).__name__
+    try:
+        # A SyntaxError's text also names the file, which isn't the script.
+        text = error.msg if isinstance(error, SyntaxError) else str(error)
+    except Exception:
+        text = "<exception str() failed>"
+    return f"{name}: {text}"[: codingpad._MAX_STRING] if text else name
+
+
+def _find_frame(frame_id):
+    """The frame that debugpy calls `frame_id`. This runs on the paused thread,
+    so the script's frames are among its callers."""
+    # debugpy numbers the objects it mentions, and has no public way back.
+    schema = sys.modules["_pydevd_bundle._debug_adapter.pydevd_base_schema"].BaseSchema
+    identity = schema._translate_id_from_dap(frame_id)
+    frame = sys._getframe(1)
+    while frame is not None:
+        if id(frame) == identity:
+            return frame
+        frame = frame.f_back
+    raise _Unavailable("CodingPad can't read this frame.")
+
+
+def _local_names(frame):
+    code = frame.f_code
+    return {*code.co_varnames, *code.co_cellvars, *code.co_freevars}
+
+
+def _compile_statement(text, frame):
+    tree = ast.parse(text, "<evaluate>")
+    if frame.f_locals is not frame.f_globals and any(
+        isinstance(target, ast.Name)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Delete)
+        for target in node.targets
+    ):
+        raise _Unavailable("Deleting a variable isn't supported in this frame.")
+    return compile(tree, "<evaluate>", "exec", dont_inherit=True)
+
+
+def _run(code, frame):
+    """Run `code` as if it were in `frame`, keeping its assignments."""
+    if frame.f_locals is frame.f_globals:
+        return eval(code, frame.f_globals)
+    # Nested functions and comprehensions only see globals, so one namespace has
+    # to hold the frame's locals too. Copy what the code assigned back from it.
+    before = {**frame.f_globals, **frame.f_locals}
+    names = dict(before)
+    try:
+        return eval(code, names)
+    finally:
+        assigned = {
+            name: value
+            for name, value in names.items()
+            if before.get(name, _MISSING) is not value
+        }
+        if assigned:
+            _assign(frame, assigned)
+
+
+def _assign(frame, assigned):
+    local_names = _local_names(frame)
+    # Read again: the code may have changed locals through a closure.
+    namespace = frame.f_locals
+    for name, value in assigned.items():
+        is_global = (
+            name in frame.f_globals and name not in namespace and name not in local_names
+        )
+        (frame.f_globals if is_global else namespace)[name] = value
+    if sys.version_info < (3, 13) and frame.f_code.co_flags & inspect.CO_OPTIMIZED:
+        # `f_locals` is only a copy there.
+        ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
+
+
+# Reading values without running the script's code. `len(value)`, `vars(value)`
+# or `isinstance(value, …)` could each call something the script defines, so use
+# the built-in type's own methods, on the value's real type.
+
+
+def _builtin_base(kind, bases):
+    return next((base for base in bases if issubclass(kind, base)), None)
+
+
+def _describe(pause, value):
+    """A value's type, text and children, as a DAP variable. A string's text is
+    a JSON string, with its `length` if it had to be cut."""
+    kind = type(value)
+    row = {"type": kind.__name__, "variablesReference": 0}
+    if issubclass(kind, str):
+        text = str.__str__(value)
+        if len(text) > codingpad._MAX_STRING:
+            row["length"] = len(text)
+        row["value"] = json.dumps(text[: codingpad._MAX_STRING], ensure_ascii=False)
+        return row
+    try:
+        row["value"] = _plain_text(value, kind)
+    except Exception:
+        row["value"] = f"{kind.__name__} object"
+    if row["value"] is not None:
+        return row
+    size = _size(value, kind)
+    noun = "items" if _builtin_base(kind, _SEQUENCES) else "fields"
+    row["value"] = f"{kind.__name__} ({size} {noun})"
+    if size:
+        row["variablesReference"] = pause.refer(value)
+        row["indexedVariables" if noun == "items" else "namedVariables"] = size
+    return row
+
+
+def _plain_text(value, kind):
+    """The text for a value with nothing to expand, or None."""
+    if value is None:
+        return "None"
+    if issubclass(type(kind), enum.EnumMeta):
+        name = _attributes(value, kind).get("_name_")
+        if type(name) is str:
+            return f"{kind.__name__}.{name}"
+    if kind is bool:
+        return bool.__repr__(value)
+    if issubclass(kind, int):
+        try:
+            return _cut(int.__repr__(value))
+        except ValueError:  # Python limits how many digits it converts.
+            return f"<int with {int.bit_length(value)} bits>"
+    if issubclass(kind, float):
+        return float.__repr__(value)
+    base = _builtin_base(kind, (bytes, bytearray))
+    if base is not None:
+        shown = base.__repr__(base.__getitem__(value, slice(_MAX_TEXT)))
+        return _cut(shown) if base.__len__(value) <= _MAX_TEXT else f"{shown[:_MAX_TEXT]}…"
+    package = kind.__module__.partition(".")[0]
+    if kind in _PLAIN_TYPES or package in _PLAIN_MODULES:
+        return _cut(repr(value))
+    if package == "numpy" and not value.dtype.hasobject:
+        return _cut(repr(value))
+    if kind in _FUNCTIONS:
+        return f"function {value.__name__}"
+    if issubclass(kind, type):
+        return f"class {type.__getattribute__(value, '__name__')}"
+    if kind is types.ModuleType:
+        return "module"
+    if _size(value, kind) == 0 and _builtin_base(kind, (*_SEQUENCES, dict)) is None:
+        return f"{kind.__name__} object"
+    return None
+
+
+def _cut(text):
+    return text if len(text) <= _MAX_TEXT else f"{text[:_MAX_TEXT]}…"
+
+
+def _size(value, kind):
+    base = _builtin_base(kind, (*_SEQUENCES, dict))
+    return base.__len__(value) if base else len(_attributes(value, kind))
+
+
+def _items(container, start, stop):
+    """The (name, value) pairs from `start` up to `stop` of a container."""
+    if type(container) is _Scope:
+        return container.variables[start:stop]
+    kind = type(container)
+    if issubclass(kind, dict):
+        pairs = islice(dict.items(container), start, stop)
+        return [(_key_text(key), value) for key, value in pairs]
+    base = _builtin_base(kind, _SEQUENCES)
+    if base is None:
+        return list(_attributes(container, kind).items())[start:stop]
+    fields = kind.__dict__.get("_fields") if base is tuple else None
+    named = type(fields) is tuple and len(fields) == tuple.__len__(container)
+    return [
+        (str(fields[index]) if named else f"[{index}]", value)
+        for index, value in enumerate(
+            islice(base.__iter__(container), start, stop), start
+        )
+    ]
+
+
+def _key_text(key):
+    kind = type(key)
+    if issubclass(kind, str):
+        return _cut(str.__repr__(key))
+    if kind is tuple:
+        items = ", ".join(_key_text(item) for item in key[:10])
+        return _cut(f"({items}, …)" if len(key) > 10 else f"({items})")
+    try:
+        text = _plain_text(key, kind)
+    except Exception:
+        text = None
+    return text or f"{kind.__name__} object"
+
+
+def _attributes(value, kind):
+    """An object's own attributes: its slots and `__dict__`, not properties."""
+    found = {}
+    if issubclass(kind, BaseException):
+        found["args"] = BaseException.args.__get__(value)
+    dictionary = _MISSING
+    for owner in kind.__mro__:
+        own = owner.__dict__
+        if "__slots__" in own:
+            for name, member in own.items():
+                if type(member) is types.MemberDescriptorType:
+                    try:
+                        found.setdefault(name, member.__get__(value))
+                    except AttributeError:
+                        pass  # Not assigned yet.
+        if dictionary is _MISSING and "__dict__" in own:
+            dictionary = own["__dict__"]
+    if type(dictionary) in (types.GetSetDescriptorType, types.MemberDescriptorType):
+        dictionary = dictionary.__get__(value)
+        if isinstance(dictionary, dict):
+            found.update(dict.items(dictionary))
+    # SQLAlchemy's bookkeeping is hidden in dumps too.
+    return {
+        name: item
+        for name, item in found.items()
+        if type(name) is str and not name.startswith("_sa_")
+    }

@@ -293,7 +293,10 @@ STRINGS = re.compile(
     r"|std::ffi::os_str::OsString|alloc::boxed::Box<(str|str\$), ?.*>)$"
 )
 MAPS = re.compile(r"(std::collections::hash::map::HashMap|(alloc::.*::)BTreeMap)<")
-SHARED = re.compile(r"alloc::(rc::Rc|sync::Arc)<")
+# Since Rust 1.101 these are in alloc::rcs.
+SHARED = re.compile(r"alloc::(rc::Rc|sync::Arc|rcs::rc::Rc|rcs::arc::Arc)<")
+# The crate generated for a script is codingpad_<hash>.
+SCRIPT_CRATE = re.compile(r"codingpad_[0-9a-f]{24}::")
 OPTIONS = re.compile(r"(enum2\$<)?core::(option::Option|result::Result)<")
 
 
@@ -429,11 +432,14 @@ def variable(path):
     while len(path) > 1 and path[0] in ("crate", "self", "super"):
         path = path[1:]
     static = "::".join(path)
-    # Only the script's own: the crate generated for it is codingpad_<hash>.
+    # In Windows debug information LLDB finds them by the last part of their name.
+    query = path[-1] if sys.platform == "win32" else static
+    # Only the script's own.
     statics = [
         value
-        for value in Context.target.FindGlobalVariables(static, 100)
-        if value.GetName().startswith("codingpad_") and value.GetName().endswith("::" + static)
+        for value in Context.target.FindGlobalVariables(query, 1_000)
+        if SCRIPT_CRATE.match(value.GetName().removeprefix("::"))
+        and value.GetName().endswith("::" + static)
     ]
     if statics:
         return checked(min(statics, key=lambda value: len(value.GetName())))
@@ -566,8 +572,11 @@ def string_layout(value):
     if vec.IsValid():
         length = vec.GetChildMemberWithName("len")
         pointer = vec.GetChildMemberWithName("buf")
-        for name in ("inner", "ptr", "pointer", "pointer"):
+        for name in ("inner", "ptr", "pointer"):
             pointer = pointer.GetChildMemberWithName(name)
+        # Before Rust 1.101 a `Unique` held the `NonNull` that has the pointer.
+        if pointer.IsValid() and not pointer.GetType().IsPointerType():
+            pointer = pointer.GetChildMemberWithName("pointer")
     else:
         pointer = raw.GetChildMemberWithName("data_ptr")
         length = raw.GetChildMemberWithName("length")
@@ -1177,6 +1186,11 @@ def hash_summary(value, _):
     return f"size={HashTable(value).length}"
 
 
+def slice_summary(value, _):
+    length = value.GetNonSyntheticValue().GetChildMemberWithName("length")
+    return f"size={length.GetValueAsUnsigned()}"
+
+
 # Chars and floats.
 
 CHAR_ESCAPES = {character: "\\" + name for name, character in ESCAPES.items() if name != '"'}
@@ -1205,7 +1219,25 @@ def float_summary(value, _):
     return "NaN" if math.isnan(number) else repr(number).replace("e+", "e")
 
 
+def unset_variable(name):
+    """Leave a variable out of the environment the script is about to start with.
+    CodeLLDB doesn't apply LLDB's `target.unset-env-vars` to it."""
+    target = lldb.debugger.GetSelectedTarget()
+    info = target.GetLaunchInfo()
+    environment = info.GetEnvironment()
+    environment.Unset(name)
+    info.SetEnvironment(environment, False)
+    target.SetLaunchInfo(info)
+
+
 def __lldb_init_module(debugger, _):
+    # As CodeLLDB sets it, but with the methods of enums on Windows, such as
+    # `enum2$<core::option::Option<i32> >::unwrap`.
+    lldb.SBDebugger.SetInternalVariable(
+        "target.process.thread.step-avoid-regexp",
+        r"^(<|enum2\$<)?(std|core|alloc)::",
+        debugger.GetInstanceName(),
+    )
     names = r'"^alloc::([a-z_]+::)+BTree(Map|Set)<.+>$"'
     hashes = r'"^std::collections::hash::(map::HashMap|set::HashSet)<.+>$"'
     module = __name__
@@ -1215,6 +1247,12 @@ def __lldb_init_module(debugger, _):
         f"type summary add -F {module}.char_summary -w CodingPad char32_t",
         f"type summary add -F {module}.float_summary -w CodingPad float double",
     ]
+    # The toolchain lists the items of these, and gives only the length of others.
+    slices = (
+        r'"^((ref|ref_mut|ptr_const|ptr_mut)\$<slice2\$<.+> >'
+        r'|alloc::boxed::Box<slice2\$<.+>,.*>)$"'
+    )
+    commands.append(f"type summary add -e -F {module}.slice_summary -x {slices} -w CodingPad")
     if TYPED_ENTRIES:
         commands += [
             f"type synthetic add -l {module}.HashEntries -x {hashes} -w CodingPad",

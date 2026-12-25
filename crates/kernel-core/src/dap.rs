@@ -44,6 +44,9 @@ const CORDBG_E_BAD_THREAD_STATE: &str = "0x8013132d";
 /// How long a resume keeps draining thread exits before reporting the failure.
 const THREAD_EXIT_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
+/// Keeps Python from writing `__pycache__` folders.
+pub(crate) const NO_PYTHON_BYTECODE: &str = "PYTHONDONTWRITEBYTECODE";
+
 /// Language-agnostic launch description for starting a DAP debug adapter.
 #[derive(Clone, Debug)]
 pub struct DapAdapterLaunch {
@@ -439,6 +442,11 @@ impl DapClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if native_code {
+            // LLDB's Python would cache bytecode inside the installed app, and
+            // the Windows uninstaller leaves files behind that it didn't install.
+            command.env(NO_PYTHON_BYTECODE, "1");
+        }
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(windows)]
@@ -2914,12 +2922,19 @@ fn parse_stack_frames(
 }
 
 fn paths_match(left: &str, right: &str) -> bool {
-    if cfg!(windows) {
-        left.replace('/', "\\")
-            .eq_ignore_ascii_case(&right.replace('/', "\\"))
-    } else {
-        left == right
+    if !cfg!(windows) {
+        return left == right;
     }
+    let [left, right] = [left, right].map(|path| path.replace('/', "\\").to_ascii_lowercase());
+    // The temporary folder can be given by a short name, such as `RUNNER~1`,
+    // which CodeLLDB replaces with the long one. Only the file system knows.
+    let same_file = || {
+        let [left, right] = [&left, &right].map(Path::new);
+        left.file_name() == right.file_name()
+            && std::fs::canonicalize(left)
+                .is_ok_and(|left| std::fs::canonicalize(right).is_ok_and(|right| left == right))
+    };
+    left == right || same_file()
 }
 
 #[cfg(test)]

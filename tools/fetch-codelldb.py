@@ -18,6 +18,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from bundle_config import BUNDLE_DIR, set_resources
+
 ROOT = Path(__file__).resolve().parent.parent
 
 VERSION = "1.12.3"
@@ -46,6 +48,8 @@ def detect_platform() -> tuple[str, str]:
         os_name = "linux"
     elif system in ("win32", "cygwin"):
         os_name = "windows"
+    elif system == "darwin":
+        os_name = "darwin"
     else:
         raise RuntimeError(f"Unsupported operating system: {system}")
 
@@ -57,8 +61,6 @@ def detect_platform() -> tuple[str, str]:
     else:
         raise RuntimeError(f"Unsupported architecture: {machine}")
 
-    if (os_name, arch) not in ASSETS:
-        raise RuntimeError(f"CodeLLDB {VERSION} has no build for {os_name} {arch}")
     return (os_name, arch)
 
 
@@ -129,7 +131,45 @@ def set_executable(payload: Path) -> None:
             path.chmod(0o755)
 
 
+def prune(payload: Path) -> None:
+    """Leave only what the adapter uses at run time, for the installer.
+
+    The rest is the VS Code extension, a launcher for it (25 MB), LLDB's import
+    library for C++ programs, and pip, which bundles some twenty packages.
+    """
+    for path in payload.iterdir():
+        if path.name in ("adapter", "lang_support", "lldb"):
+            continue
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    (payload / "lldb" / "lib" / "liblldb.lib").unlink(missing_ok=True)
+    # The standard library is in lib/python3.12 on Linux and in lib on Windows.
+    for package in ("site-packages/pip", "ensurepip"):
+        for path in [
+            payload / "lldb" / "lib" / package,
+            *(payload / "lldb" / "lib").glob(f"python3*/{package}"),
+        ]:
+            if path.is_dir():
+                shutil.rmtree(path)
+
+
+def prepare_bundle_config(os_name: str, arch: str) -> None:
+    dest = BUNDLE_DIR / "codelldb"
+    if (os_name, arch) not in ASSETS:
+        # C# debugging still works there, so build the installer without it.
+        print(f"Skipping CodeLLDB, which has no {VERSION} build for {os_name} {arch}")
+        set_resources("codelldb", {})
+        return
+    fetch(os_name, arch, dest, force=True)
+    prune(dest)
+    set_resources("codelldb", {dest: ""})
+
+
 def fetch(os_name: str, arch: str, dest: Path, *, force: bool) -> None:
+    if (os_name, arch) not in ASSETS:
+        raise RuntimeError(f"CodeLLDB {VERSION} has no build for {os_name} {arch}")
     asset_name, expected_sha256 = ASSETS[(os_name, arch)]
     exe_path = dest / "adapter" / executable_name(os_name)
     version_file = dest / ".version"
@@ -182,11 +222,17 @@ def fetch(os_name: str, arch: str, dest: Path, *, force: bool) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument(
         "--dest",
         type=Path,
         default=ROOT / "target" / "tools" / "codelldb",
         help="Destination directory for unpacked CodeLLDB files",
+    )
+    destination.add_argument(
+        "--bundle-config",
+        action="store_true",
+        help="Fetch a fresh verified adapter and add it to the installer resource configuration",
     )
     parser.add_argument(
         "--force",
@@ -196,7 +242,10 @@ def main() -> None:
     args = parser.parse_args()
 
     os_name, arch = detect_platform()
-    fetch(os_name, arch, args.dest, force=args.force)
+    if args.bundle_config:
+        prepare_bundle_config(os_name, arch)
+    else:
+        fetch(os_name, arch, args.dest, force=args.force)
 
 
 if __name__ == "__main__":

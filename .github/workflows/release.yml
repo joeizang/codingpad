@@ -14,9 +14,15 @@ on:
       - apps/desktop/src-tauri/src/main.rs
       - apps/desktop/src-tauri/build.rs
       - crates/kernel-core/src/csharp.rs
+      - crates/kernel-core/src/dap.rs
       - crates/kernel-core/src/lib.rs
+      - crates/kernel-core/src/rust/codingpad_debug.py
+      - crates/kernel-core/src/rust/debug_eval.rs
+      - crates/kernel-core/src/rust/debugger.rs
       - justfile
       - THIRD_PARTY_NOTICES.md
+      - tools/bundle_config.py
+      - tools/fetch-codelldb.py
       - tools/fetch-dncdbg.py
   push:
     tags: ["v*"]
@@ -103,6 +109,10 @@ jobs:
           unpacked=$(mktemp -d)
           trap 'rm -rf "$unpacked"' EXIT
 
+          list_files() {
+            (cd "$1" && find . -type f -not -path '*/__pycache__/*' -printf '%m %P\n' | sort)
+          }
+
           check_resources() {
             local resources="$1/usr/lib/CodingPad"
             echo "Checking $1 resources"
@@ -114,6 +124,28 @@ jobs:
                 exit 1
               fi
             done
+
+            local codelldb="$resources/tools/codelldb"
+            for name in adapter/codelldb lldb/bin/lldb-server lldb/lib/liblldb.so lldb/lib/libpython312.so; do
+              ls -l "$codelldb/$name"
+              mode=$(stat -c %a "$codelldb/$name")
+              if [ "$mode" != 755 ]; then
+                echo "::error::Expected mode 0755 for $name in $1, found $mode"
+                exit 1
+              fi
+            done
+            # Everything else, such as Python's standard library: same files, same modes.
+            if ! diff <(list_files target/bundle-tools/codelldb) <(list_files "$codelldb"); then
+              echo "::error::CodeLLDB in $1 differs from the staged copy"
+              exit 1
+            fi
+            # LLDB finds its own Python and the modules that codingpad_debug.py needs.
+            # `env -i` rules out the runner's Python.
+            env -i "$codelldb/lldb/bin/lldb" --no-lldbinit --batch \
+              -o "script import ctypes, json, re; print('LLDB Python in', lldb.__file__)" \
+              | tee "$unpacked/lldb.txt"
+            grep -qF "LLDB Python in $codelldb/lldb/" "$unpacked/lldb.txt"
+
             cmp THIRD_PARTY_NOTICES.md "$resources/THIRD_PARTY_NOTICES.md"
           }
 
@@ -135,11 +167,40 @@ jobs:
           $unpacked = Join-Path $env:RUNNER_TEMP 'codingpad-nsis'
           & "$env:ProgramFiles/7-Zip/7z.exe" x $installer.FullName "-o$unpacked" -y
           if ($LASTEXITCODE -ne 0) { throw 'Could not extract the NSIS installer' }
-          foreach ($resource in @('tools/dncdbg/dncdbg.exe', 'tools/dncdbg/dbgshim.dll', 'THIRD_PARTY_NOTICES.md')) {
+          foreach ($resource in @(
+              'tools/dncdbg/dncdbg.exe'
+              'tools/dncdbg/dbgshim.dll'
+              'tools/codelldb/adapter/codelldb.exe'
+              'tools/codelldb/adapter/msdia140.dll'
+              'tools/codelldb/lldb/bin/liblldb.dll'
+              'tools/codelldb/lldb/bin/lldb-server.exe'
+              'tools/codelldb/lldb/bin/python312.dll'
+              'tools/codelldb/lldb/DLLs/_ctypes.pyd'
+              'tools/codelldb/lldb/DLLs/libffi-8.dll'
+              'THIRD_PARTY_NOTICES.md'
+            )) {
             $path = Join-Path $unpacked $resource
             if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing NSIS resource $resource" }
             Get-Item -LiteralPath $path
           }
+
+          # Everything else in CodeLLDB, such as Python's standard library.
+          function Get-Files($root) {
+            $root = (Resolve-Path -LiteralPath $root).Path
+            Get-ChildItem -LiteralPath $root -Recurse -File |
+              Where-Object { $_.Directory.Name -ne '__pycache__' } |
+              ForEach-Object { "$($_.Length) $($_.FullName.Substring($root.Length))" }
+          }
+          $codelldb = Join-Path $unpacked 'tools/codelldb'
+          $difference = Compare-Object (Get-Files 'target/bundle-tools/codelldb') (Get-Files $codelldb)
+          if ($difference) { $difference | Out-String; throw 'CodeLLDB in the installer differs from the staged copy' }
+
+          # LLDB finds its own Python and the modules that codingpad_debug.py needs.
+          $python = & (Join-Path $codelldb 'lldb/bin/lldb.exe') --no-lldbinit --batch `
+            -o "script import ctypes, json, re; print('LLDB Python in', lldb.__file__)" 2>&1 | Out-String
+          $python
+          if ($python.Replace('\', '/') -notmatch 'LLDB Python in .*/tools/codelldb/lldb/') { throw "LLDB's Python did not start" }
+
           # Tauri builds command futures on the main thread; 1 MB overflows on Debug (#202).
           $exe = Join-Path $unpacked 'codingpad-desktop.exe'
           $bytes = [IO.File]::ReadAllBytes($exe)

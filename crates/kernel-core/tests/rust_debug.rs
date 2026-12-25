@@ -211,6 +211,21 @@ impl Debugged {
             .collect()
     }
 
+    /// What the adapter said about each stop it took for an exception.
+    fn exceptions(&self) -> Vec<String> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                DebugEvent::Dap { event, body }
+                    if event == "stopped" && body["reason"] == "exception" =>
+                {
+                    Some(body.to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn reached_the_debugger(&self) -> bool {
         self.events
             .iter()
@@ -390,15 +405,30 @@ async fn stepping_stays_in_the_script() {
     assert_eq!(pause.stack(), [("<top-level>", 8)]);
 
     // Into the standard library, then into CodingPad's own dump().
-    assert_eq!(script.step_into().await.stack(), [("<top-level>", 9)]);
+    let pause = script.step_into().await;
+    assert_eq!(
+        pause.stack(),
+        [("<top-level>", 9)],
+        "{:?}: {:#?}",
+        script.exceptions(),
+        pause.all_frames
+    );
     assert!(script.dumps().is_empty());
-    assert_eq!(script.step_into().await.stack(), [("<top-level>", 10)]);
+    let pause = script.step_into().await;
+    assert_eq!(
+        pause.stack(),
+        [("<top-level>", 10)],
+        "{:?}: {:#?}",
+        script.exceptions(),
+        pause.all_frames
+    );
     assert_eq!(script.dumps()[0]["v"], 23);
     assert_eq!(script.step_over().await.stack(), [("<top-level>", 11)]);
     // The line's own breakpoint has further locations to step past.
     assert_eq!(script.step_over().await.stack(), [("<top-level>", 12)]);
     assert_eq!(script.output("stdout"), "[32, 14]\n");
     assert_eq!(script.step_over().await.stack(), [("<top-level>", 13)]);
+    assert_eq!(script.exceptions(), [""; 0]);
     // Only generated code follows the last line.
     supervisor.debug_step_over(SCRIPT_ID, None).await.unwrap();
     assert!(script.finish().await.unwrap().ok, "{:#?}", script.events);
@@ -567,6 +597,7 @@ async fn variables_show_rust_values_and_nothing_internal() {
     );
 
     let locals = script.locals(&pause).await;
+    let mut wrong = Vec::new();
     for name in ["__codingpad_panic_guard", "[raw]"] {
         assert!(locals.iter().all(|row| row["name"] != name), "{locals:#?}");
     }
@@ -591,7 +622,9 @@ async fn variables_show_rust_values_and_nothing_internal() {
         ("empty", "BTreeMap<i32, i32>", "size=0"),
     ] {
         let row = row(&locals, name);
-        assert_eq!((&row["type"], &row["value"]), (&json!(ty), &json!(value)));
+        if (&row["type"], &row["value"]) != (&json!(ty), &json!(value)) {
+            wrong.push(row.to_string());
+        }
     }
     // A string is one value, not a list of bytes.
     assert_eq!(row(&locals, "owned")["variablesReference"], 0);
@@ -618,9 +651,16 @@ async fn variables_show_rust_values_and_nothing_internal() {
         #[cfg(not(windows))]
         ("empty", pairs([])),
     ] {
-        let found = script.children(&pause, row(&locals, name)).await;
-        assert_eq!(found, children, "{name}");
+        let mut found = script.children(&pause, row(&locals, name)).await;
+        if cfg!(windows) && name == "point" {
+            // Fields are in the order they have in memory there.
+            found.sort_by_key(|(name, _)| name != "x");
+        }
+        if found != children {
+            wrong.push(format!("{name}: {found:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     // Entries of a map in order, across its nodes.
     #[cfg(not(windows))]
     {
@@ -634,10 +674,9 @@ async fn variables_show_rust_values_and_nothing_internal() {
         .variables(&pause, row(&locals, "points"), 0, 100)
         .await
         .unwrap();
-    assert_eq!(
-        script.children(&pause, &points[1]).await,
-        pairs([("x", "3"), ("label", "\"pt\"")])
-    );
+    let mut fields = script.children(&pause, &points[1]).await;
+    fields.sort_by_key(|(name, _)| name != "x");
+    assert_eq!(fields, pairs([("x", "3"), ("label", "\"pt\"")]));
     // The toolchain's formatter can't read this one, so its members are shown.
     let cell = script
         .variables(&pause, row(&locals, "cell"), 0, 100)
@@ -929,7 +968,13 @@ async fn hover_reads_locals_and_runs_nothing() {
 
     script.resume().await;
     let inside = script.pause().await;
-    assert_eq!(inside.stack()[0], ("<Counter>::add", 4));
+    // Windows debug information names methods as C++ does.
+    let method = if cfg!(windows) {
+        "Counter::add"
+    } else {
+        "<Counter>::add"
+    };
+    assert_eq!(inside.stack()[0], (method, 4));
     assert_eq!(script.ask(&inside, "amount", true).await["value"], "2");
     let this = script.ask(&inside, "self", true).await;
     assert_eq!(
@@ -973,12 +1018,13 @@ async fn evaluate_follows_the_rules_of_rust() {
         "let hash = HashMap::from([(\"k\", vec![1, 2])]); let tree = BTreeMap::from([(5, 'z')]);\n",
         "let third = 0.1f32; let huge = u128::MAX;\n",
         "println!(\"{point:?}{shared:?}{borrowed:?}{boxed}{numbers:?}{pair:?}{yes}{byte}{index}{small}\");\n",
-        "println!(\"{some:?}{none:?}{color:?}{:?}{shape:?}{unit:?}{hash:?}{tree:?}{third}{huge}{}\", Color::Red, LEVEL + inner::LEVEL);\n",
+        "println!(\"{some:?}{none:?}{color:?}{:?}{shape:?}{unit:?}{hash:?}{tree:?}{third}{huge}{LEVEL}{}\", Color::Red, inner::LEVEL);\n",
         "println!(\"{}\", point.len());\n", // 18
     );
     let mut script = Debugged::start(&supervisor, source, &[18]);
     let pause = script.pause().await;
     let before = script.output("stdout");
+    let mut wrong = Vec::new();
     for (expression, ty, value) in [
         ("point.x", "i32", "3"),
         (" point . tags [ index ] ", "String", "\"é\""),
@@ -1041,13 +1087,13 @@ async fn evaluate_follows_the_rules_of_rust() {
         ("yes || nope", "bool", "true"),
     ] {
         let result = script.evaluate(&pause, expression).await;
-        assert_eq!(
-            (&result["kind"], &result["type"], &result["value"]),
-            (&json!("value"), &json!(ty), &json!(value)),
-            "{expression}: {result}"
-        );
-        assert_eq!(result["variablesReference"], 0, "{expression}");
+        let expected =
+            json!({ "kind": "value", "type": ty, "value": value, "variablesReference": 0 });
+        if result != expected {
+            wrong.push(format!("{expression}: {result}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 
     // LLDB cuts off a long string, so the helper does it first.
     for (character, most) in [("a", 1_000), ("é", 170)] {
@@ -1131,10 +1177,12 @@ async fn evaluate_follows_the_rules_of_rust() {
         ("", "Type an expression"),
     ] {
         let result = script.evaluate(&pause, expression).await;
-        assert_eq!(result["kind"], "error", "{expression}: {result}");
-        let found = result["message"].as_str().unwrap();
-        assert!(found.contains(message), "{expression}: {found}");
+        let found = result["message"].as_str().unwrap_or_default();
+        if result["kind"] != "error" || !found.contains(message) {
+            wrong.push(format!("{expression}: {result}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     let long = script.evaluate(&pause, &"1+".repeat(3_000)).await;
     assert_eq!(long["kind"], "error");
     // Rust gives no dumps to expand.
@@ -1505,6 +1553,37 @@ async fn panics_and_exit_codes_are_reported_as_they_are_by_run() {
     let error = script.dumps()[0].clone();
     assert_eq!(error["type"], "Rust script failed");
     assert!(error["message"].as_str().unwrap().contains('3'), "{error}");
+    supervisor.shutdown().await;
+}
+
+/// The Windows uninstaller leaves files behind that it didn't install.
+#[tokio::test]
+async fn debugging_adds_no_files_to_the_adapters_folder() {
+    if skip_without_debug_adapter("debugging_adds_no_files_to_the_adapters_folder") {
+        return;
+    }
+    fn files(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .flat_map(|path| match path.is_dir() {
+                true => files(&path),
+                false => vec![path],
+            })
+            .collect()
+    }
+    let adapter = resolve_rust_debug_adapter(None).unwrap();
+    let folder = adapter.parent().unwrap().parent().unwrap();
+    let before = files(folder);
+    let supervisor = Arc::new(Supervisor::default());
+    let source = "println!(\"{:?}\", std::env::var(\"PYTHONDONTWRITEBYTECODE\"));\n";
+    let mut script = Debugged::start(&supervisor, source, &[]);
+    assert!(script.finish().await.unwrap().ok, "{:#?}", script.events);
+    assert_eq!(files(folder), before);
+    // That setting is for the adapter's Python. The script gets CodingPad's own
+    // value or none, as with Run.
+    let inherited = std::env::var("PYTHONDONTWRITEBYTECODE");
+    assert_eq!(script.output("stdout"), format!("{inherited:?}\n"));
     supervisor.shutdown().await;
 }
 

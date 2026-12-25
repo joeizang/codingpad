@@ -6,7 +6,7 @@ use super::{
     SCRIPT_BINARY_HASH_LENGTH, SCRIPT_FILE,
 };
 use crate::{
-    dap::{BreakpointState, DapAdapterLaunch, DapSession, DebugEvent},
+    dap::{BreakpointState, DapAdapterLaunch, DapSession, DebugEvent, NO_PYTHON_BYTECODE},
     toolchains::RustTool,
     KernelEvent, RunResult,
 };
@@ -114,24 +114,19 @@ fn resolve_from(
 /// Replace what a build adds to the script's own names: the generated crate
 /// and, in a script without a `main`, the function its statements are put in.
 pub(super) fn clean_frame_name(name: &str, top_level: bool) -> String {
-    let crate_prefix = BINARY_PREFIX.replace('-', "_");
+    let crate_prefix = crate_prefix();
     let mut clean = String::with_capacity(name.len());
     let mut rest = name;
     while let Some(start) = rest.find(&crate_prefix) {
         let (before, found) = rest.split_at(start);
         clean.push_str(before);
-        let after = &found[crate_prefix.len()..];
-        let path = after
-            .split_at_checked(SCRIPT_BINARY_HASH_LENGTH)
-            .filter(|(hash, _)| hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .and_then(|(_, path)| path.strip_prefix("::"));
-        rest = match path {
+        rest = match path_in_script(found) {
             Some("main") if top_level && clean.is_empty() => return "<top-level>".into(),
             Some(path) if top_level => path.strip_prefix("main::").unwrap_or(path),
             Some(path) => path,
             None => {
                 clean.push_str(&crate_prefix);
-                after
+                &found[crate_prefix.len()..]
             }
         };
     }
@@ -139,12 +134,24 @@ pub(super) fn clean_frame_name(name: &str, top_level: bool) -> String {
     clean
 }
 
+fn crate_prefix() -> String {
+    BINARY_PREFIX.replace('-', "_")
+}
+
+/// The rest of a path that starts with the crate generated for a script.
+pub(super) fn path_in_script(path: &str) -> Option<&str> {
+    path.strip_prefix(&crate_prefix())?
+        .split_at_checked(SCRIPT_BINARY_HASH_LENGTH)
+        .filter(|(hash, _)| hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .and_then(|(_, path)| path.strip_prefix("::"))
+}
+
 fn native_frame_name(name: &str) -> String {
-    clean_frame_name(name, false)
+    debug_eval::without_msvc_names(&clean_frame_name(name, false))
 }
 
 fn top_level_frame_name(name: &str) -> String {
-    clean_frame_name(name, true)
+    debug_eval::without_msvc_names(&clean_frame_name(name, true))
 }
 
 /// What the supervisor gives a debug run beyond an ordinary one.
@@ -224,6 +231,19 @@ pub(crate) async fn debug(
     let cwd = script
         .and_then(|path| std::path::absolute(path).ok())
         .and_then(|path| path.parent().map(Path::to_path_buf));
+    let mut environment = json!({
+        "CODINGPAD_RUST_CANCEL": files.path().join("cancel").to_string_lossy(),
+        "CODINGPAD_RUST_CACHE": values.to_string_lossy(),
+        "CODINGPAD_RUST_OUTPUT": address.to_string(),
+        "CODINGPAD_RUST_TOKEN": secret.to_string_lossy(),
+    });
+    // Later than initCommands, to come before the toolchain's formatters.
+    let mut pre_run_commands = vec![helper];
+    // The adapter has a value of its own, which the script would inherit.
+    match std::env::var_os(NO_PYTHON_BYTECODE) {
+        Some(value) => environment[NO_PYTHON_BYTECODE] = json!(value.to_string_lossy()),
+        None => pre_run_commands.push(debug_eval::unset_variable(NO_PYTHON_BYTECODE)),
+    }
     let launch = DapAdapterLaunch {
         program: adapter,
         // CodeLLDB speaks DAP on stdio unless told to use a port.
@@ -233,18 +253,12 @@ pub(crate) async fn debug(
             "program": executable.path.to_string_lossy(),
             "args": [],
             "cwd": cwd.as_deref().unwrap_or(files.path()).to_string_lossy(),
-            "env": {
-                "CODINGPAD_RUST_CANCEL": files.path().join("cancel").to_string_lossy(),
-                "CODINGPAD_RUST_CACHE": values.to_string_lossy(),
-                "CODINGPAD_RUST_OUTPUT": address.to_string(),
-                "CODINGPAD_RUST_TOKEN": secret.to_string_lossy(),
-            },
+            "env": environment,
             "sourceLanguages": ["rust"],
             "stopOnEntry": false,
             "terminal": "console",
             "initCommands": output.lldb_commands(),
-            // Later than initCommands, to come before the toolchain's formatters.
-            "preRunCommands": [helper],
+            "preRunCommands": pre_run_commands,
             "_adapterSettings": {
                 "scriptConfig": sysroot.map_or(json!({}), |path| json!({ "lang.rust.sysroot": path })),
             },
@@ -671,6 +685,9 @@ mod tests {
             "<main::Circle as main::Shape>::area"
         );
         assert_eq!(top_level_frame_name(&method), "<Circle as Shape>::area");
+        // From Windows debug information.
+        let method = format!("enum2$<{CRATE}::main::Shape>::area");
+        assert_eq!(top_level_frame_name(&method), "Shape::area");
         for unrelated in [
             "core::ops::function::FnOnce::call_once",
             "codingpad::dump::<i32>",

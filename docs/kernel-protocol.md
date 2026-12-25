@@ -728,6 +728,11 @@ panel. A result belongs to the pause and frame it was asked in; replies for an
 earlier one are discarded. Step and Continue keys do nothing while the box has
 focus.
 
+The Watch list has no command of its own. The panel sends each expression as
+`debug_evaluate` with `hover: false`, and the next only after the reply to the
+one before. Selecting another frame, resuming or closing the tab discards the
+reply still to come and sends nothing more for the old pause or frame.
+
 Directives are parsed before restore/compile, using a shared model intended for
 M2.4's shadow project. Invalid directives send line-based `diagnostics` and an
 error node without executing source. NuGet restore uses the bundled client

@@ -59,7 +59,7 @@ Every language except SQL gets a debugger, one per release: C#, then Python, Rus
 - Stepping stays inside your script. Breakpoints last while the tab is open.
 - Adapters are bundled in the installer. Stop while paused ends the session at once; the debug run's own kernel is discarded and the warm Run kernel keeps its `cache()` values (D81).
 - Break on exceptions.
-- Later: a watch list.
+- A watch list, kept while the tab is open.
 
 ## Later, not yet scheduled
 - `chart()` (D27).

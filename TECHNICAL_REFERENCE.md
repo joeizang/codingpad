@@ -632,19 +632,19 @@ it does under Run.
 
 ### Inspect values and evaluate expressions
 
-While debugging, the right-hand panel shows **Variables**, **Evaluate**, the
-**Call stack** and **Exceptions**, with **Results** still below the editor. Variables uses the
-same expandable tree as a dump. Expand a value in the selected script frame
-to inspect its contents. With dncdbg, lists, `Dictionary<TKey, TValue>` and
-`HashSet<T>` show their entries and logical collection counts. **Show more**
-loads another page of up to 100 entries. A page far into a large array or
-`List<T>` loads directly when it's a local, a parameter or `this`, or is
-reached from one through fields only. Other
-collections, including those reached through a property, load each earlier
-page first, which takes about 20 seconds for the end of a 100,000-item array.
-The netcoredbg fallback groups large
-arrays and lists into expandable ranges and shows dictionaries and sets using
-the members it returns. Expanding object members can run property getters.
+While debugging, the right-hand panel shows **Variables**, **Watch**,
+**Evaluate**, the **Call stack** and **Exceptions**, with **Results** still
+below the editor. Variables uses the same expandable tree as a dump. Expand a
+value in the selected script frame to inspect its contents. With dncdbg, lists,
+`Dictionary<TKey, TValue>` and `HashSet<T>` show their entries and logical
+collection counts. **Show more** loads another page of up to 100 entries. A page
+far into a large array or `List<T>` loads directly when it's a local, a
+parameter or `this`, or is reached from one through fields only. Other
+collections, including those reached through a property, load each earlier page
+first, which takes about 20 seconds for the end of a 100,000-item array. The
+netcoredbg fallback groups large arrays and lists into expandable ranges and
+shows dictionaries and sets using the members it returns. Expanding object
+members can run property getters.
 
 Hover over a plain local, parameter, or `this` while paused to look up its value.
 The lookup doesn't evaluate expressions. With dncdbg, hover reads the values
@@ -693,6 +693,29 @@ or an expression that exits the process ends the session. Step and Continue
 wait for an evaluation to finish, and their shortcuts are inactive while the
 Evaluate input has focus.
 
+### Watch expressions
+
+Add an expression under **Watch** to see its value whenever the script pauses.
+Click an expression to edit it: **Enter** saves and **Escape** cancels. The list
+belongs to the tab and is lost when it closes (D79).
+
+A watch accepts what **Evaluate** accepts in the script's language, shows its
+value the same way, and has the same limits. Watches run one at a time, from the
+top, in the selected script frame. An expression that fails shows its error, and
+the rest still run. They run again:
+
+- at every pause, and when you select another frame
+- after **Evaluate** runs an expression in C# or Python, which may have changed
+  their values (in Rust it can't)
+
+Adding or editing a watch runs only that one. Step and Continue wait for the
+watch being evaluated, and skip the ones after it.
+
+A watch runs its code each time, so avoid expressions with side effects.
+Variables doesn't reload after a watch, and what a watch writes appears in
+**Results** under **Evaluate:** at every pause. In C#, a watch that takes over
+five seconds is stopped, and the second time that happens the session ends.
+
 ### Adapter and availability
 
 The Linux and Windows installers bundle dncdbg 1.4.1 (D84, #184). macOS is
@@ -702,21 +725,21 @@ under `target/tools/dncdbg`. To override adapter discovery, set
 `CODINGPAD_DNCDBG` to a dncdbg executable or `CODINGPAD_NETCOREDBG` to a
 netcoredbg executable. The netcoredbg fallback takes precedence if both are set.
 
-A watch list, logpoints, hit counts, and set next statement
-are unavailable. [Python](#python-debugging-m10) and [Rust](#rust-debugging-m11)
-scripts can be debugged too, and TypeScript debugging is planned for 0.7 (D76).
-SQL scripts run through a connection and have no debugger. See the
-[C# kernel protocol](docs/kernel-protocol.md#c-kernel-m20m23)
-for adapter and stepping details and [Hover and Evaluate](docs/kernel-protocol.md#hover-and-evaluate-m94)
+Logpoints, hit counts, and set next statement are unavailable.
+[Python](#python-debugging-m10) and [Rust](#rust-debugging-m11) scripts can be
+debugged too, and TypeScript debugging is planned for 0.7 (D76). SQL scripts run
+through a connection and have no debugger. See the [C# kernel
+protocol](docs/kernel-protocol.md#c-kernel-m20m23) for adapter and stepping
+details and [Hover and Evaluate](docs/kernel-protocol.md#hover-and-evaluate-m94)
 for expression and inspection details.
 
 ## Python debugging (M10)
 
 Python scripts have the same debugger as C# (D79): breakpoints with optional
-conditions, Continue and stepping, the **Call stack**, **Variables**, hover and
-**Evaluate**. The controls and shortcuts are those in
-[Breakpoints and stepping](#breakpoints-and-stepping). This section covers what
-is specific to Python.
+conditions, Continue and stepping, the **Call stack**, **Variables**, hover,
+[**Watch**](#watch-expressions) and **Evaluate**. The controls and shortcuts are
+those in [Breakpoints and stepping](#breakpoints-and-stepping). This section
+covers what is specific to Python.
 
 A debug run uses the same interpreter and packages as **Run**, in a disposable
 kernel of its own. **Stop** ends it even while paused, and the warm Run kernel
@@ -804,8 +827,8 @@ and raw pointers show in pointer syntax, such as `i32 *`.
 
 Hover over a local while paused to look up its value. Hover evaluates nothing.
 
-**Evaluate** and conditions read values by Rust's rules and never run code in the
-script. They support:
+**Evaluate**, [**Watch**](#watch-expressions) and conditions read values by
+Rust's rules and never run code in the script. They support:
 
 - locals, statics, fields, indexes and map keys, such as `scores["ada"]`
 - comparisons, `&&`, `||`, `!`, arithmetic with Rust's overflow checks, and `as`

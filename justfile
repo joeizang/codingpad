@@ -48,3 +48,7 @@ fetch-netcoredbg:
 # Download and verify the default C# debug adapter.
 fetch-dncdbg:
     uv run --offline --no-project --no-config --no-python-downloads python tools/fetch-dncdbg.py
+
+# Download and verify the Python debug adapter.
+fetch-debugpy:
+    uv run --offline --no-project --no-config --no-python-downloads python tools/fetch-debugpy.py

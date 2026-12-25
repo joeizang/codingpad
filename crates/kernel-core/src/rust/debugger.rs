@@ -2,11 +2,14 @@
 //! serving its runtime channel while the debugger controls it.
 use super::{
     build, debug_eval, peer_closed, script_name, services, stopped, token, write_runtime_reply,
-    BuildCache, BuiltScript, Dumps, Events, RunPaths, RuntimeMessage, BINARY_PREFIX,
+    BuildCache, BuiltScript, Dumps, Events, RunPaths, RuntimeEvent, RuntimeMessage, BINARY_PREFIX,
     SCRIPT_BINARY_HASH_LENGTH, SCRIPT_FILE,
 };
 use crate::{
-    dap::{BreakpointState, DapAdapterLaunch, DapSession, DebugEvent, NO_PYTHON_BYTECODE},
+    dap::{
+        BreakpointState, DapAdapterLaunch, DapSession, DebugEvent, DebugExceptionInfo,
+        NO_PYTHON_BYTECODE,
+    },
     toolchains::RustTool,
     KernelEvent, RunResult,
 };
@@ -481,6 +484,7 @@ impl Execution<'_> {
                                 RuntimeMessage::Event(event) => {
                                     // Keep earlier output above this result.
                                     self.output.read(events);
+                                    self.announce_panic(&event).await;
                                     events.runtime(event);
                                     b"1".to_vec()
                                 }
@@ -506,6 +510,33 @@ impl Execution<'_> {
             }
         }
     }
+}
+
+impl Execution<'_> {
+    /// The runtime's hook reports a panic on the main thread before the debugger
+    /// can stop on it, and only the hook knows the message.
+    async fn announce_panic(&self, event: &RuntimeEvent) {
+        if let RuntimeEvent::Panic(panic) = event {
+            if self.breakpoints.breaks_on_exceptions().await {
+                let panic = describe_panic(&panic.message);
+                self.session.announce_exception(panic).await;
+            }
+        }
+    }
+}
+
+fn describe_panic(message: &str) -> DebugExceptionInfo {
+    DebugExceptionInfo {
+        id: "Rust panic".into(),
+        description: message.into(),
+        details: None,
+    }
+}
+
+/// A panic that the runtime's hook didn't report: one on another thread, or one
+/// passed on by `resume_unwind`, which calls no hook.
+pub(crate) fn unannounced_panic() -> DebugExceptionInfo {
+    describe_panic("A thread panicked. Any message is in the output.")
 }
 
 /// The script's output streams. LLDB can start a program with its streams

@@ -1,7 +1,8 @@
 use codingpad_kernel_core::{
     canonical_script_path, resolve_csharp_debug_adapter,
     secrets::{SecretStore, Vault},
-    DebugEvent, DebugStackFrame, KernelEvent, Language, RunResult, Supervisor,
+    DebugBreakpoint, DebugEvent, DebugExceptionInfo, DebugStackFrame, KernelEvent, Language,
+    RunResult, Supervisor,
 };
 use std::{
     sync::{Arc, Mutex as StdMutex},
@@ -1139,6 +1140,7 @@ struct PausedSnapshot {
     reason: String,
     frames: Vec<DebugStackFrame>,
     all_frames: Vec<DebugStackFrame>,
+    exception: Option<DebugExceptionInfo>,
 }
 
 async fn next_pause(
@@ -1179,6 +1181,7 @@ async fn wait_for_pause(
                     reason,
                     frames,
                     all_frames,
+                    exception,
                 } => {
                     return PausedSnapshot {
                         thread_id,
@@ -1188,6 +1191,7 @@ async fn wait_for_pause(
                         reason,
                         frames,
                         all_frames,
+                        exception,
                     };
                 }
                 _ => {}
@@ -1741,8 +1745,8 @@ const CONDITIONAL_LOOP: &str = concat!(
     "count.Dump();\n",
 );
 
-fn loop_breakpoint(condition: &str, revision: u64) -> codingpad_kernel_core::DebugBreakpoint {
-    codingpad_kernel_core::DebugBreakpoint {
+fn loop_breakpoint(condition: &str, revision: u64) -> DebugBreakpoint {
+    DebugBreakpoint {
         line: 4,
         condition: Some(condition.into()),
         revision: Some(revision),
@@ -1788,7 +1792,7 @@ async fn check_conditional_loop(
         std::slice::from_ref(&breakpoint)
     };
     let reservation = supervisor
-        .reserve_debug_session_with_breakpoints("conditional-loop", Language::Csharp, initial)
+        .reserve_debug_session_with_breakpoints("conditional-loop", Language::Csharp, initial, &[])
         .await
         .unwrap();
     if queued {
@@ -1910,6 +1914,7 @@ async fn csharp_debug_continues_immediately_after_conditional_loop() {
             "conditional-loop",
             Language::Csharp,
             &[loop_breakpoint("i == 19_999", 1)],
+            &[],
         )
         .await
         .unwrap();
@@ -1987,7 +1992,8 @@ async fn csharp_debug_resumes_after_threads_exit() {
         .reserve_debug_session_with_breakpoints(
             "thread-churn",
             Language::Csharp,
-            &[codingpad_kernel_core::DebugBreakpoint::from(5)],
+            &[DebugBreakpoint::from(5)],
+            &[],
         )
         .await
         .unwrap();
@@ -2054,11 +2060,12 @@ async fn csharp_debug_skips_false_conditions_while_threads_exit() {
         .reserve_debug_session_with_breakpoints(
             "thread-churn",
             Language::Csharp,
-            &[codingpad_kernel_core::DebugBreakpoint {
+            &[DebugBreakpoint {
                 line: 5,
                 condition: Some("i == 59".into()),
                 revision: Some(1),
             }],
+            &[],
         )
         .await
         .unwrap();
@@ -2169,6 +2176,7 @@ async fn csharp_debug_preserves_valid_condition_on_the_failed_breakpoints_line()
             "conditional-loop",
             Language::Csharp,
             &[invalid.clone(), loop_breakpoint("i == 50", 2)],
+            &[],
         )
         .await
         .unwrap();
@@ -2463,9 +2471,22 @@ async fn pause_script_in(
     source: &'static str,
     breakpoints: &[&str],
 ) -> Evaluating {
+    pause_script_with(dir, id, source, breakpoints, &[], false).await
+}
+
+/// `pause_script_in`, breaking on exceptions too. If `queued`, they are chosen
+/// while the run is being prepared, not when it is asked for.
+async fn pause_script_with(
+    dir: tempfile::TempDir,
+    id: &'static str,
+    source: &'static str,
+    breakpoints: &[&str],
+    exceptions: &[&str],
+    queued: bool,
+) -> Evaluating {
     let path = dir.path().join("evaluate.cs");
     std::fs::write(&path, source).unwrap();
-    let lines: Vec<u32> = breakpoints
+    let lines: Vec<DebugBreakpoint> = breakpoints
         .iter()
         .map(|text| {
             source
@@ -2474,17 +2495,32 @@ async fn pause_script_in(
                 .unwrap() as u32
                 + 1
         })
+        .map(DebugBreakpoint::from)
         .collect();
+    let exceptions: Vec<String> = exceptions.iter().map(ToString::to_string).collect();
     let (tx, mut events) = mpsc::unbounded_channel();
     let supervisor = Arc::new(Supervisor::default());
     let run_supervisor = Arc::clone(&supervisor);
-    let run = tokio::spawn(async move {
-        reported(run_supervisor.debug_language_at_with_data(
+    let reservation = supervisor
+        .reserve_debug_session_with_breakpoints(
             id,
-            source,
             Language::Csharp,
-            path.to_str(),
             &lines,
+            if queued { &[] } else { &exceptions },
+        )
+        .await
+        .unwrap();
+    if queued {
+        supervisor
+            .debug_set_exception_breakpoints(id, &exceptions)
+            .await
+            .unwrap();
+    }
+    let run = tokio::spawn(async move {
+        reported(run_supervisor.debug_reserved_language_at_with_data(
+            reservation,
+            source,
+            path.to_str(),
             None,
             move |event| {
                 let _ = tx.send(event);
@@ -2623,6 +2659,25 @@ impl Evaluating {
             .debug_dap_request(self.id, command, Some(arguments))
             .await
             .unwrap_or_else(|error| panic!("{command}: {error}"))
+    }
+
+    /// Choose the exceptions to break on from now on.
+    async fn break_on(&self, exceptions: &[&str]) {
+        let filters: Vec<String> = exceptions.iter().map(ToString::to_string).collect();
+        self.supervisor
+            .debug_set_exception_breakpoints(self.id, &filters)
+            .await
+            .unwrap();
+    }
+
+    fn assert_paused_on(&self, line: u32, id: &str, description: &str) {
+        assert_eq!(self.pause.line, Some(line));
+        assert_eq!(self.pause.reason, "exception");
+        let exception = self.pause.exception.as_ref().expect("no exception");
+        assert_eq!(
+            (exception.id.as_str(), exception.description.as_str()),
+            (id, description)
+        );
     }
 
     async fn step_over(&mut self) {
@@ -3758,7 +3813,7 @@ class Counter
 }
 "#;
     let mut script = pause_script("dbg-condition-timeout", SOURCE, &["var number = 1;"]).await;
-    let condition = codingpad_kernel_core::DebugBreakpoint {
+    let condition = DebugBreakpoint {
         line: 4,
         condition: Some("c.Slow".into()),
         revision: Some(1),
@@ -4002,4 +4057,183 @@ async fn csharp_debug_kernel_connects_under_load() {
         failures.len(),
         ROUNDS * PARALLEL
     );
+}
+
+const THROWING: &str = r#"var caught = 0;
+void Fail(string reason) => throw new InvalidOperationException(reason);
+try { throw new ArgumentException("caught here"); }
+catch (ArgumentException) { caught++; }
+try { int.Parse("nope"); }
+catch (FormatException) { caught++; }
+Console.WriteLine($"caught {caught}");
+Fail("nobody catches this");
+"#;
+
+#[tokio::test]
+async fn csharp_debug_uncaught_exceptions_pause_where_they_are_thrown() {
+    if skip_without_debug_adapter("csharp_debug_uncaught_exceptions_pause_where_they_are_thrown") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut script =
+        pause_script_with(dir, "uncaught", THROWING, &[], &["user-unhandled"], false).await;
+
+    // The two exceptions that the script catches went by.
+    script.assert_paused_on(2, "System.InvalidOperationException", "nobody catches this");
+    let stack: Vec<_> = script
+        .pause
+        .frames
+        .iter()
+        .map(|frame| (frame.name.as_str(), frame.line))
+        .collect();
+    assert_eq!(stack, [("Fail()", Some(2)), ("<top-level>", Some(8))]);
+
+    // The pause is like any other, whatever an evaluation throws.
+    let locals = script.read_locals().await;
+    assert!(
+        locals.iter().any(|row| row["name"] == "reason"),
+        "{locals:?}"
+    );
+    assert_eq!(script.value("reason.Length").await, 19);
+    let thrown = script.evaluate("int.Parse(reason)").await;
+    assert!(thrown.to_string().contains("FormatException"), "{thrown}");
+    assert_eq!(script.value("reason.Length").await, 19);
+    assert_eq!(script.stops, 1);
+
+    // The script still ends as it does under Run.
+    script
+        .supervisor
+        .debug_continue(script.id, None)
+        .await
+        .unwrap();
+    let error = script.written("nobody catches this").await;
+    assert_eq!(error["node"]["type"], "InvalidOperationException");
+    assert_eq!(error["node"]["traceback"][0]["line"], 2);
+    let (result, errors) = script.finish().await;
+    assert!(!result.ok && !result.stopped, "{errors}");
+}
+
+#[tokio::test]
+async fn csharp_debug_all_exceptions_pause_even_when_caught() {
+    if skip_without_debug_adapter("csharp_debug_all_exceptions_pause_even_when_caught") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = pause_script_with(dir, "all", THROWING, &[], &["all"], true).await;
+    script.assert_paused_on(3, "System.ArgumentException", "caught here");
+    assert!(script.pause.all_frames[0].script);
+
+    // Stepping goes on where the exception is caught, which .NET 11 refuses to.
+    let step = script.supervisor.debug_step_over(script.id, None).await;
+    println!("step from an exception: {step:?}");
+    match step {
+        Ok(()) => {
+            script.pause =
+                next_pause(&mut script.events, &mut script.dumps, &mut script.stops).await;
+            assert_eq!(
+                (script.pause.line, script.pause.reason.as_str()),
+                (Some(4), "step")
+            );
+            assert_eq!(script.pause.exception, None);
+        }
+        Err(error) => {
+            assert!(error.contains("can't step from this exception"), "{error}");
+            // The pause is still there. (netcoredbg has no locals at this one.)
+            assert_eq!(script.value("1 + 1").await, 2);
+        }
+    }
+
+    // Thrown by the library, so shown at the line that called it.
+    script.resume().await;
+    assert_eq!(script.pause.line, Some(5));
+    let exception = script.pause.exception.as_ref().unwrap();
+    assert_eq!(exception.id, "System.FormatException");
+    assert!(exception.description.contains("nope"), "{exception:?}");
+    assert!(!script.pause.all_frames[0].script);
+    assert_eq!(script.pause.frames[0].name, "<top-level>");
+    assert_eq!(script.value("caught").await, 1);
+
+    // Turned off while paused: the uncaught one no longer pauses either.
+    script.break_on(&[]).await;
+    script
+        .supervisor
+        .debug_continue(script.id, None)
+        .await
+        .unwrap();
+    script.output("caught 2").await;
+    let (result, errors) = script.finish().await;
+    assert!(!result.ok && !result.stopped, "{errors}");
+}
+
+#[tokio::test]
+async fn csharp_debug_exceptions_pause_in_async_code_and_other_threads() {
+    if skip_without_debug_adapter("csharp_debug_exceptions_pause_in_async_code_and_other_threads") {
+        return;
+    }
+    let source = r#"var ready = 1;
+async Task Load() { await Task.Yield(); throw new TimeoutException("too late"); }
+try { await Load(); } catch (TimeoutException) { }
+var thread = new Thread(() => throw new InvalidOperationException("elsewhere"));
+thread.Start();
+thread.Join();
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = pause_script_with(dir, "async", source, &["var ready = 1;"], &[], false).await;
+    assert_eq!(script.pause.exception, None);
+    script.break_on(&["all"]).await;
+    script.resume().await;
+    script.assert_paused_on(2, "System.TimeoutException", "too late");
+
+    script.break_on(&["user-unhandled"]).await;
+    script.resume().await;
+    script.assert_paused_on(4, "System.InvalidOperationException", "elsewhere");
+    script.supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn csharp_debug_results_stay_explorable_after_breaking_on_exceptions() {
+    if skip_without_debug_adapter(
+        "csharp_debug_results_stay_explorable_after_breaking_on_exceptions",
+    ) {
+        return;
+    }
+    let source = r#"var before = 1;
+new Broken().Dump();
+class Broken { public int Value => throw new InvalidOperationException("broken getter"); }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = pause_script_with(dir, "lazy", source, &["var before = 1;"], &[], false).await;
+    script.break_on(&["all"]).await;
+    script
+        .supervisor
+        .debug_continue(script.id, None)
+        .await
+        .unwrap();
+    let dump = script.written("lazy").await;
+    let handle = dump["node"]["fields"][0]["value"]["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let result = timeout(Duration::from_secs(30), &mut script.run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(result.ok);
+
+    // Toggling now must not reach the kernel, which nobody would resume.
+    script.break_on(&["all"]).await;
+    let page = timeout(
+        Duration::from_secs(10),
+        script.supervisor.expand(script.id, &handle, None, None),
+    )
+    .await
+    .expect("The retained kernel paused on an exception")
+    .unwrap();
+    assert!(
+        page.node.to_string().contains("broken getter"),
+        "{}",
+        page.node
+    );
+    script.supervisor.shutdown().await;
 }

@@ -12,7 +12,9 @@ mod source;
 
 pub(crate) use build_cache::BuildCache;
 pub use debugger::resolve_rust_debug_adapter;
-pub(crate) use debugger::{debug, resolve_rust_debug_adapter_with_resources, Debugger};
+pub(crate) use debugger::{
+    debug, resolve_rust_debug_adapter_with_resources, unannounced_panic, Debugger,
+};
 pub(crate) use dumps::Dumps;
 pub(crate) use editor::{analyzer_command, RustShadowProject};
 pub(crate) use manifest::{frontmatter, Manifest};

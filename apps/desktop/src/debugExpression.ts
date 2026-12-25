@@ -171,6 +171,7 @@ function pythonCodeBefore(source: string, offset: number): string | null {
         const named = name?.exec(source);
         // A backslash doesn't escape the brace of an f-string's expression.
         if (named) next = index + named[0].length;
+        else if (rest("\\\r\n")) next = index + 3;
         else if (!top.format || !/[{}]/.test(source[next] ?? "")) next = index + 2;
       } else if (top.format && (rest("{{") || rest("}}"))) {
         next = index + 2;

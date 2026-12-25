@@ -85,6 +85,12 @@ test.each([
   ['x = 1 if"a"else ^b', "b"],
   // An unterminated string ends with its line.
   ["s = 'oops\n^b", "b"],
+  ["s = 'oops\r\n^b", "b"],
+  // A backslash continues it, whichever way the script's lines end.
+  ['s = "a\\\nb" + ^b', "b"],
+  ['s = "a\\\r\nb" + ^b', "b"],
+  ['s = r"a\\\r\nb" + ^b', "b"],
+  ['s = f"a\\\r\n{^b}"', "b"],
   ["a <^b", "b"],
   ["^a<b", "a"],
   ["{^key: 1}", "key"],
@@ -144,6 +150,7 @@ test.each([
   "'''\n\"peo^ple\"\n'''",
   'r"peo^ple"',
   'r"\\" peo^ple"',
+  '"a\\\r\npeo^ple"',
   '^f"{x}"',
   'b"peo^ple"',
   '"{peo^ple}"',

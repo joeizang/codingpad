@@ -14,8 +14,10 @@ on:
       - apps/desktop/src-tauri/src/main.rs
       - apps/desktop/src-tauri/build.rs
       - crates/kernel-core/src/csharp.rs
+      - crates/kernel-core/src/dap.rs
       - crates/kernel-core/src/lib.rs
       - crates/kernel-core/src/rust/codingpad_debug.py
+      - crates/kernel-core/src/rust/debug_eval.rs
       - crates/kernel-core/src/rust/debugger.rs
       - justfile
       - THIRD_PARTY_NOTICES.md

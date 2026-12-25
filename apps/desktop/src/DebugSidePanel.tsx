@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Bug, Braces, Eye, EyeOff, Layers, SquareTerminal } from "lucide-react";
 import { EvaluateBox } from "./DebugEvaluation";
+import type { DebugLanguage } from "./debugExpression";
 import { DebugVariables, type VariableInspection } from "./DebugVariables";
 import type { DebugStackFrame } from "./protocol";
 
@@ -13,6 +14,7 @@ export type DebugSidePanelProps = {
   /** Whether Variables and Evaluate work for the script's language. */
   inspectable?: boolean;
   inspection?: Omit<VariableInspection, "frameId">;
+  language?: DebugLanguage;
   onSelectFrame: (frame: DebugStackFrame) => void;
 };
 
@@ -49,10 +51,11 @@ export function DebugSidePanel({
   selectedFrameId,
   inspectable = true,
   inspection,
+  language = "csharp",
   onSelectFrame,
 }: DebugSidePanelProps) {
   const [showExternal, setShowExternal] = useState(false);
-  // An evaluation can change what Variables shows, and dncdbg pages a large
+  // A C# evaluation can change what Variables shows, and dncdbg pages a large
   // list by its path, so reload instead of paging a replaced object.
   const [evaluations, setEvaluations] = useState(0);
 
@@ -113,7 +116,9 @@ export function DebugSidePanel({
               </div>
               <EvaluateBox
                 inspection={inspected}
-                onEvaluated={() => setEvaluations((count) => count + 1)}
+                language={language}
+                // Evaluating Rust only reads memory, so what Variables shows still holds.
+                onEvaluated={language === "csharp" ? () => setEvaluations((count) => count + 1) : undefined}
               />
             </section>
           </>
@@ -134,7 +139,7 @@ export function DebugSidePanel({
                 aria-pressed={showExternal}
                 title={
                   showExternal
-                    ? "Hide external (runtime, package, and kernel) frames"
+                    ? "Hide external (runtime, library, and kernel) frames"
                     : `Show ${externalCount} external frame${externalCount === 1 ? "" : "s"}`
                 }
                 onClick={() => setShowExternal((current) => !current)}

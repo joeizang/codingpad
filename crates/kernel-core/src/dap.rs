@@ -47,6 +47,9 @@ const CORDBG_E_BAD_THREAD_STATE: &str = "0x8013132d";
 /// How long a resume keeps draining thread exits before reporting the failure.
 const THREAD_EXIT_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
+/// Keeps Python from writing `__pycache__` folders.
+pub(crate) const NO_PYTHON_BYTECODE: &str = "PYTHONDONTWRITEBYTECODE";
+
 /// Language-agnostic launch description for starting a DAP debug adapter.
 #[derive(Clone, Debug)]
 pub struct DapAdapterLaunch {
@@ -59,14 +62,118 @@ pub struct DapAdapterLaunch {
     pub format_script_frame_name: Option<fn(&str) -> String>,
     pub(crate) continuation_paging: bool,
     pub(crate) evaluate_conditions_on_stop: bool,
+    /// For an adapter that needs conditions rewritten before it can evaluate them.
+    pub(crate) condition_calls: Option<ConditionCalls>,
     pub(crate) capture_runtime_type: bool,
     pub(crate) format_variable: Option<fn(&mut Value)>,
+    /// Drops what the user shouldn't see from all the rows of a reply, given the
+    /// command it answers, before they are divided into pages.
+    pub(crate) filter_rows: Option<fn(&str, &mut Vec<Value>)>,
     /// For an adapter that can't resume while a thread's exit is still
     /// unreported: an expression that runs the debuggee, but none of the user's
     /// code, when evaluated.
     pub(crate) thread_exit_drain: Option<&'static str>,
     /// Sees every reply about a pause before its caller does.
     pub(crate) watch_reply: Option<ReplyWatcher>,
+    /// For an adapter that debugs a generated copy of the script.
+    pub(crate) line_map: Option<Arc<LineMap>>,
+    /// The adapter debugs machine code, as LLDB does. A source line can then
+    /// have several breakpoint locations, signals stop the debuggee, and the
+    /// debuggee is outside the adapter's process group.
+    pub(crate) native_code: bool,
+}
+
+/// Turns a breakpoint's condition into expressions for the adapter.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConditionCalls {
+    /// Set on the breakpoint, so that the debuggee doesn't stop while the
+    /// condition is false. It is true if the condition can't be evaluated.
+    pub(crate) on_breakpoint: fn(&str) -> String,
+    /// Evaluated once the debuggee has stopped. It fails, saying why, if the
+    /// condition can't be evaluated.
+    pub(crate) on_stop: fn(&str) -> String,
+}
+
+/// A collection whose items are too many for the adapter to list in the time it
+/// allows itself, so that a page of them has to be read item by item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LargeCollection {
+    pub(crate) length: u64,
+    /// How to read its items, if there is a way.
+    pub(crate) items: Option<CollectionItems>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CollectionItems {
+    /// An expression for the collection.
+    pub(crate) expression: String,
+    /// Whether the adapter wrote the expression, rather than the user. It
+    /// numbers the entries of a map, where the user gives a key.
+    pub(crate) adapter_path: bool,
+    /// Whether the items have names other than their positions.
+    pub(crate) named: bool,
+}
+
+/// How lines in the editor correspond to lines in the source file the adapter
+/// sees. Lines count from 1. Everything outside this module uses editor lines.
+#[derive(Debug)]
+pub(crate) struct LineMap {
+    to_adapter: Vec<Option<u32>>,
+    to_editor: Vec<Option<u32>>,
+    pub(crate) inline: Option<InlineCode>,
+}
+
+/// Generated code that shares its line with the user's, which it follows.
+#[derive(Debug)]
+pub(crate) struct InlineCode {
+    /// The line in the adapter's source, and byte columns counting from 1.
+    pub(crate) line: u32,
+    pub(crate) columns: std::ops::Range<u32>,
+    /// Whether the user's part of the line has no statements.
+    pub(crate) alone: bool,
+}
+
+impl LineMap {
+    /// Build the map from the editor line behind each line of the adapter's
+    /// source, or `None` for a generated line.
+    pub(crate) fn new(to_editor: Vec<Option<u32>>) -> Self {
+        let mut to_adapter =
+            vec![None; to_editor.iter().flatten().max().map_or(0, |&n| n as usize)];
+        for (index, line) in to_editor.iter().enumerate() {
+            // When a line was split around generated code, its statements are
+            // in the last part. Only crate attributes come before the wrapper.
+            if let Some(slot) = line.and_then(|line| to_adapter.get_mut(line as usize - 1)) {
+                *slot = u32::try_from(index + 1).ok();
+            }
+        }
+        Self {
+            to_adapter,
+            to_editor,
+            inline: None,
+        }
+    }
+
+    pub(crate) fn to_adapter(&self, line: u32) -> Option<u32> {
+        Self::look_up(&self.to_adapter, line)
+    }
+
+    pub(crate) fn to_editor(&self, line: u32) -> Option<u32> {
+        Self::look_up(&self.to_editor, line)
+    }
+
+    /// Whether a position in the adapter's source is in generated code. Windows
+    /// debug information has no columns.
+    fn is_generated(&self, line: u32, column: Option<u32>) -> bool {
+        self.to_editor(line).is_none()
+            || self.inline.as_ref().is_some_and(|inline| {
+                inline.line == line
+                    && column.map_or(inline.alone, |column| inline.columns.contains(&column))
+            })
+    }
+
+    fn look_up(lines: &[Option<u32>], line: u32) -> Option<u32> {
+        *lines.get(usize::try_from(line).ok()?.checked_sub(1)?)?
+    }
 }
 
 /// Given the command, the adapter's reply and how long it was busy with the
@@ -310,7 +417,10 @@ pub(crate) struct DapClient {
     tx: mpsc::UnboundedSender<Value>,
     writer_task: tokio::task::AbortHandle,
     evaluate_conditions_on_stop: bool,
+    condition_calls: Option<ConditionCalls>,
     thread_exit_drain: Option<&'static str>,
+    line_map: Option<Arc<LineMap>>,
+    native_code: bool,
     next_seq: AtomicU64,
     pending: PendingRequests,
     resumes: Arc<std::sync::Mutex<Resumes>>,
@@ -318,7 +428,7 @@ pub(crate) struct DapClient {
     debuggee_pid: Arc<AtomicU32>,
     /// Holds the adapter and everything it starts. Closing it ends them.
     #[cfg(windows)]
-    job: Option<Job>,
+    job: std::sync::Mutex<Option<Job>>,
 }
 
 impl DapClient {
@@ -326,6 +436,7 @@ impl DapClient {
     pub(crate) fn spawn(
         program: &Path,
         args: &[String],
+        native_code: bool,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Value>), String> {
         let mut command = Command::new(program);
         command
@@ -334,6 +445,11 @@ impl DapClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if native_code {
+            // LLDB's Python would cache bytecode inside the installed app, and
+            // the Windows uninstaller leaves files behind that it didn't install.
+            command.env(NO_PYTHON_BYTECODE, "1");
+        }
         // A session of its own also makes the adapter a group leader, as
         // `kill_process_tree` expects. debugpy moves the debuggee to another
         // group and puts that in the foreground of any terminal the app was
@@ -370,11 +486,11 @@ impl DapClient {
                 }
             });
         }
-        #[cfg_attr(not(windows), allow(unused_mut))]
         let (mut client, events) = Self::from_streams(stdout, stdin, Some(child));
+        client.native_code = native_code;
         #[cfg(windows)]
         {
-            client.job = job;
+            client.job = std::sync::Mutex::new(job);
         }
         Ok((client, events))
     }
@@ -434,14 +550,8 @@ impl DapClient {
                         }
                     }
                     Some("event") => {
-                        if message.get("event").and_then(Value::as_str) == Some("process") {
-                            if let Some(pid) = message
-                                .pointer("/body/systemProcessId")
-                                .and_then(Value::as_u64)
-                                .and_then(|value| u32::try_from(value).ok())
-                            {
-                                pid_reader.store(pid, Ordering::SeqCst);
-                            }
+                        if let Some(pid) = launched_process_id(&message) {
+                            pid_reader.store(pid, Ordering::SeqCst);
                         }
                         let events = resumes_reader
                             .lock()
@@ -482,14 +592,17 @@ impl DapClient {
             tx: write_tx,
             writer_task: writer_task.abort_handle(),
             evaluate_conditions_on_stop: false,
+            condition_calls: None,
             thread_exit_drain: None,
+            line_map: None,
+            native_code: false,
             next_seq: AtomicU64::new(1),
             pending,
             resumes,
             child: Arc::new(Mutex::new(child)),
             debuggee_pid,
             #[cfg(windows)]
-            job: None,
+            job: std::sync::Mutex::new(None),
         };
         (client, event_rx)
     }
@@ -575,9 +688,12 @@ impl DapClient {
     ) -> Result<Value, String> {
         let breakpoints: Vec<Value> = breakpoints
             .iter()
-            .map(|breakpoint| match &breakpoint.condition {
-                Some(condition) => json!({ "line": breakpoint.line, "condition": condition }),
-                None => json!({ "line": breakpoint.line }),
+            .map(|breakpoint| {
+                let line = self.adapter_line(breakpoint.line);
+                match &breakpoint.condition {
+                    Some(condition) => json!({ "line": line, "condition": condition }),
+                    None => json!({ "line": line }),
+                }
             })
             .collect();
         self.request(
@@ -588,6 +704,14 @@ impl DapClient {
             })),
         )
         .await
+    }
+
+    /// The line of the adapter's source for an editor line, if it has one.
+    fn adapter_line(&self, line: u32) -> Option<u32> {
+        match &self.line_map {
+            Some(map) => map.to_adapter(line),
+            None => Some(line),
+        }
     }
 
     pub(crate) async fn configuration_done(&self) -> Result<Value, String> {
@@ -693,6 +817,9 @@ impl DapClient {
         if !exited {
             self.kill().await;
         }
+        // Run also ends what the script left behind here.
+        #[cfg(windows)]
+        drop(self.lock_job().take());
     }
 
     /// Forcefully end the adapter and debuggee without hanging or leaking processes.
@@ -703,13 +830,12 @@ impl DapClient {
     }
 
     async fn kill(&self) {
-        let pid = self.debuggee_pid.swap(0, Ordering::SeqCst);
-        if pid != 0 {
-            kill_pid(pid);
-        }
+        self.terminate_job();
+        self.kill_debuggee();
         let child = self.child.lock().await.take();
         if let Some(mut child) = child {
             let session = child.id();
+            self.kill_debug_servers(&child);
             kill_process_tree(&mut child);
             if let Some(session) = session {
                 let _ = timeout(DAP_KILL_TIMEOUT, async {
@@ -723,17 +849,62 @@ impl DapClient {
         }
     }
 
+    /// End the adapter, its debug server and the debuggee at once, wherever the
+    /// debuggee is in starting and whichever of them have already exited.
+    fn terminate_job(&self) {
+        #[cfg(windows)]
+        if self
+            .lock_job()
+            .as_ref()
+            .is_some_and(|job| job.terminate().is_ok())
+        {
+            // Nothing is left to find by process ID.
+            self.debuggee_pid.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(windows)]
+    fn lock_job(&self) -> std::sync::MutexGuard<'_, Option<Job>> {
+        self.job.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn kill_debuggee(&self) {
+        let pid = self.debuggee_pid.swap(0, Ordering::SeqCst);
+        if pid == 0 {
+            return;
+        }
+        // Processes the debuggee started outlive it, so end its group too.
+        #[cfg(unix)]
+        if self.native_code {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        kill_pid(pid);
+    }
+
+    /// LLDB debugs through a server process, and neither that nor the debuggee is
+    /// in the adapter's process group. While the debuggee is starting, its
+    /// process ID isn't known yet either.
+    fn kill_debug_servers(&self, adapter: &Child) {
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = adapter.id().filter(|_| self.native_code) {
+            kill_descendants(pid);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = adapter;
+    }
+
     /// Synchronous best-effort teardown for `Drop` paths so neither the adapter
     /// nor the debuggee can be orphaned if a session is dropped without awaiting.
     pub(crate) fn terminate_sync(&self) {
         self.writer_task.abort();
-        let pid = self.debuggee_pid.swap(0, Ordering::SeqCst);
-        if pid != 0 {
-            kill_pid(pid);
-        }
+        self.terminate_job();
+        self.kill_debuggee();
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(mut child) = guard.take() {
                 let session = child.id();
+                self.kill_debug_servers(&child);
                 kill_process_tree(&mut child);
                 if let Some(session) = session {
                     self.kill_session(session);
@@ -754,7 +925,7 @@ impl DapClient {
         #[cfg(target_os = "linux")]
         return kill_linux_session(leader);
         #[cfg(windows)]
-        return self.job.as_ref().is_some_and(Job::kill);
+        return self.lock_job().as_ref().is_some_and(Job::kill);
         #[cfg(not(any(target_os = "linux", windows)))]
         return false;
     }
@@ -763,6 +934,23 @@ impl DapClient {
 impl Drop for DapClient {
     fn drop(&mut self) {
         self.terminate_sync();
+    }
+}
+
+/// The debuggee's process ID, once an adapter event gives it.
+fn launched_process_id(message: &Value) -> Option<u32> {
+    let body = &message["body"];
+    match message["event"].as_str()? {
+        "process" => u32::try_from(body["systemProcessId"].as_u64()?).ok(),
+        // CodeLLDB sends no `process` event, only this console message.
+        "output" if body["category"] == "console" => {
+            let (pid, _) = body["output"]
+                .as_str()?
+                .strip_prefix("Launched process ")?
+                .split_once(" from ")?;
+            pid.parse().ok()
+        }
+        _ => None,
     }
 }
 
@@ -831,6 +1019,52 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// Kill everything a process has started, leaving the process itself stopped.
+#[cfg(target_os = "linux")]
+fn kill_descendants(root: u32) {
+    let signal = |pid: u32, signal| unsafe {
+        libc::kill(pid as i32, signal);
+    };
+    // Stop each process before listing its children, so it can't add any.
+    signal(root, libc::SIGSTOP);
+    let mut tree = vec![root];
+    loop {
+        let known = tree.len();
+        for (pid, parent) in process_parents() {
+            if tree.contains(&parent) && !tree.contains(&pid) {
+                signal(pid, libc::SIGSTOP);
+                tree.push(pid);
+            }
+        }
+        if tree.len() == known {
+            break;
+        }
+    }
+    for &pid in &tree[1..] {
+        signal(pid, libc::SIGKILL);
+    }
+}
+
+/// Every process ID with its parent's.
+#[cfg(target_os = "linux")]
+fn process_parents() -> Vec<(u32, u32)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read(entry.path().join("stat")).ok()?;
+            // "pid (name) state parent …", where the name can contain anything.
+            let name_end = stat.iter().rposition(|&byte| byte == b')')?;
+            let fields = std::str::from_utf8(&stat[name_end + 1..]).ok()?;
+            let parent = fields.split_whitespace().nth(1)?.parse().ok()?;
+            Some((pid, parent))
+        })
+        .collect()
+}
+
 /// Shared breakpoint state between `Supervisor::debug_set_breakpoints` and an
 /// initializing or active `DapSession`. Queues toggles made during startup so
 /// the latest set is applied before `configurationDone` without losing edits.
@@ -846,6 +1080,7 @@ struct BreakpointInner {
     version: u64,
     applied_version: Option<u64>,
     session: Option<Arc<DapSession>>,
+    line_map: Option<Arc<LineMap>>,
 }
 
 struct AppliedBreakpoint {
@@ -881,13 +1116,17 @@ enum ConditionResume {
     Resumed,
 }
 
-fn bound_breakpoint_line(body: &Value) -> Option<u32> {
+fn bound_breakpoint_line(body: &Value, line_map: Option<&LineMap>) -> Option<u32> {
     if body["verified"].as_bool() == Some(false) {
         return None;
     }
-    u32::try_from(body["line"].as_u64()?)
+    let line = u32::try_from(body["line"].as_u64()?)
         .ok()
-        .filter(|line| *line > 0)
+        .filter(|line| *line > 0)?;
+    match line_map {
+        Some(map) => map.to_editor(line),
+        None => Some(line),
+    }
 }
 
 fn condition_error_message(message: &str, condition: &str) -> Option<String> {
@@ -934,6 +1173,7 @@ impl BreakpointState {
                 version: 0,
                 applied_version: None,
                 session: None,
+                line_map: None,
             }),
             apply_lock: Mutex::new(()),
         }
@@ -980,6 +1220,7 @@ impl BreakpointState {
                     .latest
                     .iter()
                     .filter(|breakpoint| !inner.disabled.contains(*breakpoint))
+                    .filter(|breakpoint| client.adapter_line(breakpoint.line).is_some())
                     .cloned()
                     .collect::<Vec<_>>();
                 // netcoredbg may keep an old binding when duplicate requests
@@ -1009,7 +1250,16 @@ impl BreakpointState {
                 let mut lines = HashSet::new();
                 wire.retain(|breakpoint| lines.insert(breakpoint.line));
                 for breakpoint in &mut wire {
-                    breakpoint.condition = None;
+                    let shared = breakpoints
+                        .iter()
+                        .filter(|other| other.line == breakpoint.line)
+                        .nth(1)
+                        .is_some();
+                    let calls = client.condition_calls.filter(|_| !shared);
+                    breakpoint.condition = breakpoint
+                        .condition
+                        .take()
+                        .and_then(|condition| Some((calls?.on_breakpoint)(&condition)));
                 }
             }
             let response = client.set_breakpoints(source_path, &wire).await?;
@@ -1035,10 +1285,11 @@ impl BreakpointState {
                     AppliedBreakpoint {
                         requested,
                         id: result["id"].as_i64(),
-                        bound_line: bound_breakpoint_line(result),
+                        bound_line: bound_breakpoint_line(result, client.line_map.as_deref()),
                     }
                 })
                 .collect();
+            inner.line_map = client.line_map.clone();
             inner.applied_version = version;
         }
     }
@@ -1053,8 +1304,12 @@ impl BreakpointState {
         let id = failure["id"].as_i64()?;
         let _apply = self.apply_lock.lock().await;
         let mut inner = self.inner.lock().await;
-        let Some(message) = failure["message"].as_str() else {
-            let bound_line = bound_breakpoint_line(failure);
+        let bound_line = bound_breakpoint_line(failure, inner.line_map.as_deref());
+        // CodeLLDB describes every binding this way.
+        let message = failure["message"]
+            .as_str()
+            .filter(|message| !message.starts_with("Resolved locations: "));
+        let Some(message) = message else {
             for applied in inner
                 .applied
                 .iter_mut()
@@ -1079,7 +1334,7 @@ impl BreakpointState {
         if matches.next().is_some() {
             return None;
         }
-        let line = bound_breakpoint_line(failure).or(applied.bound_line);
+        let line = bound_line.or(applied.bound_line);
         let breakpoint = applied.requested.clone();
         inner.disabled.insert(breakpoint.clone());
         inner.version = inner.version.wrapping_add(1);
@@ -1147,23 +1402,31 @@ impl BreakpointState {
             Ok(guard) => guard,
             Err(_) => return outcome,
         };
+        let mut arguments = json!({ "context": "watch" });
+        // dncdbg supplies the last stopped thread's top frame when frameId is
+        // omitted. The event loop processes this stop before resuming.
+        if session.client.native_code {
+            let Ok(stack) = session.client.stack_trace(thread_id, 0, 1).await else {
+                return outcome;
+            };
+            arguments["frameId"] = stack["stackFrames"][0]["id"].clone();
+        }
         let mut stop = false;
         for breakpoint in &applicable {
             let Some(condition) = &breakpoint.condition else {
                 stop = true;
                 continue;
             };
-            // dncdbg supplies the last stopped thread's top frame when frameId
-            // is omitted. The event loop processes this stop before resuming.
+            arguments["expression"] = match session.client.condition_calls {
+                Some(calls) => (calls.on_stop)(condition).into(),
+                None => condition.as_str().into(),
+            };
             let result = session
                 .watched_request(
                     "evaluate",
                     session
                         .client
-                        .send_request(
-                            "evaluate",
-                            Some(json!({ "expression": condition, "context": "watch" })),
-                        )
+                        .send_request("evaluate", Some(arguments.clone()))
                         .await,
                     crate::csharp_debug_eval::TIMEOUT,
                 )
@@ -1290,6 +1553,7 @@ struct JmcState {
     auto_steps: u32,
     origin: Option<StepOrigin>,
     stepped_out_of_external: bool,
+    passed_generated_code: bool,
     last_external_stop: Option<ExternalStopSignature>,
     last_paused_location: Option<PausedLocation>,
     /// Set when JMC falls back to pausing at the topmost script frame while the
@@ -1305,6 +1569,7 @@ impl JmcState {
         self.auto_steps = 0;
         self.origin = None;
         self.stepped_out_of_external = false;
+        self.passed_generated_code = false;
         self.last_external_stop = None;
         self.paused_in_external = false;
         if !keep_last_location {
@@ -1327,7 +1592,10 @@ struct PauseState {
     /// `evaluateName`s of the arrays and lists whose pages can be read directly.
     paged_paths: HashMap<i64, String>,
     variable_pages: HashMap<i64, BTreeMap<u64, i64>>,
+    large_collections: HashMap<i64, LargeCollection>,
     jmc: JmcState,
+    /// Survives a resume, unlike the rest of the pause. Native code only.
+    last_script_stop: Option<ScriptStop>,
 }
 
 impl PauseState {
@@ -1341,6 +1609,7 @@ impl PauseState {
         self.outdated_locals.clear();
         self.paged_paths.clear();
         self.variable_pages.clear();
+        self.large_collections.clear();
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -1363,6 +1632,56 @@ struct StepOrigin {
     from_fallback_pause: bool,
 }
 
+/// Where a thread last stopped at a line of the script, in machine code.
+#[derive(Clone, Debug)]
+struct ScriptStop {
+    thread_id: i64,
+    function: String,
+    line: Option<u32>,
+    depth: usize,
+    address: u64,
+    at_breakpoint: bool,
+}
+
+impl ScriptStop {
+    fn new(
+        thread_id: i64,
+        reason: &str,
+        stack_trace: &Value,
+        frames: &[DebugStackFrame],
+    ) -> Option<Self> {
+        let top = frames.first()?;
+        let address = stack_trace
+            .pointer("/stackFrames/0/instructionPointerReference")?
+            .as_str()?
+            .strip_prefix("0x")?;
+        Some(Self {
+            thread_id,
+            function: top.name.clone(),
+            line: top.line,
+            depth: frames.len(),
+            address: u64::from_str_radix(address, 16).ok()?,
+            at_breakpoint: reason == "breakpoint",
+        })
+    }
+
+    /// Whether this is a breakpoint stop in the same execution of the line as
+    /// the previous stop. LLDB gives a line such as `println!("{x}")` several
+    /// breakpoint locations, in ascending order, and running the line again
+    /// starts back at the first. It also reports a location that a step has
+    /// just reached once more, before running anything.
+    fn repeats(&self, previous: &Self) -> bool {
+        let advanced = self.address > previous.address
+            || self.address == previous.address && !previous.at_breakpoint;
+        self.at_breakpoint
+            && advanced
+            && self.thread_id == previous.thread_id
+            && self.line == previous.line
+            && self.depth == previous.depth
+            && self.function == previous.function
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct ExternalStopSignature {
     source: Option<String>,
@@ -1383,6 +1702,7 @@ pub(crate) struct DapSession {
     continuation_paging: bool,
     capture_runtime_type: bool,
     format_variable: Option<fn(&mut Value)>,
+    filter_rows: Option<fn(&str, &mut Vec<Value>)>,
     pause_state: Mutex<PauseState>,
     load_locals: Mutex<()>,
     /// Held across each sequence of requests that evaluates an expression. A
@@ -1418,9 +1738,12 @@ impl DapSession {
         breakpoints: &BreakpointState,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(Self, Vec<Value>, mpsc::UnboundedReceiver<Value>), String> {
-        let (mut client, events) = DapClient::spawn(&launch.program, &launch.args)?;
+        let (mut client, events) =
+            DapClient::spawn(&launch.program, &launch.args, launch.native_code)?;
         client.evaluate_conditions_on_stop = launch.evaluate_conditions_on_stop;
+        client.condition_calls = launch.condition_calls;
         client.thread_exit_drain = launch.thread_exit_drain;
+        client.line_map = launch.line_map;
         let (mut session, buffered_events, events) = Self::handshake(
             client,
             events,
@@ -1437,6 +1760,7 @@ impl DapSession {
         session.continuation_paging = launch.continuation_paging;
         session.capture_runtime_type = launch.capture_runtime_type;
         session.format_variable = launch.format_variable;
+        session.filter_rows = launch.filter_rows;
         Ok((session, buffered_events, events))
     }
 
@@ -1550,6 +1874,7 @@ impl DapSession {
                 continuation_paging: false,
                 capture_runtime_type: false,
                 format_variable: None,
+                filter_rows: None,
                 pause_state: Mutex::new(PauseState::default()),
                 load_locals: Mutex::default(),
                 evaluation: Mutex::default(),
@@ -1619,6 +1944,10 @@ impl DapSession {
     ///   If the bound is hit, a stuck external frame repeats, or `stepOut` fails
     ///   while script frames remain, pause at the topmost script frame with a
     ///   short run-output note instead of silently continuing.
+    /// - If a step ends in code generated around the script's, step past it, and
+    ///   then finish the user's action if that returns to the line it began on.
+    /// - In native code, a signal pauses at the topmost script frame at once, and
+    ///   a breakpoint's later locations on the line already paused at are skipped.
     /// - If no script frame remains on the stack (e.g., stepped out of top
     ///   level or over the last line into kernel code), issue `continue` so the
     ///   run finishes normally without pausing outside the script.
@@ -1651,6 +1980,7 @@ impl DapSession {
                     body,
                     &self.source_path,
                     self.saved_path.as_deref(),
+                    self.client.line_map.as_deref(),
                     self.format_script_frame_name,
                 )
             },
@@ -1713,14 +2043,30 @@ impl DapSession {
             };
         }
 
+        if reason == "step"
+            && self
+                .step_past_generated_code(thread_id, &stack_body, &all_frames)
+                .await
+        {
+            return StoppedOutcome::AutoResumed;
+        }
+        let signalled = self.client.native_code && reason == "exception";
         if let Some(top) = all_frames.first().filter(|frame| frame.script) {
+            if self.client.native_code
+                && self
+                    .skip_repeated_location(thread_id, &reason, &stack_body, &all_frames)
+                    .await
+            {
+                return StoppedOutcome::AutoResumed;
+            }
             let follow_up_action = {
                 let mut state = self.pause_state.lock().await;
                 let returned_to_origin_line = !condition_stop
-                    && state.jmc.stepped_out_of_external
                     && state.jmc.auto_steps < MAX_JMC_AUTO_STEPS
                     && state.jmc.origin.as_ref().is_some_and(|origin| {
-                        (origin.from_fallback_pause || origin.action == StepAction::Into)
+                        let returned = state.jmc.stepped_out_of_external
+                            && (origin.from_fallback_pause || origin.action == StepAction::Into);
+                        (returned || state.jmc.passed_generated_code)
                             && origin.line == top.line
                             && origin.script_depth == script_frames.len()
                     });
@@ -1728,6 +2074,7 @@ impl DapSession {
                     let origin = state.jmc.origin.as_ref().cloned();
                     state.jmc.auto_steps += 1;
                     state.jmc.stepped_out_of_external = false;
+                    state.jmc.passed_generated_code = false;
                     state.jmc.last_external_stop = None;
                     state.jmc.paused_in_external = false;
                     if origin
@@ -1775,7 +2122,11 @@ impl DapSession {
             let can_step_out = {
                 let mut state = self.pause_state.lock().await;
                 let stuck = signature.is_some() && state.jmc.last_external_stop == signature;
-                if !condition_stop && state.jmc.auto_steps < MAX_JMC_AUTO_STEPS && !stuck {
+                if !condition_stop
+                    && !signalled
+                    && state.jmc.auto_steps < MAX_JMC_AUTO_STEPS
+                    && !stuck
+                {
                     state.jmc.auto_steps += 1;
                     state.jmc.stepped_out_of_external = true;
                     state.jmc.last_external_stop = signature;
@@ -1803,7 +2154,9 @@ impl DapSession {
                     frames: script_frames,
                     all_frames,
                 },
-                note: note.or_else(|| (!condition_stop).then(|| JMC_EXTERNAL_PAUSE_NOTE.into())),
+                note: note.or_else(|| {
+                    (!condition_stop && !signalled).then(|| JMC_EXTERNAL_PAUSE_NOTE.into())
+                }),
             };
         }
 
@@ -1816,6 +2169,76 @@ impl DapSession {
         }
         let _ = self.client.continue_execution(thread_id).await;
         StoppedOutcome::AutoResumed
+    }
+
+    /// Keep stepping when a step ends in code generated around the script's, such
+    /// as the start of its `main`. True if it resumed.
+    async fn step_past_generated_code(
+        &self,
+        thread_id: i64,
+        stack_body: &Result<Value, String>,
+        frames: &[DebugStackFrame],
+    ) -> bool {
+        let (Some(map), Ok(body), Some(top)) = (&self.client.line_map, stack_body, frames.first())
+        else {
+            return false;
+        };
+        let position = |name: &str| {
+            let value = body["stackFrames"][0][name].as_u64()?;
+            u32::try_from(value).ok().filter(|value| *value > 0)
+        };
+        let in_source = top
+            .source
+            .as_deref()
+            .is_some_and(|path| paths_match(path, &self.source_path));
+        let generated = in_source
+            && position("line").is_some_and(|line| map.is_generated(line, position("column")));
+        if !generated {
+            return false;
+        }
+        {
+            let mut state = self.pause_state.lock().await;
+            if state.jmc.origin.is_none() || state.jmc.auto_steps >= MAX_JMC_AUTO_STEPS {
+                return false;
+            }
+            state.jmc.auto_steps += 1;
+            state.jmc.passed_generated_code = true;
+        }
+        // Whatever the user asked for, never step into what this calls.
+        self.client.next(thread_id).await.is_ok()
+    }
+
+    /// Resume from a breakpoint location on the line that is already running, as
+    /// though the line had only its first location. True if it resumed.
+    async fn skip_repeated_location(
+        &self,
+        thread_id: i64,
+        reason: &str,
+        stack_body: &Result<Value, String>,
+        frames: &[DebugStackFrame],
+    ) -> bool {
+        let stop = stack_body
+            .as_ref()
+            .ok()
+            .and_then(|body| ScriptStop::new(thread_id, reason, body, frames));
+        let action = {
+            let mut state = self.pause_state.lock().await;
+            let previous = std::mem::replace(&mut state.last_script_stop, stop);
+            let repeated = state
+                .last_script_stop
+                .as_ref()
+                .zip(previous.as_ref())
+                .is_some_and(|(stop, previous)| stop.repeats(previous));
+            if !repeated {
+                return false;
+            }
+            state.jmc.origin.as_ref().map(|origin| origin.action)
+        };
+        let resumed = match action {
+            Some(action) => self.send_step_action(action, thread_id).await,
+            None => self.client.continue_execution(thread_id).await,
+        };
+        resumed.is_ok()
     }
 
     fn resolve_target_thread_locked(
@@ -1884,6 +2307,7 @@ impl DapSession {
             let external = state.jmc.paused_in_external;
             state.jmc.auto_steps = 0;
             state.jmc.stepped_out_of_external = external;
+            state.jmc.passed_generated_code = false;
             state.jmc.last_external_stop = None;
             state.jmc.paused_in_external = false;
             state.jmc.origin = state
@@ -1976,6 +2400,11 @@ impl DapSession {
                 .continuation_variables(generation, reference, start, count)
                 .await;
         }
+        if self.client.native_code {
+            return self
+                .native_variables(generation, reference, start, count)
+                .await;
+        }
         self.inspect_pause(
             generation,
             "variables",
@@ -1983,6 +2412,96 @@ impl DapSession {
             |state| state.variable_references.contains_key(&reference),
         )
         .await
+    }
+
+    async fn native_variables(
+        &self,
+        generation: u64,
+        reference: i64,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<Value>, String> {
+        let (local_frame, large, frame_id) = {
+            let state = self.pause_state.lock().await;
+            if !state.is_current(generation) {
+                return Err(VARIABLES_UNAVAILABLE.into());
+            }
+            (
+                state.local_scopes.get(&reference).copied(),
+                state.large_collections.get(&reference).cloned(),
+                state.variable_references.get(&reference).copied(),
+            )
+        };
+        if let Some(frame_id) = local_frame {
+            return self
+                .local_variables(generation, frame_id, reference, start, count)
+                .await;
+        }
+        let left = large.as_ref().map_or(0, |collection| {
+            collection.length.saturating_sub(start.into())
+        });
+        let expected = left.min(count.into()) as usize;
+        let items = large.and_then(|collection| collection.items);
+        if let (Some(items), Some(frame_id), true) = (items, frame_id, expected > 0) {
+            let range = start..start + expected as u32;
+            // An adapter's path to it is not always an expression.
+            if let Ok(rows) =
+                crate::rust::debug_eval::items(self, generation, frame_id, &items, range).await
+            {
+                return Ok(rows);
+            }
+        }
+        let rows = self
+            .inspect_pause(
+                generation,
+                "variables",
+                json!({ "variablesReference": reference, "start": start, "count": count }),
+                |state| state.variable_references.contains_key(&reference),
+            )
+            .await?;
+        // The adapter leaves out what it had no time for.
+        if rows.len() < expected {
+            return Err("The debugger could not read that many items.".into());
+        }
+        Ok(rows)
+    }
+
+    /// Make an evaluated value part of the current pause, as though it were a row
+    /// of its variables. `items` says how to read it if it's a large collection.
+    pub(crate) async fn adopt_value(
+        &self,
+        generation: u64,
+        frame_id: i64,
+        row: &mut Value,
+        items: Option<CollectionItems>,
+    ) -> Result<(), String> {
+        let mut state = self.pause_state.lock().await;
+        if !state.is_current(generation) {
+            return Err(VARIABLES_UNAVAILABLE.into());
+        }
+        if let Some(format) = self.format_variable {
+            format(row);
+        }
+        self.record_reference(&mut state, frame_id, row, items);
+        Ok(())
+    }
+
+    fn record_reference(
+        &self,
+        state: &mut PauseState,
+        frame_id: i64,
+        row: &Value,
+        items: Option<CollectionItems>,
+    ) {
+        let Some(reference) = row["variablesReference"].as_i64().filter(|id| *id > 0) else {
+            return;
+        };
+        state.variable_references.insert(reference, frame_id);
+        if self.client.native_code {
+            if let Some(large) = crate::rust::debug_eval::large_collection(row, items) {
+                state.large_collections.insert(reference, large);
+            }
+        }
     }
 
     async fn local_variables(
@@ -2197,6 +2716,7 @@ impl DapSession {
         arguments: Value,
         is_allowed: impl FnOnce(&PauseState) -> bool,
     ) -> Result<Vec<Value>, String> {
+        let start = arguments["start"].as_u64();
         let count = arguments["count"].as_u64();
         let reference = arguments["variablesReference"].as_i64();
         let frame_id = arguments["frameId"].as_i64();
@@ -2220,6 +2740,15 @@ impl DapSession {
                 "Invalid '{command}' response from the debug adapter."
             ));
         };
+        if let Some(filter) = self.filter_rows {
+            filter(command, &mut rows);
+        }
+        // CodeLLDB always returns every row.
+        if self.client.native_code {
+            let start = start.unwrap_or(0) as usize;
+            let count = count.map_or(usize::MAX, |count| count as usize);
+            rows = rows.into_iter().skip(start).take(count).collect();
+        }
         if count.is_some_and(|count| rows.len() as u64 > count) {
             return Err("The debug adapter did not return a bounded page of variables.".into());
         }
@@ -2237,12 +2766,20 @@ impl DapSession {
             let Some(reference) = row["variablesReference"].as_i64().filter(|id| *id > 0) else {
                 continue;
             };
-            state.variable_references.insert(reference, frame_id);
+            self.record_reference(&mut state, frame_id, row, None);
+            let locals = if self.client.native_code {
+                "Local"
+            } else {
+                "Locals"
+            };
+            if command == "scopes"
+                && row["name"] == locals
+                && (self.client.native_code || self.continuation_paging)
+            {
+                state.local_scopes.insert(reference, frame_id);
+            }
             if !self.continuation_paging {
                 continue;
-            }
-            if command == "scopes" && row["name"] == "Locals" {
-                state.local_scopes.insert(reference, frame_id);
             }
             if command == "variables"
                 && row["type"].as_str().is_some_and(|ty| {
@@ -2328,6 +2865,15 @@ impl DapSession {
 
     pub(crate) async fn is_current(&self, generation: u64) -> bool {
         self.pause_state.lock().await.is_current(generation)
+    }
+
+    pub(crate) fn debugs_native_code(&self) -> bool {
+        self.client.native_code
+    }
+
+    /// Forget a debuggee that has exited, whose process ID may be reused.
+    pub(crate) fn debuggee_exited(&self) {
+        self.client.debuggee_pid.store(0, Ordering::SeqCst);
     }
 
     pub(crate) fn captures_runtime_type(&self) -> bool {
@@ -2421,6 +2967,7 @@ fn parse_stack_frames(
     stack_trace_body: &Value,
     expected_source: &str,
     saved_path: Option<&str>,
+    line_map: Option<&LineMap>,
     format_script_frame_name: Option<fn(&str) -> String>,
 ) -> Vec<DebugStackFrame> {
     let Some(frames) = stack_trace_body
@@ -2437,19 +2984,31 @@ fn parse_stack_frames(
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("<unknown>");
-            let line = frame
+            let mut line = frame
                 .get("line")
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|value| *value > 0);
-            let column = frame
+            let mut column = frame
                 .get("column")
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|value| *value > 0);
             let source = frame.pointer("/source/path").and_then(Value::as_str);
             let in_script = source.is_some_and(|path| paths_match(path, expected_source));
-            let script = line.is_some() && in_script;
+            let mut script = line.is_some() && in_script;
+            if line_map.is_some() && source.is_none() {
+                // LLDB numbers the lines of a disassembly.
+                line = None;
+                column = None;
+            } else if let Some(map) = line_map.filter(|_| script) {
+                // Generated lines aren't the user's, so they count as external.
+                let editor_line = line.and_then(|line| map.to_editor(line));
+                script = editor_line.is_some();
+                line = editor_line.or(line);
+                // The column would be that of the generated line.
+                column = None;
+            }
             let source = match saved_path {
                 Some(saved) if in_script => Some(saved),
                 _ => source,
@@ -2472,12 +3031,19 @@ fn parse_stack_frames(
 }
 
 fn paths_match(left: &str, right: &str) -> bool {
-    if cfg!(windows) {
-        left.replace('/', "\\")
-            .eq_ignore_ascii_case(&right.replace('/', "\\"))
-    } else {
-        left == right
+    if !cfg!(windows) {
+        return left == right;
     }
+    let [left, right] = [left, right].map(|path| path.replace('/', "\\").to_ascii_lowercase());
+    // The temporary folder can be given by a short name, such as `RUNNER~1`,
+    // which CodeLLDB replaces with the long one. Only the file system knows.
+    let same_file = || {
+        let [left, right] = [&left, &right].map(Path::new);
+        left.file_name() == right.file_name()
+            && std::fs::canonicalize(left)
+                .is_ok_and(|left| std::fs::canonicalize(right).is_ok_and(|right| left == right))
+    };
+    left == right || same_file()
 }
 
 #[cfg(test)]
@@ -2508,7 +3074,8 @@ mod tests {
         let adapter = powershell(format!(
             "cmd.exe /c 'start /b ping.exe -n 120 {address}'; Start-Sleep 600"
         ));
-        let (client, _events) = DapClient::spawn(Path::new("powershell.exe"), &adapter).unwrap();
+        let (client, _events) =
+            DapClient::spawn(Path::new("powershell.exe"), &adapter, false).unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         while !is_running() {
             assert!(Instant::now() < deadline, "ping did not start");
@@ -2525,7 +3092,7 @@ mod tests {
             { "id": 2, "name": "g", "line": 3, "source": { "path": "/lib/other.py" } },
         ]});
         let sources = |saved| {
-            parse_stack_frames(&body, "/tmp/copy/script.py", saved, None)
+            parse_stack_frames(&body, "/tmp/copy/script.py", saved, None, None)
                 .into_iter()
                 .map(|frame| (frame.source.unwrap(), frame.script))
                 .collect::<Vec<_>>()
@@ -2613,6 +3180,267 @@ mod tests {
         assert!(!failure.matches_stop(Some(4), Some(&json!([1, 2]))));
         assert!(!failure.matches_stop(Some(4), Some(&json!([]))));
         assert!(state.breakpoint_changed(&body).await.is_none());
+    }
+
+    /// Two generated lines come before the script, and one after.
+    fn generated_source() -> LineMap {
+        LineMap::new(vec![None, None, Some(1), Some(2), Some(3), None])
+    }
+
+    #[tokio::test]
+    async fn breakpoints_use_the_adapters_lines_on_the_wire_only() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let adapter = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let request = read_dap_message(&mut reader).await.unwrap().unwrap();
+            // The second breakpoint moves to the next line that has code.
+            let response = json!({
+                "seq": 1, "type": "response", "request_seq": request["seq"],
+                "success": true, "command": "setBreakpoints",
+                "body": { "breakpoints": [
+                    { "id": 1, "line": 3, "verified": true },
+                    { "id": 2, "line": 5, "verified": true },
+                ] },
+            });
+            write_dap_message(&mut server_write, &response)
+                .await
+                .unwrap();
+            request["arguments"]["breakpoints"].clone()
+        });
+        let (mut client, _events) = DapClient::from_streams(client_read, client_write, None);
+        client.line_map = Some(Arc::new(generated_source()));
+        // Line 9 is not in the adapter's source.
+        let state = BreakpointState::new(&[1, 9, 2].map(DebugBreakpoint::from));
+        state.apply(&client, "main.rs").await.unwrap();
+        assert_eq!(
+            adapter.await.unwrap(),
+            json!([{ "line": 3 }, { "line": 4 }])
+        );
+        let bound = || async {
+            let inner = state.inner.lock().await;
+            let lines = inner.applied.iter();
+            lines
+                .map(|applied| (applied.requested.line, applied.bound_line))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bound().await, [(1, Some(1)), (2, Some(3))]);
+
+        let moved = json!({ "breakpoint": {
+            "id": 1, "line": 4, "verified": true, "message": "Resolved locations: 2",
+        } });
+        assert!(state.breakpoint_changed(&moved).await.is_none());
+        assert_eq!(bound().await, [(1, Some(2)), (2, Some(3))]);
+    }
+
+    #[test]
+    fn stack_frames_use_editor_lines_and_leave_out_generated_ones() {
+        let frame = |id: i64, line: i64, path: Option<&str>| {
+            let mut frame = json!({ "id": id, "name": "raw", "line": line, "column": 7 });
+            if let Some(path) = path {
+                frame["source"] = json!({ "path": path });
+            }
+            frame
+        };
+        let body = json!({ "stackFrames": [
+            frame(1, 4, Some("/shadow/src/main.rs")),
+            frame(2, 2, Some("/shadow/src/main.rs")),
+            frame(3, 4, Some("/std/rt.rs")),
+            frame(4, 40, None),
+        ] });
+        let clean: fn(&str) -> String = |_| "clean".into();
+        let parse = |map: Option<&LineMap>| {
+            parse_stack_frames(&body, "/shadow/src/main.rs", None, map, Some(clean))
+                .into_iter()
+                .map(|frame| (frame.name, frame.line, frame.column, frame.script))
+                .collect::<Vec<_>>()
+        };
+        let clean = || "clean".to_owned();
+        let raw = || "raw".to_owned();
+        assert_eq!(
+            parse(Some(&generated_source())),
+            [
+                (clean(), Some(2), None, true),
+                (raw(), Some(2), None, false),
+                (raw(), Some(4), Some(7), false),
+                (raw(), None, None, false),
+            ]
+        );
+        assert_eq!(
+            parse(None),
+            [
+                (clean(), Some(4), Some(7), true),
+                (clean(), Some(2), Some(7), true),
+                (raw(), Some(4), Some(7), false),
+                (raw(), Some(40), Some(7), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn recognizes_generated_code_that_shares_a_line() {
+        let mut map = generated_source();
+        assert!(map.is_generated(2, Some(1)));
+        assert!(!map.is_generated(3, Some(12)));
+        for alone in [true, false] {
+            map.inline = Some(InlineCode {
+                line: 3,
+                columns: 10..20,
+                alone,
+            });
+            assert!(!map.is_generated(3, Some(9)));
+            assert!(map.is_generated(3, Some(10)));
+            assert!(!map.is_generated(3, Some(20)));
+            assert!(!map.is_generated(4, Some(10)));
+            assert_eq!(map.is_generated(3, None), alone);
+        }
+    }
+
+    #[test]
+    fn a_later_location_of_a_line_is_the_same_execution_of_it() {
+        let stop = |reason: &str, line: u32, address: &str| {
+            let body = json!({ "stackFrames": [{ "instructionPointerReference": address }] });
+            let top = DebugStackFrame {
+                id: 1,
+                name: "main".into(),
+                line: Some(line),
+                column: None,
+                source: None,
+                script: true,
+            };
+            ScriptStop::new(1, reason, &body, &[top]).unwrap()
+        };
+        let first = stop("breakpoint", 4, "0x55d0");
+        let second = stop("breakpoint", 4, "0x55E0");
+        assert!(second.repeats(&first));
+        // A loop came back to the line.
+        assert!(!first.repeats(&second));
+        assert!(!first.repeats(&first));
+        // A step reached the breakpoint, which is then reported in its place.
+        assert!(first.repeats(&stop("step", 4, "0x55d0")));
+        assert!(!stop("breakpoint", 5, "0x55f0").repeats(&second));
+        assert!(!stop("step", 4, "0x55e0").repeats(&first));
+        let deeper = ScriptStop {
+            depth: 2,
+            ..second.clone()
+        };
+        assert!(!deeper.repeats(&first));
+        let other_thread = ScriptStop {
+            thread_id: 2,
+            ..second
+        };
+        assert!(!other_thread.repeats(&first));
+    }
+
+    #[test]
+    fn learns_the_debuggee_process_from_either_adapter() {
+        let event = |event: &str, body: Value| {
+            launched_process_id(&json!({ "type": "event", "event": event, "body": body }))
+        };
+        let output = |category: &str, text: &str| {
+            event("output", json!({ "category": category, "output": text }))
+        };
+        assert_eq!(event("process", json!({ "systemProcessId": 42 })), Some(42));
+        let launched = "Launched process 4321 from '/tmp/from here/script'\n";
+        assert_eq!(output("console", launched), Some(4321));
+        assert_eq!(output("stdout", launched), None);
+        assert_eq!(output("console", "Launching: /tmp/script\n"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kills_descendants_in_other_process_groups() {
+        // `set -m` gives each background job a process group of its own.
+        let mut shell = Command::new("bash")
+            .args([
+                "-c",
+                "set -m; bash -c 'sleep 60 & echo $! $$; wait' & sleep 60 & wait",
+            ])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let started: Vec<u32> = line
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        kill_descendants(shell.id().unwrap());
+        let alive = || {
+            started.iter().any(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|stat| !stat.contains(") Z "))
+            })
+        };
+        timeout(Duration::from_secs(5), async {
+            while alive() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a descendant survived");
+        shell.kill().await.unwrap();
+    }
+
+    /// An adapter that has already exited leaves nothing for `taskkill /T` to
+    /// start from.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_job_ends_what_an_exited_adapter_started() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        for dropped in [false, true] {
+            let started = directory.path().join(format!("started-{dropped}"));
+            let script = format!(
+                "$child = Start-Process ping.exe -ArgumentList '-n 300 127.0.0.1' -NoNewWindow -PassThru; \
+                 [IO.File]::WriteAllText('{0}.part', $child.Id); \
+                 [IO.File]::Move('{0}.part', '{0}')",
+                started.display()
+            );
+            let args = ["-NoProfile", "-NonInteractive", "-Command", &script].map(str::to_owned);
+            let (client, _events) =
+                DapClient::spawn(Path::new("powershell.exe"), &args, true).unwrap();
+            let pid: u32 = timeout(Duration::from_secs(60), async {
+                loop {
+                    if let Ok(pid) = std::fs::read_to_string(&started) {
+                        break pid.trim().parse().unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the adapter started nothing");
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+            let descendant = unsafe { OwnedHandle::from_raw_handle(handle) };
+            let wait = |milliseconds| unsafe {
+                WaitForSingleObject(descendant.as_raw_handle(), milliseconds)
+            };
+            let mut adapter = client.child.lock().await;
+            timeout(Duration::from_secs(60), adapter.as_mut().unwrap().wait())
+                .await
+                .expect("the adapter kept running")
+                .unwrap();
+            drop(adapter);
+            assert_eq!(wait(0), WAIT_TIMEOUT, "ended before the session did");
+
+            if dropped {
+                drop(client);
+            } else {
+                client.terminate().await;
+            }
+            assert_eq!(wait(5000), WAIT_OBJECT_0, "survived; dropped: {dropped}");
+        }
     }
 
     #[tokio::test]
@@ -3299,6 +4127,7 @@ mod tests {
             continuation_paging: false,
             capture_runtime_type: false,
             format_variable: None,
+            filter_rows: None,
             pause_state: Mutex::new(PauseState {
                 paused_thread: Some(1),
                 generation,

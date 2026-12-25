@@ -1,3 +1,5 @@
+import type { DebugLanguage } from "./debugExpression";
+
 export const SCRIPT_LANGUAGES = [
   { id: "python", extension: "py", name: "Python", chip: "Py", key: "P", detail: "Scripts, packages and dumps", connection: "optional", comment: "#" },
   { id: "csharp", extension: "cs", name: "C#", chip: "C#", key: "C", detail: "Top-level statements on .NET", connection: "optional", comment: "//" },
@@ -17,13 +19,14 @@ export function scriptLanguage({ path, name }: { path?: string; name: string }) 
   return SCRIPT_LANGUAGES.find((language) => language.extension === extension)?.id ?? "plaintext";
 }
 
+/** Languages with breakpoints, stepping and a call stack. */
 export function supportsDebugging(id: string) {
-  return id === "python" || id === "csharp";
+  return id === "python" || supportsDebugInspection(id);
 }
 
 /** Whether a pause also has Variables, hover and Evaluate, and breakpoints can have conditions. */
-export function supportsDebugInspection(id: string) {
-  return id === "csharp";
+export function supportsDebugInspection(id: string): id is DebugLanguage {
+  return id === "csharp" || id === "rust";
 }
 
 export function languageLabel(id: string) {

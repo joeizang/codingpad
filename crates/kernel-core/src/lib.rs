@@ -30,6 +30,7 @@ mod windows_job;
 pub use csharp::{resolve_csharp_debug_adapter, CsharpDebugAdapter};
 pub use dap::{DebugBreakpoint, DebugEvent, DebugStackFrame};
 pub use python::resolve_python_debug_adapter;
+pub use rust::resolve_rust_debug_adapter;
 
 use packages::Packages;
 use secrets::{SecretSnapshot, SecretStore};
@@ -336,7 +337,13 @@ async fn handle_dap_event(
                     ),
                     dap::StoppedOutcome::AutoResumed => (None, None),
                 };
-                if let Some(text) = note {
+                // A signal can come from code the user never sees, so say which.
+                let signal = body["description"]
+                    .as_str()
+                    .filter(|_| session.debugs_native_code() && body["reason"] == "exception")
+                    .filter(|_| paused.is_some())
+                    .map(|signal| format!("The script received {signal}"));
+                for text in note.into_iter().chain(signal) {
                     emit_dap_note(emit, text);
                 }
                 if let Some(event) = paused {
@@ -563,9 +570,22 @@ impl ActiveDebug {
 
 /// The debug adapter for one language, found when the session is reserved.
 enum DebugAdapter {
+    /// For a language whose scripts run in a kernel.
+    Kernel(KernelDebugAdapter),
+    /// The CodeLLDB executable.
+    Rust(PathBuf),
+}
+
+enum KernelDebugAdapter {
     Csharp(CsharpDebugAdapter),
     /// The debugpy package.
     Python(PathBuf),
+}
+
+impl From<KernelDebugAdapter> for DebugAdapter {
+    fn from(adapter: KernelDebugAdapter) -> Self {
+        Self::Kernel(adapter)
+    }
 }
 
 /// An adapter and the kernel it will start, ready to launch.
@@ -1414,14 +1434,22 @@ impl Supervisor {
         let data_dir = self.data_dir.as_deref();
         let resource_dir = self.resource_dir.as_deref();
         let adapter = match language {
-            Language::Csharp => DebugAdapter::Csharp(
+            Language::Csharp => KernelDebugAdapter::Csharp(
                 csharp::resolve_csharp_debug_adapter_with_resources(data_dir, resource_dir)?,
-            ),
-            Language::Python => DebugAdapter::Python(
+            )
+            .into(),
+            Language::Python => KernelDebugAdapter::Python(
                 python::resolve_python_debug_adapter_with_resources(data_dir, resource_dir)?,
-            ),
-            Language::Typescript | Language::Rust => {
-                return Err("Debugging is currently available for Python and C# scripts.".into());
+            )
+            .into(),
+            Language::Rust => DebugAdapter::Rust(rust::resolve_rust_debug_adapter_with_resources(
+                data_dir,
+                resource_dir,
+            )?),
+            Language::Typescript => {
+                return Err(
+                    "Debugging is currently available for Python, C# and Rust scripts.".into(),
+                );
             }
         };
 
@@ -1465,26 +1493,27 @@ impl Supervisor {
             });
         }
         let slot = self.slot_for(&reservation.script_id).await;
-        let outcome = self
-            .run_debug_session(
-                &slot,
-                &reservation.active,
-                &reservation.adapter,
-                source,
-                path,
-                data,
-                &mut emit,
-            )
-            .await;
+        let active = &reservation.active;
+        let outcome = match &reservation.adapter {
+            DebugAdapter::Kernel(adapter) => {
+                self.run_debug_session(&slot, active, adapter, source, path, data, &mut emit)
+                    .await
+            }
+            DebugAdapter::Rust(adapter) => {
+                let adapter = adapter.clone();
+                self.run_rust_debug_session(&slot, active, adapter, source, path, &mut emit)
+                    .await
+            }
+        };
         drop(reservation);
         outcome
     }
 
     /// Run a script under a DAP debug adapter (desktop only).
-    /// Starts a fresh, disposable kernel process under the debug adapter so the
-    /// warm kernel used by Run stays untouched. After the run finishes, the
-    /// debug kernel stays alive for lazy preview expansion / paging / export
-    /// until the next Run or Debug in this tab, Reset, or tab close.
+    /// Starts a fresh, disposable process under the debug adapter so the warm
+    /// kernel used by Run stays untouched. After the run finishes, its results
+    /// stay available for lazy preview expansion / paging / export until the
+    /// next Run or Debug in this tab, Reset, or tab close.
     #[allow(clippy::too_many_arguments)]
     pub async fn debug_language_at_with_data(
         &self,
@@ -1503,12 +1532,63 @@ impl Supervisor {
             .await
     }
 
+    async fn run_rust_debug_session(
+        &self,
+        slot: &SharedSlot,
+        active: &Arc<ActiveDebug>,
+        adapter: PathBuf,
+        source: &str,
+        path: Option<&str>,
+        emit: &mut (impl FnMut(DebugEvent) + Send),
+    ) -> Result<RunResult, String> {
+        let mut closed = slot.closed.subscribe();
+        let mut stop = active.stop.subscribe();
+        let mut guard = tokio::select! {
+            biased;
+            _ = closed.wait_for(|&closed| closed) => return Err("Script was closed".into()),
+            _ = stop.wait_for(|&stop| stop) => return Ok(rust::stopped()),
+            guard = slot.state.lock() => guard,
+        };
+        if let Some(old_debug) = guard.debug_kernel.take() {
+            old_debug.shutdown().await;
+        }
+        guard.rust_dumps = None;
+        guard.results_source = ResultsSource::Rust;
+        let project = slot
+            .rust_project
+            .get_or_try_init(|| async { shadow::ShadowProject::temporary(rust::SCRIPT_FILE) })
+            .await?;
+        // Values cached by Run stay as they are, and this run starts without any.
+        let cache = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let paths = rust::RunPaths {
+            project,
+            script: path.map(Path::new),
+            values: cache.path(),
+            services: rust::Services::new(
+                source,
+                self.connections.as_deref(),
+                self.secrets.clone(),
+            ),
+        };
+        let debugger = rust::Debugger {
+            adapter,
+            breakpoints: &active.breakpoints,
+            closed: &mut closed,
+            stop: &mut stop,
+        };
+        let builds = &self.shadow_projects.rust_build;
+        let (result, dumps) =
+            rust::debug(builds, source, paths, self.eager_dumps, debugger, emit).await?;
+        guard.rust_dumps = Some(dumps);
+        Ok(result)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_debug_session(
         &self,
         slot: &SharedSlot,
         active: &Arc<ActiveDebug>,
-        adapter: &DebugAdapter,
+        adapter: &KernelDebugAdapter,
         source: &str,
         path: Option<&str>,
         data: Option<DataContextRun>,
@@ -1574,14 +1654,14 @@ impl Supervisor {
             .map(|connection| connection.settings.kind);
         let prepare = async {
             match adapter {
-                DebugAdapter::Csharp(adapter) => csharp::prepared_launch(
+                KernelDebugAdapter::Csharp(adapter) => csharp::prepared_launch(
                     &self.csharp,
                     self.data_dir.as_deref(),
                     self.dotnet.as_deref(),
                 )
                 .await
                 .map(|prepared| DebugTarget::Csharp(adapter, prepared)),
-                DebugAdapter::Python(debugpy) => {
+                KernelDebugAdapter::Python(debugpy) => {
                     let packages =
                         Packages::for_python_run(source, connection_kind, data_kind.as_deref())?;
                     PythonLaunch::prepare(&self.uv_path(), &packages, &mut |event| {
@@ -1962,25 +2042,28 @@ impl Supervisor {
             .await
     }
 
-    /// The active session, if its scripts can be evaluated: the helper behind
-    /// Evaluate and hover only reads C#.
+    /// The active session, if its scripts can be evaluated: Evaluate and hover
+    /// only read C# and Rust.
     async fn evaluation_session(&self, script_id: &str) -> Result<Arc<dap::DapSession>, String> {
         let language = self
             .lock_debug_sessions()
             .get(script_id)
             .map(|active| active.language);
         match language {
-            Some(language) if language != Language::Csharp => Err(format!(
-                "Evaluate is not available for {} scripts yet.",
-                language.name()
-            )),
+            Some(language) if !matches!(language, Language::Csharp | Language::Rust) => {
+                Err(format!(
+                    "Evaluate is not available for {} scripts yet.",
+                    language.name()
+                ))
+            }
             _ => self.active_debug_session(script_id).await,
         }
     }
 
-    /// Evaluate a C# expression in a script frame of the current pause.
-    /// Expression errors are results. A hover returns the local, parameter or
-    /// `this` of that name, or null. With dncdbg it reads the Variables snapshot.
+    /// Evaluate an expression of the script's language in a script frame of the
+    /// current pause. Expression errors are results. A hover returns the local,
+    /// parameter, `this` or `self` of that name, or null. With dncdbg and
+    /// CodeLLDB it reads the Variables snapshot.
     pub async fn debug_evaluate(
         &self,
         script_id: &str,
@@ -1990,10 +2073,16 @@ impl Supervisor {
         hover: bool,
     ) -> Result<Value, String> {
         let session = self.evaluation_session(script_id).await?;
-        csharp_debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
+        // CodeLLDB, for Rust, is the only adapter for native code.
+        if session.debugs_native_code() {
+            rust::debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
+        } else {
+            csharp_debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
+        }
     }
 
-    /// Expand part of a dump returned by `debug_evaluate` in the same pause.
+    /// Expand part of a dump returned by `debug_evaluate` in the same pause. Rust
+    /// gives values, which expand through `debug_variables`, and never dumps.
     pub async fn debug_evaluate_expand(
         &self,
         script_id: &str,
@@ -2004,6 +2093,9 @@ impl Supervisor {
         limit: u32,
     ) -> Result<Value, String> {
         let session = self.evaluation_session(script_id).await?;
+        if session.debugs_native_code() {
+            return Ok(csharp_debug_eval::error("That result cannot be expanded."));
+        }
         csharp_debug_eval::expand(&session, generation, frame_id, handle, cursor, limit).await
     }
 

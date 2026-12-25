@@ -2008,7 +2008,7 @@ export default function App() {
               title={
                 debuggable
                   ? "Debug script (F5)"
-                  : "Debugging is currently available for Python and C# scripts"
+                  : "Debugging is currently available for Python, C# and Rust scripts"
               }
               onClick={() => void debugScript(active)}
             >
@@ -2274,6 +2274,7 @@ export default function App() {
                   selectedFrameId={active.debug.selectedFrameId}
                   inspectable={debugInspectable}
                   inspection={debugPause}
+                  language={debugInspectable ? language : undefined}
                   onSelectFrame={(frame) => selectDebugFrame(active, frame)}
                 />
               )}
@@ -2446,6 +2447,7 @@ export default function App() {
         <BreakpointConditionEditor
           key={`${active.id}:${editingBreakpoint.line}`}
           breakpoint={editingBreakpoint}
+          language={debugInspectable ? language : undefined}
           onClose={closeConditionEditor}
           onSave={(expression) => {
             const revision = ++breakpointRevision.current;

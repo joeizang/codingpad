@@ -132,11 +132,15 @@ pub(super) fn debug_launch(
         launch_arguments,
         continuation_paging: false,
         evaluate_conditions_on_stop: false,
+        condition_calls: None,
         capture_runtime_type: false,
         format_variable: None,
+        filter_rows: None,
         thread_exit_drain: None,
         format_script_frame_name: None,
         watch_reply: None,
+        line_map: None,
+        native_code: false,
     }
 }
 

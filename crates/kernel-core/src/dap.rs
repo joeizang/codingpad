@@ -791,11 +791,28 @@ impl DapClient {
         {
             return Err(format!("The debugger can't break on '{unknown}'."));
         }
-        self.request(
+        let set = self.request(
             "setExceptionBreakpoints",
             Some(json!({ "filters": filters })),
-        )
-        .await
+        );
+        if !self.native_code || filters.is_empty() {
+            return set.await;
+        }
+        // LLDB puts a breakpoint on a function past what it takes for the start.
+        // In Windows debug information for `rust_panic`, that is past the call
+        // that unwinds, where a panic never gets.
+        self.skip_function_starts(false).await?;
+        let response = set.await;
+        self.skip_function_starts(true).await?;
+        response
+    }
+
+    /// Where LLDB puts the breakpoints set from now on. A line breakpoint on the
+    /// start of a function has to skip it, for its arguments to be readable.
+    async fn skip_function_starts(&self, skip: bool) -> Result<(), String> {
+        let command = format!("settings set target.skip-prologue {skip}");
+        let arguments = json!({ "expression": command, "context": "_command" });
+        self.request("evaluate", Some(arguments)).await.map(drop)
     }
 
     /// Learn about exceptions from the adapter's capabilities. CodeLLDB sends
@@ -1348,9 +1365,16 @@ impl BreakpointState {
     pub(crate) async fn update_exceptions(&self, filters: &[String]) -> Result<(), String> {
         self.exceptions.set(filters);
         match self.session().await {
-            Some(session) => self.exceptions.apply(&session.client).await,
+            Some(session) => self.apply_exceptions(&session.client).await,
             None => Ok(()),
         }
+    }
+
+    async fn apply_exceptions(&self, client: &DapClient) -> Result<(), String> {
+        // `set_exception_breakpoints` changes a setting of LLDB's meanwhile, which
+        // no line breakpoint may be set with.
+        let _apply = self.apply_lock.lock().await;
+        self.exceptions.apply(client).await
     }
 
     /// Whether the debuggee stopped at a breakpoint the adapter set in order to
@@ -1434,7 +1458,7 @@ impl BreakpointState {
     pub(crate) async fn attach_session(&self, session: Arc<DapSession>) -> Result<(), String> {
         self.inner.lock().await.session = Some(Arc::clone(&session));
         self.apply(&session.client, &session.source_path).await?;
-        self.exceptions.apply(&session.client).await
+        self.apply_exceptions(&session.client).await
     }
 
     pub(crate) async fn session(&self) -> Option<Arc<DapSession>> {
@@ -2105,7 +2129,7 @@ impl DapSession {
                 breakpoints
                     .apply(&client, &source_path)
                     .await?;
-                breakpoints.exceptions.apply(&client).await?;
+                breakpoints.apply_exceptions(&client).await?;
                 client.configuration_done().await?;
                 if !launch_done {
                     match timeout(DAP_REQUEST_TIMEOUT, launch_rx).await {
@@ -2465,12 +2489,19 @@ impl DapSession {
         let Ok(_evaluation) = self.begin_evaluation().await else {
             return known;
         };
-        let request = self
+        const COMMAND: &str = "exceptionInfo";
+        let Ok(response) = self
             .client
-            .send_request("exceptionInfo", Some(json!({ "threadId": thread_id })))
-            .await;
-        self.watched_request("exceptionInfo", request, crate::csharp_debug_eval::TIMEOUT)
+            .send_request(COMMAND, Some(json!({ "threadId": thread_id })))
             .await
+        else {
+            return known;
+        };
+        // Not a `watched_request`: a slow answer is still a good one, and doesn't
+        // mean that an evaluation was aborted.
+        let wait = crate::csharp_debug_eval::TIMEOUT;
+        let (reply, _) = DapClient::wait_for_response(COMMAND, response, wait).await;
+        reply
             .ok()
             .as_ref()
             .and_then(DebugExceptionInfo::from_response)
@@ -5519,8 +5550,21 @@ mod tests {
     type Sent = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 
     /// An adapter with exception filters, which arrive the way CodeLLDB sends
-    /// them. `answer` replies to what follows the handshake's own commands.
+    /// them. `answer` replies to what isn't one of the handshake's own commands.
     async fn exception_session(
+        filters: &[&str],
+        answer: impl Fn(&str, &Value) -> Result<Value, &'static str> + Send + 'static,
+    ) -> (
+        Result<Arc<DapSession>, String>,
+        BreakpointState,
+        mpsc::UnboundedReceiver<Value>,
+        Sent,
+    ) {
+        exception_session_for(false, filters, answer).await
+    }
+
+    async fn exception_session_for(
+        native_code: bool,
         filters: &[&str],
         answer: impl Fn(&str, &Value) -> Result<Value, &'static str> + Send + 'static,
     ) -> (
@@ -5550,6 +5594,7 @@ mod tests {
                                 "capabilities": { "exceptionBreakpointFilters": [
                                     { "filter": "all", "label": "All" },
                                     { "filter": "user-unhandled", "label": "Uncaught" },
+                                    { "filter": "rust_panic", "label": "Rust: on panic" },
                                 ]},
                             }}),
                             json!({"type": "event", "event": "initialized"}),
@@ -5576,7 +5621,8 @@ mod tests {
                     .unwrap();
             }
         });
-        let (client, events) = DapClient::from_streams(client_read, client_write, None);
+        let (mut client, events) = DapClient::from_streams(client_read, client_write, None);
+        client.native_code = native_code;
         let (_stop_tx, mut stop_rx) = watch::channel(false);
         let filters: Vec<String> = filters.iter().map(ToString::to_string).collect();
         let breakpoints = BreakpointState::new(&[]).with_exceptions(&filters);
@@ -5656,9 +5702,80 @@ mod tests {
         session.unwrap();
         assert!(sent_filters(&sent.lock().unwrap()).is_empty());
 
-        let (session, ..) = exception_session(&["rust_panic"], |_, _| Err("unexpected")).await;
+        let (session, ..) = exception_session(&["swift_throw"], |_, _| Err("unexpected")).await;
         let error = session.err().unwrap();
-        assert!(error.contains("can't break on 'rust_panic'"), "{error}");
+        assert!(error.contains("can't break on 'swift_throw'"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn panic_breakpoints_go_to_the_very_start_of_the_function() {
+        let (session, breakpoints, _events, sent) =
+            exception_session_for(true, &["rust_panic"], |_, _| Ok(json!({}))).await;
+        breakpoints.attach_session(session.unwrap()).await.unwrap();
+        breakpoints.update_exceptions(&[]).await.unwrap();
+        breakpoints
+            .update_exceptions(&["rust_panic".into()])
+            .await
+            .unwrap();
+
+        let commands = sent.lock().unwrap();
+        let commands: Vec<_> = commands
+            .iter()
+            .map(|(name, arguments)| match name.as_str() {
+                "evaluate" => arguments["expression"].as_str().unwrap(),
+                name => name,
+            })
+            .collect();
+        let entry = "settings set target.skip-prologue false";
+        let normal = "settings set target.skip-prologue true";
+        let set = "setExceptionBreakpoints";
+        assert_eq!(
+            commands[2..],
+            [
+                "setBreakpoints",
+                entry,
+                set,
+                normal,
+                "configurationDone",
+                // Turned off, and on again.
+                set,
+                entry,
+                set,
+                normal,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_panic_breakpoint_leaves_line_breakpoints_as_they_were() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let (mut client, _events) = DapClient::from_streams(client_read, client_write, None);
+        client.native_code = true;
+        client.exception_filters = vec!["rust_panic".into()];
+        let adapter = async {
+            let mut reader = BufReader::new(server_read);
+            let mut last = Value::Null;
+            for _ in 0..3 {
+                last = read_dap_message(&mut reader).await.unwrap().unwrap();
+                let response = json!({
+                    "type": "response", "request_seq": last["seq"], "command": last["command"],
+                    "success": last["command"] == "evaluate", "message": "refused",
+                });
+                write_dap_message(&mut server_write, &response)
+                    .await
+                    .unwrap();
+            }
+            last
+        };
+        let filters = ["rust_panic".to_owned()];
+        let (result, last) = tokio::join!(client.set_exception_breakpoints(&filters), adapter);
+        assert!(result.unwrap_err().contains("refused"));
+        assert_eq!(
+            last["arguments"]["expression"],
+            "settings set target.skip-prologue true"
+        );
     }
 
     #[tokio::test]
@@ -5703,6 +5820,49 @@ mod tests {
                 .hit_exception(&json!({ "reason": "breakpoint" }))
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn only_native_code_has_breakpoints_that_are_panics() {
+        for native_code in [false, true] {
+            let (session, breakpoints, _events, _sent) =
+                exception_session_for(native_code, &["all"], |command, _| match command {
+                    "stackTrace" => Ok(json!({ "stackFrames": [{
+                        "id": 1, "name": "main", "line": 5, "source": { "path": "/work/script.cs" },
+                    }]})),
+                    "evaluate" => Ok(json!({})),
+                    _ => Err("no information"),
+                })
+                .await;
+            let session = session.unwrap();
+            let stopped = json!({ "event": "stopped", "body": {
+                "reason": "breakpoint", "threadId": 7, "hitBreakpointIds": [31],
+            }});
+            let (_stop, mut stop) = watch::channel(false);
+            let mut pauses = Vec::new();
+            crate::handle_dap_event(
+                &session,
+                stopped,
+                &breakpoints,
+                &mut None,
+                &mut |event| {
+                    if let DebugEvent::Paused {
+                        reason, exception, ..
+                    } = event
+                    {
+                        pauses.push((reason, exception.map(|exception| exception.id)));
+                    }
+                },
+                &mut stop,
+            )
+            .await;
+            let expected = if native_code {
+                ("exception".to_owned(), Some("Rust panic".to_owned()))
+            } else {
+                ("breakpoint".to_owned(), None)
+            };
+            assert_eq!(pauses, [expected]);
+        }
     }
 
     fn library_above_script() -> Value {
@@ -5805,6 +5965,37 @@ mod tests {
             panic!("expected a pause");
         };
         assert_eq!(exception, known);
+    }
+
+    #[tokio::test]
+    async fn a_slow_description_of_an_exception_is_not_an_aborted_evaluation() {
+        let (session, _breakpoints, _events, _sent) =
+            exception_session(&["all"], |command, _| match command {
+                "stackTrace" => Ok(library_above_script()),
+                "exceptionInfo" => Ok(json!({
+                    "exceptionId": "CLR/System.FormatException", "description": "Not a number",
+                })),
+                _ => Err("unexpected"),
+            })
+            .await;
+        // What C# does with a reply it takes for an aborted evaluation's.
+        let mut session = session.unwrap();
+        Arc::get_mut(&mut session).unwrap().watch_reply = Some(|session, _, _, _| {
+            session.record_timeout();
+            Err("aborted".into())
+        });
+        let outcome = session
+            .handle_stopped(7, "exception".into(), None, None)
+            .await;
+        let StoppedOutcome::Paused {
+            event: DebugEvent::Paused { exception, .. },
+            ..
+        } = outcome
+        else {
+            panic!("expected a pause");
+        };
+        assert_eq!(exception.unwrap().description, "Not a number");
+        assert!(!session.timed_out.load(Ordering::SeqCst));
     }
 
     #[test]

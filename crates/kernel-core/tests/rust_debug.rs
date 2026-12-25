@@ -1775,6 +1775,49 @@ async fn panic_breaks_can_be_changed_while_paused() {
     supervisor.shutdown().await;
 }
 
+#[tokio::test]
+async fn panics_pause_whatever_hook_the_script_has() {
+    if skip_without_debug_adapter("panics_pause_whatever_hook_the_script_has") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "fn twice(n: i32) -> i32 {\n", // 1 <- breakpoint, once paused
+        "    n * 2\n",
+        "}\n",
+        "let _ = std::panic::catch_unwind(|| std::panic::resume_unwind(Box::new(1)));\n", // 4
+        "std::panic::set_hook(Box::new(|_| ()));\n",
+        "let _ = std::panic::catch_unwind(|| panic!(\"quiet\"));\n", // 6
+        "println!(\"{}\", twice(21));\n",
+    );
+    let mut script = Debugged::start_breaking_on_panics(&supervisor, source);
+    let pause = script.pause().await;
+    assert_eq!(
+        (pause.line, pause.reason.as_str()),
+        (Some(4), "exception"),
+        "no hook is called"
+    );
+    supervisor
+        .debug_set_breakpoints(SCRIPT_ID, &[DebugBreakpoint::from(1)])
+        .await
+        .unwrap();
+    script.resume().await;
+    let pause = script.pause().await;
+    assert_eq!((pause.line, pause.reason.as_str()), (Some(6), "exception"));
+    assert_eq!(pause.exception.unwrap().id, "Rust panic");
+
+    // Breaking on panics leaves other breakpoints past the start of a function,
+    // where its arguments can be read.
+    script.resume().await;
+    let pause = script.pause().await;
+    assert_eq!(pause.reason, "breakpoint");
+    assert_eq!(pause.frames[0].name, "twice");
+    assert_eq!(script.evaluate(&pause, "n").await["value"], "21");
+    script.resume().await;
+    assert!(script.finish().await.unwrap().ok);
+    supervisor.shutdown().await;
+}
+
 struct Greeting;
 
 impl Vault for Greeting {

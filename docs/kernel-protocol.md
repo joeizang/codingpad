@@ -542,9 +542,10 @@ dncdbg pauses twice on one uncaught exception.
 
 On a stop with reason `exception`, the host pauses at the topmost script frame
 without `stepOut`, which would let the exception go. With no script frame left it
-continues. It then asks for `exceptionInfo`, within Evaluate's time limit, since
-reading a message can run the script's code. dncdbg's `stopped` event has no text,
-so this is the only source there. `Paused` carries the answer as
+continues. It then asks for `exceptionInfo` and waits up to 20 seconds, since
+reading a message can run the script's code. Unlike a slow Evaluate, a slow answer
+is used and doesn't count as an aborted evaluation. dncdbg's `stopped` event has
+no text, so this is the only source there. `Paused` carries the answer as
 `exception: { id, description, details? }`: the type, the message, and up to five
 inner exceptions, one to a line. If the request fails, `description` is the text
 of the `stopped` event, and without any the field is left out.
@@ -1092,6 +1093,12 @@ app data directory.
   returned. The host turns that into reason `exception` with the ID `Rust panic`.
   Its message comes from the runtime's panic hook, which covers the main thread
   only. For other threads the description refers to the output.
+  LLDB puts a breakpoint on a function past what it takes for the start. With
+  Windows debug information that is past the call in `rust_panic` that unwinds, so
+  no panic gets there. The host therefore sets `target.skip-prologue` to false
+  around `setExceptionBreakpoints`, through CodeLLDB's `_command` evaluate context.
+  It isn't left off: a line breakpoint on the start of a function would then pause
+  before its arguments can be read.
   Without the filter, panics are reported as with Run.
 - **Stop.** LLDB puts its server and the script in process groups of their own.
   On Linux the host ends every descendant of the adapter, and on Windows the

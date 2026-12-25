@@ -319,11 +319,13 @@ async fn handle_dap_event(
                 hit_ids: body.get("hitBreakpointIds"),
             });
             if let Some(thread_id) = thread_id {
-                let panicked = tokio::select! {
-                    biased;
-                    _ = stop.changed() => return true,
-                    hit = breakpoints.hit_exception(&body) => hit,
-                };
+                // Only CodeLLDB reports what it breaks on as a breakpoint.
+                let panicked = session.debugs_native_code()
+                    && tokio::select! {
+                        biased;
+                        _ = stop.changed() => return true,
+                        hit = breakpoints.hit_exception(&body) => hit,
+                    };
                 let exception = if panicked {
                     let announced = session.take_announced_exception().await;
                     Some(announced.unwrap_or_else(rust::unannounced_panic))

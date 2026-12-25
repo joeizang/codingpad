@@ -16,13 +16,18 @@ on:
       - crates/kernel-core/src/csharp.rs
       - crates/kernel-core/src/dap.rs
       - crates/kernel-core/src/lib.rs
+      - crates/kernel-core/src/python.rs
+      - crates/kernel-core/src/python_debug_eval.rs
       - crates/kernel-core/src/rust/codingpad_debug.py
       - crates/kernel-core/src/rust/debug_eval.rs
       - crates/kernel-core/src/rust/debugger.rs
       - justfile
+      - kernels/python/kernel.py
+      - runtimes/python/codingpad/_debug.py
       - THIRD_PARTY_NOTICES.md
       - tools/bundle_config.py
       - tools/fetch-codelldb.py
+      - tools/fetch-debugpy.py
       - tools/fetch-dncdbg.py
   push:
     tags: ["v*"]
@@ -113,6 +118,7 @@ jobs:
             (cd "$1" && find . -type f -not -path '*/__pycache__/*' -printf '%m %P\n' | sort)
           }
 
+          # Usage: check_resources <unpacked installer> [diff option for debugpy...]
           check_resources() {
             local resources="$1/usr/lib/CodingPad"
             echo "Checking $1 resources"
@@ -124,6 +130,17 @@ jobs:
                 exit 1
               fi
             done
+
+            local debugpy="$resources/tools/debugpy/debugpy"
+            ls -l "$debugpy/adapter/__main__.py" "$debugpy/ThirdPartyNotices.txt" \
+              "$debugpy/_vendored/pydevd/pydevd_attach_to_process/attach_linux_amd64.so"
+            # Every file of the package that was staged, and nothing else.
+            diff -r "${@:2}" target/bundle-tools/debugpy/debugpy "$debugpy"
+            unexpected=$(find "$debugpy" -type f ! -perm 644)
+            if [ -n "$unexpected" ]; then
+              echo "::error::Expected mode 0644 in $1 for $unexpected"
+              exit 1
+            fi
 
             local codelldb="$resources/tools/codelldb"
             for name in adapter/codelldb lldb/bin/lldb-server lldb/lib/liblldb.so lldb/lib/libpython312.so; do
@@ -157,7 +174,8 @@ jobs:
           check_resources "$unpacked/rpm"
 
           (cd "$unpacked" && "$bundle"/appimage/*.AppImage --appimage-extract > /dev/null)
-          check_resources "$unpacked/squashfs-root"
+          # The AppImage tools set a library search path in .so files.
+          check_resources "$unpacked/squashfs-root" --exclude='*.so'
 
       - name: Verify the Windows installer
         if: runner.os == 'Windows'
@@ -170,6 +188,8 @@ jobs:
           foreach ($resource in @(
               'tools/dncdbg/dncdbg.exe'
               'tools/dncdbg/dbgshim.dll'
+              'tools/debugpy/debugpy/adapter/__main__.py'
+              'tools/debugpy/debugpy/ThirdPartyNotices.txt'
               'tools/codelldb/adapter/codelldb.exe'
               'tools/codelldb/adapter/msdia140.dll'
               'tools/codelldb/lldb/bin/liblldb.dll'
@@ -183,6 +203,17 @@ jobs:
             if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing NSIS resource $resource" }
             Get-Item -LiteralPath $path
           }
+
+          # Every file of the package that was staged, and nothing else.
+          $hashes = foreach ($package in @('target/bundle-tools/debugpy/debugpy', "$unpacked/tools/debugpy/debugpy")) {
+            $root = (Resolve-Path -LiteralPath $package).Path
+            , @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object {
+              "$((Get-FileHash -LiteralPath $_.FullName).Hash) $($_.FullName.Substring($root.Length))"
+            })
+          }
+          $differences = Compare-Object $hashes[0] $hashes[1]
+          if ($differences) { throw "The bundled debugpy differs from the staged copy: $($differences | Out-String)" }
+          "$($hashes[1].Count) debugpy files match the staged copy"
 
           # Everything else in CodeLLDB, such as Python's standard library.
           function Get-Files($root) {

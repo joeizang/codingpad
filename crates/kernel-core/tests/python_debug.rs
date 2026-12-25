@@ -847,30 +847,37 @@ const DEBUGPY_VARIABLES: [(&str, &str); 4] = [
     ("PYTHONUNBUFFERED", "yes"),
 ];
 
-/// The same again where the app was started with those variables already set.
-/// That takes another process, since every test here shares one environment.
-#[tokio::test]
-async fn python_debug_keeps_the_variables_debugpy_would_replace() {
-    if skip_without_debug_adapter("python_debug_keeps_the_variables_debugpy_would_replace") {
-        return;
-    }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "python_debug_sees_the_same_environment_as_run",
-            "--exact",
-            "--nocapture",
-        ])
-        .envs(DEBUGPY_VARIABLES)
-        .env(DEBUGPY_VARIABLES_SET, "1")
-        .kill_on_drop(true)
-        .output();
-    let output = timeout(WAIT * 2, output).await.expect("timed out").unwrap();
+/// Run one of these tests in a process of its own, for an environment that the
+/// others don't share.
+async fn run_alone(test_name: &str, change_environment: impl FnOnce(&mut Command)) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([test_name, "--exact", "--nocapture"])
+        .kill_on_drop(true);
+    change_environment(&mut command);
+    // The slowest of them takes about 90 seconds on Windows.
+    let output = timeout(WAIT * 10, command.output()).await;
+    let output = output.expect("timed out").unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// The same again where the app was started with those variables already set.
+#[tokio::test]
+async fn python_debug_keeps_the_variables_debugpy_would_replace() {
+    if skip_without_debug_adapter("python_debug_keeps_the_variables_debugpy_would_replace") {
+        return;
+    }
+    run_alone("python_debug_sees_the_same_environment_as_run", |command| {
+        command
+            .envs(DEBUGPY_VARIABLES)
+            .env(DEBUGPY_VARIABLES_SET, "1");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1322,12 +1329,28 @@ async fn commands_containing(text: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(any(target_os = "linux", windows))]
+const DEBUGPY_TO_COPY: &str = "CODINGPAD_TEST_DEBUGPY_TO_COPY";
+
 /// Stop has to work at every point of the startup, including after debugpy has
 /// started the kernel but before it has reported the process.
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn python_debug_stop_while_starting_leaves_no_processes() {
-    if skip_without_debug_adapter("python_debug_stop_while_starting_leaves_no_processes") {
+    const NAME: &str = "python_debug_stop_while_starting_leaves_no_processes";
+    let debugpy = match std::env::var_os(DEBUGPY_TO_COPY) {
+        Some(debugpy) => debugpy.into(),
+        None if skip_without_debug_adapter(NAME) => return,
+        None => resolve_python_debug_adapter(None).unwrap(),
+    };
+    if std::env::var_os("CODINGPAD_DEBUGPY").is_some() {
+        // It would be used instead of the copy below.
+        run_alone(NAME, |command| {
+            command
+                .env_remove("CODINGPAD_DEBUGPY")
+                .env(DEBUGPY_TO_COPY, debugpy);
+        })
+        .await;
         return;
     }
     // A copy of debugpy that no other test uses identifies the processes.
@@ -1335,10 +1358,7 @@ async fn python_debug_stop_while_starting_leaves_no_processes() {
         .prefix("codingpad-starting-")
         .tempdir()
         .unwrap();
-    copy_folder(
-        &resolve_python_debug_adapter(None).unwrap(),
-        &resources.path().join("tools/debugpy/debugpy"),
-    );
+    copy_folder(&debugpy, &resources.path().join("tools/debugpy/debugpy"));
     let name = resources.path().file_name().unwrap().to_str().unwrap();
 
     let supervisor =

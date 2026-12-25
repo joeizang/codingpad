@@ -1,5 +1,6 @@
 """Check what the installer resource configuration and staged CodeLLDB contain."""
 import importlib.util
+import itertools
 import json
 from pathlib import Path
 import sys
@@ -31,13 +32,16 @@ class BundleConfigTests(unittest.TestCase):
         set_resources = load("bundle_config").set_resources
         dncdbg = {self.root / "dncdbg" / name: name for name in ("dncdbg", "libdbgshim.so")}
         codelldb = {self.root / "codelldb": ""}
+        debugpy = {self.root / "debugpy" / "debugpy": "debugpy"}
         expected = {
             str(self.root / "dncdbg" / "dncdbg"): "tools/dncdbg/dncdbg",
             str(self.root / "dncdbg" / "libdbgshim.so"): "tools/dncdbg/libdbgshim.so",
             str(self.root / "codelldb"): "tools/codelldb/",
+            str(self.root / "debugpy" / "debugpy"): "tools/debugpy/debugpy",
         }
-        steps = [("dncdbg", dncdbg), ("codelldb", codelldb)]
-        for name, order in {"csharp-first": steps, "rust-first": steps[::-1]}.items():
+        steps = [("dncdbg", dncdbg), ("codelldb", codelldb), ("debugpy", debugpy)]
+        for order in itertools.permutations(steps):
+            name = "-".join(tool for tool, _ in order)
             with self.subTest(name):
                 config = self.root / name / "tauri.conf.json"
 
@@ -48,9 +52,12 @@ class BundleConfigTests(unittest.TestCase):
                 for tool, entries in order:
                     set_resources(tool, entries, config)
                 self.assertEqual(resources(), expected)
-                # A platform without CodeLLDB still gets the C# adapter.
+                # A platform without CodeLLDB still gets the other adapters.
                 set_resources("codelldb", {}, config)
-                self.assertEqual(set(resources().values()), {"tools/dncdbg/dncdbg", "tools/dncdbg/libdbgshim.so"})
+                self.assertEqual(
+                    set(resources().values()),
+                    {"tools/dncdbg/dncdbg", "tools/dncdbg/libdbgshim.so", "tools/debugpy/debugpy"},
+                )
 
     def test_staged_codelldb_has_only_what_the_adapter_uses(self):
         prune = load("fetch-codelldb").prune

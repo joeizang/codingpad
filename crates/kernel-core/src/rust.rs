@@ -546,7 +546,7 @@ struct RunningChild {
     finished: bool,
     pid: u32,
     #[cfg(windows)]
-    job: Option<crate::job::Job>,
+    job: Option<crate::windows_job::Job>,
 }
 
 impl RunningChild {
@@ -618,7 +618,7 @@ fn spawn(command: &mut Command) -> io::Result<RunningChild> {
     Ok(RunningChild {
         pid,
         #[cfg(windows)]
-        job: crate::job::Job::assign(&process),
+        job: crate::windows_job::Job::assign(&process),
         process,
         finished: false,
     })

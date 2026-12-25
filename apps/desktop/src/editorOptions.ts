@@ -1,5 +1,5 @@
 import type * as monaco from "monaco-editor/editor/editor.api.js";
-import type { DebugLanguage } from "./debugExpression";
+import { supportsDebugging } from "./scriptLanguages";
 
 /** Options for every script editor. */
 export const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
@@ -26,17 +26,12 @@ export const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions 
   suggestOnTriggerCharacters: true,
 };
 
-/** Languages with breakpoints, stepping and a call stack. */
-export function isDebuggable(language: string): language is DebugLanguage {
-  return language === "csharp" || language === "rust";
-}
-
-/** Per-language editor options (the glyph margin is for breakpoints). */
+/** Per-language editor options (enables the breakpoint glyph margin where Debug is available). */
 export function editorOptionsForLanguage(
   language: string,
 ): monaco.editor.IStandaloneEditorConstructionOptions {
   return {
     ...EDITOR_OPTIONS,
-    glyphMargin: isDebuggable(language),
+    glyphMargin: supportsDebugging(language),
   };
 }

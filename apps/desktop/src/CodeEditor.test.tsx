@@ -136,8 +136,10 @@ vi.mock("monaco-editor/editor/editor.worker.js?worker", () => ({ default: class 
 test.each(["python", "sql", "plaintext"])("Ctrl+. opens suggestions in %s", (language) => {
   const view = render(<CodeEditor id="shortcut" language={language} source="" onChange={vi.fn()} onRun={vi.fn()} />);
   const { editor } = mountEditor();
-  const [action] = editor.addAction.mock.calls[0] ?? [];
-  expect(action?.keybindings).toEqual([2048 | 89]);
+  const action = editor.addAction.mock.calls
+    .map(([action]) => action)
+    .find((action) => action.id === "codingpad.triggerSuggest")!;
+  expect(action.keybindings).toEqual([2048 | 89]);
   action.run(editor as unknown as monaco.editor.ICodeEditor);
   expect(editor.trigger).toHaveBeenCalledWith("keyboard", "editor.action.triggerSuggest", {});
   const registration = editor.addAction.mock.results[0].value;
@@ -772,7 +774,7 @@ test.each(['"', '[', '`'])("SQL quoted suggestions survive Monaco's real filter 
 test.each([
   ["csharp", true],
   ["rust", true],
-  ["python", false],
+  ["python", true],
   ["typescript", false],
 ])("breakpoints in a %s editor: %s", (language, debuggable) => {
   const onToggleBreakpoint = vi.fn();
@@ -802,13 +804,13 @@ test.each([
   expect(actions.includes("codingpad.toggleBreakpoint")).toBe(debuggable);
 });
 
-test("C# editor enables the glyph margin, toggles breakpoints on margin click, and highlights the paused line", () => {
+test.each(["csharp", "rust", "python"])("%s editor enables the glyph margin, toggles breakpoints on margin click, and highlights the paused line", (language) => {
   const onToggleBreakpoint = vi.fn();
   const onDebug = vi.fn();
   const view = render(
     <CodeEditor
-      id="cs-debug"
-      language="csharp"
+      id="debug"
+      language={language}
       source={"var a = 1;\nvar b = 2;\nvar c = 3;\n"}
       breakpoints={[{ line: 2 }, { line: 4 }]}
       pausedLine={null}
@@ -845,8 +847,8 @@ test("C# editor enables the glyph margin, toggles breakpoints on margin click, a
   // Pausing on line 2 highlights the whole line and scrolls it into view.
   view.rerender(
     <CodeEditor
-      id="cs-debug"
-      language="csharp"
+      id="debug"
+      language={language}
       source={"var a = 1;\nvar b = 2;\nvar c = 3;\n"}
       breakpoints={[{ line: 2 }, { line: 4 }]}
       pausedLine={2}
@@ -880,8 +882,8 @@ test("C# editor enables the glyph margin, toggles breakpoints on margin click, a
   editor.revealLineInCenter.mockClear();
   view.rerender(
     <CodeEditor
-      id="cs-debug"
-      language="csharp"
+      id="debug"
+      language={language}
       source={"var a = 1;\nvar b = 2;\nvar c = 3;\n"}
       breakpoints={[{ line: 2 }, { line: 4 }]}
       pausedLine={2}
@@ -916,13 +918,44 @@ test("C# editor enables the glyph margin, toggles breakpoints on margin click, a
   view.unmount();
 });
 
-test("non-C# editors disable the glyph margin and ignore margin clicks", () => {
+test("Python breakpoints toggle with F9 but offer no conditions", () => {
+  const onToggleBreakpoint = vi.fn();
+  const onEditBreakpoint = vi.fn();
+  render(
+    <CodeEditor
+      id="py-breakpoints"
+      language="python"
+      source="a = 1"
+      breakpoints={[{ line: 1 }]}
+      onChange={vi.fn()}
+      onRun={vi.fn()}
+      onToggleBreakpoint={onToggleBreakpoint}
+      onEditBreakpoint={onEditBreakpoint}
+    />,
+  );
+  const { editor, getDecorations, contextMenu } = mountEditor();
+  const actions = editor.addAction.mock.calls.map(([action]) => action);
+  expect(actions.filter((action) => action.contextMenuGroupId === "debug")).toEqual([]);
+  actions
+    .find((action) => action.id === "codingpad.toggleBreakpoint")!
+    .run(editor as unknown as monaco.editor.ICodeEditor);
+  expect(onToggleBreakpoint).toHaveBeenCalledWith(1);
+  contextMenu({ event: { preventDefault: vi.fn() }, target: { type: 2, position: { lineNumber: 1 } } });
+  expect(onEditBreakpoint).not.toHaveBeenCalled();
+  expect(getDecorations()).toEqual([
+    expect.objectContaining({
+      options: expect.objectContaining({ glyphMarginHoverMessage: { value: "Breakpoint" } }),
+    }),
+  ]);
+});
+
+test("editors without a debugger disable the glyph margin and ignore margin clicks", () => {
   const onToggleBreakpoint = vi.fn();
   const view = render(
     <CodeEditor
-      id="py-nodebug"
-      language="python"
-      source="print(1)\n"
+      id="ts-nodebug"
+      language="typescript"
+      source="console.log(1)\n"
       breakpoints={[{ line: 1 }]}
       pausedLine={1}
       onChange={vi.fn()}

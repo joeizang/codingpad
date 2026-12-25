@@ -283,8 +283,8 @@ pub(crate) async fn debug(
         line_map: Some(Arc::new(source.line_map())),
         native_code: true,
     };
-    let started =
-        DapSession::start(launch, debugged_source(project.root()), breakpoints, stop).await;
+    let source_path = debugged_source(project.root());
+    let started = DapSession::start(launch, source_path, None, breakpoints, stop).await;
     let (session, early, dap_events) = match started {
         Ok(started) => started,
         // Close also sends Stop, which is all that starting watches.

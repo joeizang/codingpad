@@ -1,4 +1,4 @@
-//! Waiting for the debugged C# kernel to connect back to the supervisor.
+//! Waiting for the debugged kernel to connect back to the supervisor.
 
 use serde_json::Value;
 use std::{collections::VecDeque, future::Future, time::Duration};
@@ -25,6 +25,7 @@ const MAX_REPORTED_OUTPUT: usize = 4096;
 /// `events` may already hold what the adapter sent before the wait began; those
 /// are handled first, so a kernel that has already exited is reported at once.
 pub(crate) async fn wait_for_kernel<F: Future<Output = ()> + Send + 'static>(
+    language: &str,
     listener: &TcpListener,
     token: &[u8; 32],
     dap_events: &mut mpsc::UnboundedReceiver<Value>,
@@ -50,9 +51,9 @@ pub(crate) async fn wait_for_kernel<F: Future<Output = ()> + Send + 'static>(
                 }
                 message = dap_events.recv() => match message {
                     Some(message) => message,
-                    None => break "Debug adapter exited before the C# kernel connected",
+                    None => break format!("Debug adapter exited before the {language} kernel connected"),
                 },
-                _ = &mut deadline => break "Timed out waiting for the C# debug kernel to connect",
+                _ = &mut deadline => break format!("Timed out waiting for the {language} debug kernel to connect"),
             },
         };
         if message["event"] == "stopped" && message["body"]["reason"] == "exception" {
@@ -66,7 +67,7 @@ pub(crate) async fn wait_for_kernel<F: Future<Output = ()> + Send + 'static>(
         let ended = matches!(message["event"].as_str(), Some("terminated" | "exited"));
         events.push(message);
         if ended {
-            break "C# debug kernel exited before connecting";
+            break format!("{language} debug kernel exited before connecting");
         }
     };
     let _ = timeout(REPORT_TIMEOUT, async {
@@ -78,7 +79,7 @@ pub(crate) async fn wait_for_kernel<F: Future<Output = ()> + Send + 'static>(
         }
     })
     .await;
-    Err(describe_failure(failure, events, exception.as_deref()))
+    Err(describe_failure(&failure, events, exception.as_deref()))
 }
 
 fn reported(events: &[Value], name: &str) -> bool {
@@ -132,7 +133,9 @@ mod tests {
         dap_events: &mut mpsc::UnboundedReceiver<Value>,
     ) -> Result<TcpStream, String> {
         let mut events = Vec::new();
-        wait_for_kernel(listener, &TOKEN, dap_events, &mut events, |_| async {}).await
+        wait_for_kernel("C#", listener, &TOKEN, dap_events, &mut events, |_| async {
+        })
+        .await
     }
 
     /// The host's end must be the kernel's own connection, still open.
@@ -228,6 +231,7 @@ mod tests {
         let waited = timeout(
             Duration::from_secs(5),
             wait_for_kernel(
+                "C#",
                 &listener,
                 &TOKEN,
                 &mut dap_events,
@@ -260,9 +264,14 @@ mod tests {
         let (stream, mut kernel) = tokio::join!(
             timeout(
                 Duration::from_secs(5),
-                wait_for_kernel(&listener, &TOKEN, &mut dap_events, &mut replayed, |_| {
-                    std::future::pending::<()>()
-                }),
+                wait_for_kernel(
+                    "C#",
+                    &listener,
+                    &TOKEN,
+                    &mut dap_events,
+                    &mut replayed,
+                    |_| { std::future::pending::<()>() }
+                ),
             ),
             kernel,
         );
@@ -280,6 +289,7 @@ mod tests {
             .unwrap();
         let mut replayed = Vec::new();
         let error = wait_for_kernel(
+            "C#",
             &listener,
             &TOKEN,
             &mut dap_events,

@@ -5,6 +5,8 @@
 //! Language-specific adapter discovery and launch configuration live in their
 //! own modules.
 
+#[cfg(windows)]
+use crate::windows_job::Job;
 use crate::{kill_process_tree, KernelEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,6 +35,7 @@ const DAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DAP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const DAP_DISCONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const DAP_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(800);
+const DAP_KILL_TIMEOUT: Duration = Duration::from_millis(500);
 const STACK_TRACE_MAX_LEVELS: u32 = 64;
 pub(crate) const MAX_VARIABLE_PAGE: u32 = 100;
 const VARIABLES_UNAVAILABLE: &str = "Variables are not available for this pause.";
@@ -423,9 +426,9 @@ pub(crate) struct DapClient {
     resumes: Arc<std::sync::Mutex<Resumes>>,
     child: Arc<Mutex<Option<Child>>>,
     debuggee_pid: Arc<AtomicU32>,
-    /// Holds the adapter of native code and everything it starts.
+    /// Holds the adapter and everything it starts. Closing it ends them.
     #[cfg(windows)]
-    job: std::sync::Mutex<Option<crate::job::Job>>,
+    job: std::sync::Mutex<Option<Job>>,
 }
 
 impl DapClient {
@@ -447,8 +450,17 @@ impl DapClient {
             // the Windows uninstaller leaves files behind that it didn't install.
             command.env(NO_PYTHON_BYTECODE, "1");
         }
+        // A session of its own also makes the adapter a group leader, as
+        // `kill_process_tree` expects. debugpy moves the debuggee to another
+        // group and puts that in the foreground of any terminal the app was
+        // started from. With no terminal in the session, it can't.
         #[cfg(unix)]
-        command.process_group(0);
+        unsafe {
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
         #[cfg(windows)]
         command.creation_flags(0x08000000 | 0x00000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         let mut child = command.spawn().map_err(|error| {
@@ -457,12 +469,10 @@ impl DapClient {
                 program.display()
             )
         })?;
-        // The adapter starts nothing before its first request, so all of its
-        // descendants are in the job.
+        // Before anything else, as only what the adapter starts from now on is
+        // included. It starts a debuggee once asked to.
         #[cfg(windows)]
-        let job = native_code
-            .then(|| crate::job::Job::assign(&child))
-            .flatten();
+        let job = Job::assign(&child);
         let stdin = child.stdin.take().ok_or("Debug adapter has no stdin")?;
         let stdout = child.stdout.take().ok_or("Debug adapter has no stdout")?;
         if let Some(mut stderr) = child.stderr.take() {
@@ -809,7 +819,7 @@ impl DapClient {
         }
         // Run also ends what the script left behind here.
         #[cfg(windows)]
-        drop(self.take_job());
+        drop(self.lock_job().take());
     }
 
     /// Forcefully end the adapter and debuggee without hanging or leaking processes.
@@ -824,9 +834,18 @@ impl DapClient {
         self.kill_debuggee();
         let child = self.child.lock().await.take();
         if let Some(mut child) = child {
+            let session = child.id();
             self.kill_debug_servers(&child);
             kill_process_tree(&mut child);
-            let _ = timeout(Duration::from_millis(500), child.wait()).await;
+            if let Some(session) = session {
+                let _ = timeout(DAP_KILL_TIMEOUT, async {
+                    while self.kill_session(session) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+            }
+            let _ = timeout(DAP_KILL_TIMEOUT, child.wait()).await;
         }
     }
 
@@ -834,16 +853,19 @@ impl DapClient {
     /// debuggee is in starting and whichever of them have already exited.
     fn terminate_job(&self) {
         #[cfg(windows)]
-        if self.take_job().is_some_and(|job| job.terminate().is_ok()) {
+        if self
+            .lock_job()
+            .as_ref()
+            .is_some_and(|job| job.terminate().is_ok())
+        {
             // Nothing is left to find by process ID.
             self.debuggee_pid.store(0, Ordering::SeqCst);
         }
     }
 
     #[cfg(windows)]
-    fn take_job(&self) -> Option<crate::job::Job> {
-        let mut job = self.job.lock().unwrap_or_else(|error| error.into_inner());
-        job.take()
+    fn lock_job(&self) -> std::sync::MutexGuard<'_, Option<Job>> {
+        self.job.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn kill_debuggee(&self) {
@@ -881,10 +903,31 @@ impl DapClient {
         self.kill_debuggee();
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(mut child) = guard.take() {
+                let session = child.id();
                 self.kill_debug_servers(&child);
                 kill_process_tree(&mut child);
+                if let Some(session) = session {
+                    self.kill_session(session);
+                }
             }
         }
+    }
+
+    /// Kill what is left of the session the adapter `leader` started, and return
+    /// whether there was anything. This reaches a debuggee that the adapter
+    /// hadn't reported yet, even one that `kill_process_tree` missed: on Linux
+    /// because it is in a process group of its own, and on Windows because its
+    /// parent had already exited or it started while the tree was being listed.
+    /// `leader` must not have been waited for, so that its ID can't belong to a
+    /// newer process.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn kill_session(&self, leader: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        return kill_linux_session(leader);
+        #[cfg(windows)]
+        return self.lock_job().as_ref().is_some_and(Job::kill);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        return false;
     }
 }
 
@@ -921,6 +964,42 @@ fn parse_dap_response(message: &Value) -> Result<Value, String> {
         .or_else(|| message.get("message").and_then(Value::as_str))
         .unwrap_or("DAP request failed");
     Err(detail.to_owned())
+}
+
+/// Kill every process in the session `leader` started, and return whether there
+/// was any.
+#[cfg(target_os = "linux")]
+fn kill_linux_session(leader: u32) -> bool {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut found = false;
+    for process in processes.flatten() {
+        let Some(pid) = process
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(process.path().join("stat")) else {
+            continue;
+        };
+        // The name can hold spaces and parentheses. After it come the state,
+        // parent, process group and session.
+        let mut fields = stat
+            .rsplit_once(')')
+            .map_or("", |(_, fields)| fields)
+            .split_ascii_whitespace();
+        let exited = matches!(fields.next(), Some("Z" | "X") | None);
+        if !exited && fields.nth(2).and_then(|id| id.parse().ok()) == Some(leader) {
+            found = true;
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+    found
 }
 
 fn kill_pid(pid: u32) {
@@ -1615,6 +1694,9 @@ struct ExternalStopSignature {
 pub(crate) struct DapSession {
     client: DapClient,
     source_path: String,
+    /// The saved script, if there is one. `source_path` is either the same file
+    /// or a temporary copy with its unsaved edits.
+    saved_path: Option<String>,
     format_script_frame_name: Option<fn(&str) -> String>,
     watch_reply: Option<ReplyWatcher>,
     continuation_paging: bool,
@@ -1652,6 +1734,7 @@ impl DapSession {
     pub(crate) async fn start(
         launch: DapAdapterLaunch,
         source_path: String,
+        saved_path: Option<String>,
         breakpoints: &BreakpointState,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(Self, Vec<Value>, mpsc::UnboundedReceiver<Value>), String> {
@@ -1672,6 +1755,7 @@ impl DapSession {
             stop,
         )
         .await?;
+        session.saved_path = saved_path;
         session.watch_reply = launch.watch_reply;
         session.continuation_paging = launch.continuation_paging;
         session.capture_runtime_type = launch.capture_runtime_type;
@@ -1784,6 +1868,7 @@ impl DapSession {
             Self {
                 client,
                 source_path,
+                saved_path: None,
                 format_script_frame_name,
                 watch_reply: None,
                 continuation_paging: false,
@@ -1894,6 +1979,7 @@ impl DapSession {
                 parse_stack_frames(
                     body,
                     &self.source_path,
+                    self.saved_path.as_deref(),
                     self.client.line_map.as_deref(),
                     self.format_script_frame_name,
                 )
@@ -2830,8 +2916,28 @@ impl DapSession {
         });
     }
 
-    pub(crate) async fn clear_breakpoints(&self) -> Result<Value, String> {
-        self.client.set_breakpoints(&self.source_path, &[]).await
+    /// Keep the debuggee running after its run, so that it can serve previews.
+    /// They run getters and other script code, and background threads may still
+    /// be running too. A step still in progress would pause at either one, with
+    /// nothing to show the pause or resume from it.
+    pub(crate) async fn release(self: &Arc<Self>, mut events: mpsc::UnboundedReceiver<Value>) {
+        let _ = self.client.set_breakpoints(&self.source_path, &[]).await;
+        // Fails if nothing is paused, as is usual.
+        let _ = self.continue_execution(None).await;
+        self.handle_terminated().await;
+        let session = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(message) = events.recv().await {
+                if message["event"] != "stopped" {
+                    continue;
+                }
+                let Some(session) = session.upgrade() else {
+                    return;
+                };
+                let thread_id = message["body"]["threadId"].as_i64().unwrap_or(0);
+                let _ = session.client.continue_execution(thread_id).await;
+            }
+        });
     }
 
     pub(crate) async fn request(
@@ -2855,9 +2961,12 @@ impl DapSession {
     }
 }
 
+/// The frames of a `stackTrace` response. Those in `expected_source` are the
+/// script's, and are reported under `saved_path` if there is one.
 fn parse_stack_frames(
     stack_trace_body: &Value,
     expected_source: &str,
+    saved_path: Option<&str>,
     line_map: Option<&LineMap>,
     format_script_frame_name: Option<fn(&str) -> String>,
 ) -> Vec<DebugStackFrame> {
@@ -2885,14 +2994,9 @@ fn parse_stack_frames(
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|value| *value > 0);
-            let source = frame
-                .pointer("/source/path")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let mut script = line.is_some()
-                && source
-                    .as_deref()
-                    .is_some_and(|path| paths_match(path, expected_source));
+            let source = frame.pointer("/source/path").and_then(Value::as_str);
+            let in_script = source.is_some_and(|path| paths_match(path, expected_source));
+            let mut script = line.is_some() && in_script;
             if line_map.is_some() && source.is_none() {
                 // LLDB numbers the lines of a disassembly.
                 line = None;
@@ -2905,6 +3009,11 @@ fn parse_stack_frames(
                 // The column would be that of the generated line.
                 column = None;
             }
+            let source = match saved_path {
+                Some(saved) if in_script => Some(saved),
+                _ => source,
+            }
+            .map(ToOwned::to_owned);
             let name = match (script, format_script_frame_name) {
                 (true, Some(formatter)) => formatter(raw_name),
                 _ => raw_name.to_owned(),
@@ -2940,6 +3049,61 @@ fn paths_match(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `taskkill /T` can't find a process whose parent has exited.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn killing_an_adapter_ends_processes_it_left_behind() {
+        let powershell = |script: String| {
+            ["-NoProfile", "-NonInteractive", "-Command", &script].map(String::from)
+        };
+        // An address no other process pings identifies this one.
+        let address = format!("127.77.{}.1", std::process::id() / 4 % 250);
+        let is_running = || {
+            let output = std::process::Command::new("powershell.exe")
+                .args(powershell(
+                    "(Get-CimInstance Win32_Process -Filter \"Name='ping.exe'\").CommandLine"
+                        .into(),
+                ))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            String::from_utf8_lossy(&output.stdout).contains(&address)
+        };
+        // `cmd` exits as soon as it has started `ping`.
+        let adapter = powershell(format!(
+            "cmd.exe /c 'start /b ping.exe -n 120 {address}'; Start-Sleep 600"
+        ));
+        let (client, _events) =
+            DapClient::spawn(Path::new("powershell.exe"), &adapter, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !is_running() {
+            assert!(Instant::now() < deadline, "ping did not start");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        client.kill().await;
+        assert!(!is_running());
+    }
+
+    #[test]
+    fn reports_script_frames_under_the_saved_path() {
+        let body = json!({ "stackFrames": [
+            { "id": 1, "name": "f", "line": 2, "source": { "path": "/tmp/copy/script.py" } },
+            { "id": 2, "name": "g", "line": 3, "source": { "path": "/lib/other.py" } },
+        ]});
+        let sources = |saved| {
+            parse_stack_frames(&body, "/tmp/copy/script.py", saved, None, None)
+                .into_iter()
+                .map(|frame| (frame.source.unwrap(), frame.script))
+                .collect::<Vec<_>>()
+        };
+        let other = ("/lib/other.py".to_owned(), false);
+        assert_eq!(
+            sources(Some("/work/saved.py")),
+            [("/work/saved.py".into(), true), other.clone()]
+        );
+        assert_eq!(sources(None), [("/tmp/copy/script.py".into(), true), other]);
+    }
 
     #[test]
     fn matches_netcoredbg_condition_errors() {
@@ -3087,7 +3251,7 @@ mod tests {
         ] });
         let clean: fn(&str) -> String = |_| "clean".into();
         let parse = |map: Option<&LineMap>| {
-            parse_stack_frames(&body, "/shadow/src/main.rs", map, Some(clean))
+            parse_stack_frames(&body, "/shadow/src/main.rs", None, map, Some(clean))
                 .into_iter()
                 .map(|frame| (frame.name, frame.line, frame.column, frame.script))
                 .collect::<Vec<_>>()
@@ -3957,6 +4121,7 @@ mod tests {
         let session = DapSession {
             client,
             source_path: "/work/script.cs".into(),
+            saved_path: None,
             format_script_frame_name: None,
             watch_reply: None,
             continuation_paging: false,

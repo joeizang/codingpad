@@ -1,4 +1,5 @@
 //! PEP 723 metadata; uv owns requirement validation, resolution and environment caching.
+use crate::databases::DatabaseKind;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -13,6 +14,55 @@ pub(crate) struct Packages {
 }
 
 impl Packages {
+    /// What a Python script needs to run: its own dependencies and the drivers
+    /// for its attached connection and generated data context.
+    pub fn for_python_run(
+        source: &str,
+        connection: Option<DatabaseKind>,
+        data_context: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut packages = Self::parse(source)?;
+        let driver = match connection {
+            Some(DatabaseKind::Postgres) => Some("psycopg[binary]>=3.2,<4"),
+            Some(DatabaseKind::SqlServer) => Some("mssql-python>=1,<2"),
+            Some(DatabaseKind::Sqlite) | None => None,
+        };
+        if let Some(driver) = driver {
+            packages.dependencies.push(driver.to_owned());
+            packages.dependencies.sort();
+            packages.dependencies.dedup();
+            packages.declared = true;
+        }
+        if let Some(kind) = data_context {
+            packages.declared = true;
+            let driver = match kind {
+                "postgres" => Some("psycopg[binary]>=3.2,<4"),
+                "sqlserver" => Some("mssql-python>=1,<2"),
+                _ => None,
+            };
+            let dependency_name = |dependency: &str| {
+                dependency
+                    .split(['[', '<', '>', '=', ' ', '!', '~'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            };
+            for dependency in ["sqlalchemy>=2.0,<2.2"].into_iter().chain(driver) {
+                let name = dependency_name(dependency);
+                if !packages
+                    .dependencies
+                    .iter()
+                    .any(|item| dependency_name(item) == name)
+                {
+                    packages.dependencies.push(dependency.to_owned());
+                }
+            }
+            packages.dependencies.sort();
+            packages.dependencies.dedup();
+        }
+        Ok(packages)
+    }
+
     pub fn parse(source: &str) -> Result<Self, String> {
         // Closing markers may occur within TOML multiline strings. Use the
         // last marker in a comment run, stopping at the next metadata block.

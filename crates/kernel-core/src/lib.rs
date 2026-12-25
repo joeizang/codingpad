@@ -1,19 +1,18 @@
 //! Desktop-independent supervisor for one warm kernel process per script.
 pub mod crash;
 mod csharp;
-mod csharp_debug_connect;
 mod csharp_debug_eval;
 pub mod dap;
 pub mod data_context;
 pub mod databases;
+mod debug_connect;
 mod dump;
 pub mod export;
 pub mod html;
 pub mod installer;
-#[cfg(windows)]
-mod job;
 pub mod lsp;
 mod packages;
+mod python;
 mod roslyn;
 mod rust;
 pub mod samples;
@@ -25,9 +24,12 @@ pub mod toolchains;
 mod ts7;
 mod typescript;
 pub mod updates;
+#[cfg(windows)]
+mod windows_job;
 
 pub use csharp::{resolve_csharp_debug_adapter, CsharpDebugAdapter};
 pub use dap::{DebugBreakpoint, DebugEvent, DebugStackFrame};
+pub use python::resolve_python_debug_adapter;
 pub use rust::resolve_rust_debug_adapter;
 
 use packages::Packages;
@@ -405,6 +407,15 @@ impl Language {
         }
     }
 
+    fn name(self) -> &'static str {
+        match self {
+            Self::Python => "Python",
+            Self::Csharp => "C#",
+            Self::Typescript => "TypeScript",
+            Self::Rust => "Rust",
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Python => "py",
@@ -539,25 +550,127 @@ impl Slot {
 
 type SharedSlot = Arc<Slot>;
 
-enum DebugAdapter {
-    Csharp(CsharpDebugAdapter),
-    /// The CodeLLDB executable.
-    Rust(PathBuf),
-}
-
 struct ActiveDebug {
+    language: Language,
     stop: watch::Sender<bool>,
     done: Arc<Mutex<()>>,
     breakpoints: Arc<dap::BreakpointState>,
 }
 
 impl ActiveDebug {
-    fn new(initial_breakpoints: &[DebugBreakpoint]) -> Self {
+    fn new(language: Language, initial_breakpoints: &[DebugBreakpoint]) -> Self {
         Self {
+            language,
             stop: watch::channel(false).0,
             done: Arc::new(Mutex::new(())),
             breakpoints: Arc::new(dap::BreakpointState::new(initial_breakpoints)),
         }
+    }
+}
+
+/// The debug adapter for one language, found when the session is reserved.
+enum DebugAdapter {
+    /// For a language whose scripts run in a kernel.
+    Kernel(KernelDebugAdapter),
+    /// The CodeLLDB executable.
+    Rust(PathBuf),
+}
+
+enum KernelDebugAdapter {
+    Csharp(CsharpDebugAdapter),
+    /// The debugpy package.
+    Python(PathBuf),
+}
+
+impl From<KernelDebugAdapter> for DebugAdapter {
+    fn from(adapter: KernelDebugAdapter) -> Self {
+        Self::Kernel(adapter)
+    }
+}
+
+/// An adapter and the kernel it will start, ready to launch.
+enum DebugTarget<'a> {
+    Csharp(&'a CsharpDebugAdapter, csharp::PreparedLaunch),
+    Python(&'a Path, PythonLaunch),
+}
+
+impl DebugTarget<'_> {
+    fn launch(
+        &self,
+        source_path: &str,
+        port: u16,
+        token_hex: &str,
+        cwd: &Path,
+    ) -> dap::DapAdapterLaunch {
+        match self {
+            Self::Csharp(adapter, prepared) => {
+                csharp::debug_launch((*adapter).clone(), prepared, port, token_hex, cwd)
+            }
+            Self::Python(debugpy, launch) => {
+                python::debug_launch(debugpy, launch, source_path, port, token_hex, cwd)
+            }
+        }
+    }
+
+    /// The kernel's own files, which must outlive its process.
+    fn into_files(self) -> Arc<TempDir> {
+        match self {
+            Self::Csharp(_, prepared) => prepared.files,
+            Self::Python(_, launch) => launch.files,
+        }
+    }
+}
+
+/// Where a debugged script lives. The adapter's breakpoints and the kernel's
+/// compiled code must name it identically, including on Windows, where a path
+/// can have a short 8.3 form.
+struct DebugSource {
+    dap_path: String,
+    /// The run request's `path` and `source_path`. Script frames are reported
+    /// under `path`, if there is one, since `dap_path` can be a temporary copy.
+    path: Option<String>,
+    source_path: Option<String>,
+    scratch_dir: Option<TempDir>,
+}
+
+impl DebugSource {
+    fn resolve(language: Language, source: &str, path: Option<&str>) -> Result<Self, String> {
+        let canonical = |path: &Path| {
+            canonical_script_path(path).map(|path| path.to_string_lossy().into_owned())
+        };
+        let saved = path
+            .filter(|saved| !saved.trim().is_empty())
+            .map(|saved| canonical(Path::new(saved)))
+            .transpose()?;
+        let is_python = language == Language::Python;
+        if let Some(saved) = saved
+            .as_ref()
+            .filter(|saved| !is_python || python::is_saved(Path::new(saved), source))
+        {
+            return Ok(Self {
+                dap_path: saved.clone(),
+                path: Some(saved.clone()),
+                source_path: is_python.then(|| saved.clone()),
+                scratch_dir: None,
+            });
+        }
+        let scratch_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let scratch = canonical(
+            &scratch_dir
+                .path()
+                .join(format!("script.{}", language.extension())),
+        )?;
+        if is_python {
+            // See `python::is_saved` for why debugpy needs a real file.
+            std::fs::write(&scratch, source)
+                .map_err(|error| format!("Could not write the script to debug: {error}"))?;
+        }
+        Ok(Self {
+            dap_path: scratch.clone(),
+            path: saved,
+            source_path: Some(scratch),
+            scratch_dir: Some(scratch_dir),
+        })
     }
 }
 
@@ -1134,6 +1247,7 @@ impl Supervisor {
         let all_secrets = typescript_script
             .as_ref()
             .is_some_and(|script| script.uses_require);
+        let data_kind = data.as_ref().map(|data| data.connection.kind.clone());
         let prepared_inputs = {
             let mut cancel = RunCancel {
                 closed: &mut closed,
@@ -1141,7 +1255,7 @@ impl Supervisor {
                 debug_stop: None,
             };
             match self
-                .prepare_run_inputs(source, all_secrets, data.clone(), &mut cancel)
+                .prepare_run_inputs(source, all_secrets, data, &mut cancel)
                 .await?
             {
                 PrepareOutcome::Ready(inputs) => inputs,
@@ -1180,53 +1294,11 @@ impl Supervisor {
             .connection
             .as_ref()
             .map(|connection| connection.settings.kind);
-        let mut packages = if language == Language::Python {
-            Packages::parse(source)?
+        let packages = if language == Language::Python {
+            Packages::for_python_run(source, connection_kind, data_kind.as_deref())?
         } else {
-            Packages::parse("")?
+            Packages::default()
         };
-        if language == Language::Python {
-            if let Some(kind) = connection_kind {
-                let driver = match kind {
-                    databases::DatabaseKind::Postgres => Some("psycopg[binary]>=3.2,<4"),
-                    databases::DatabaseKind::SqlServer => Some("mssql-python>=1,<2"),
-                    databases::DatabaseKind::Sqlite => None,
-                };
-                if let Some(driver) = driver {
-                    packages.dependencies.push(driver.to_owned());
-                    packages.dependencies.sort();
-                    packages.dependencies.dedup();
-                    packages.declared = true;
-                }
-            }
-            if let Some(data) = &data {
-                packages.declared = true;
-                let driver = match data.connection.kind.as_str() {
-                    "postgres" => Some("psycopg[binary]>=3.2,<4"),
-                    "sqlserver" => Some("mssql-python>=1,<2"),
-                    _ => None,
-                };
-                let dependency_name = |dependency: &str| {
-                    dependency
-                        .split(['[', '<', '>', '=', ' ', '!', '~'])
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                };
-                for dependency in ["sqlalchemy>=2.0,<2.2"].into_iter().chain(driver) {
-                    let name = dependency_name(dependency);
-                    if !packages
-                        .dependencies
-                        .iter()
-                        .any(|item| dependency_name(item) == name)
-                    {
-                        packages.dependencies.push(dependency.to_owned());
-                    }
-                }
-                packages.dependencies.sort();
-                packages.dependencies.dedup();
-            }
-        }
         let (typescript_project, sql_server_driver, final_expression) = if language
             == Language::Typescript
         {
@@ -1362,19 +1434,26 @@ impl Supervisor {
         let data_dir = self.data_dir.as_deref();
         let resource_dir = self.resource_dir.as_deref();
         let adapter = match language {
-            Language::Csharp => DebugAdapter::Csharp(
+            Language::Csharp => KernelDebugAdapter::Csharp(
                 csharp::resolve_csharp_debug_adapter_with_resources(data_dir, resource_dir)?,
-            ),
+            )
+            .into(),
+            Language::Python => KernelDebugAdapter::Python(
+                python::resolve_python_debug_adapter_with_resources(data_dir, resource_dir)?,
+            )
+            .into(),
             Language::Rust => DebugAdapter::Rust(rust::resolve_rust_debug_adapter_with_resources(
                 data_dir,
                 resource_dir,
             )?),
-            Language::Python | Language::Typescript => {
-                return Err("Debugging is currently available for C# and Rust scripts.".into());
+            Language::Typescript => {
+                return Err(
+                    "Debugging is currently available for Python, C# and Rust scripts.".into(),
+                );
             }
         };
 
-        let active = Arc::new(ActiveDebug::new(breakpoints));
+        let active = Arc::new(ActiveDebug::new(language, breakpoints));
         let done = Arc::clone(&active.done).lock_owned().await;
         {
             let mut sessions = self.lock_debug_sessions();
@@ -1393,7 +1472,7 @@ impl Supervisor {
         })
     }
 
-    /// Launch a previously reserved debug session (desktop only; C# and Rust).
+    /// Launch a previously reserved debug session (desktop only).
     /// Consumes `reservation` so it is always removed when the session ends.
     pub async fn debug_reserved_language_at_with_data(
         &self,
@@ -1416,9 +1495,8 @@ impl Supervisor {
         let slot = self.slot_for(&reservation.script_id).await;
         let active = &reservation.active;
         let outcome = match &reservation.adapter {
-            DebugAdapter::Csharp(adapter) => {
-                let adapter = adapter.clone();
-                self.run_csharp_debug_session(&slot, active, adapter, source, path, data, &mut emit)
+            DebugAdapter::Kernel(adapter) => {
+                self.run_debug_session(&slot, active, adapter, source, path, data, &mut emit)
                     .await
             }
             DebugAdapter::Rust(adapter) => {
@@ -1431,7 +1509,7 @@ impl Supervisor {
         outcome
     }
 
-    /// Run a script under a DAP debug adapter (desktop only; C# and Rust).
+    /// Run a script under a DAP debug adapter (desktop only).
     /// Starts a fresh, disposable process under the debug adapter so the warm
     /// kernel used by Run stays untouched. After the run finishes, its results
     /// stay available for lazy preview expansion / paging / export until the
@@ -1506,11 +1584,11 @@ impl Supervisor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_csharp_debug_session(
+    async fn run_debug_session(
         &self,
         slot: &SharedSlot,
         active: &Arc<ActiveDebug>,
-        adapter: CsharpDebugAdapter,
+        adapter: &KernelDebugAdapter,
         source: &str,
         path: Option<&str>,
         data: Option<DataContextRun>,
@@ -1529,6 +1607,8 @@ impl Supervisor {
             });
         }
 
+        let language = active.language;
+        let data_kind = data.as_ref().map(|data| data.connection.kind.clone());
         let prepared_inputs = {
             let mut cancel = RunCancel {
                 closed: &mut closed,
@@ -1568,13 +1648,37 @@ impl Supervisor {
         guard.rust_dumps = None;
         guard.results_source = ResultsSource::Debug;
 
-        let prepared = tokio::select! {
+        let connection_kind = prepared_inputs
+            .connection
+            .as_ref()
+            .map(|connection| connection.settings.kind);
+        let prepare = async {
+            match adapter {
+                KernelDebugAdapter::Csharp(adapter) => csharp::prepared_launch(
+                    &self.csharp,
+                    self.data_dir.as_deref(),
+                    self.dotnet.as_deref(),
+                )
+                .await
+                .map(|prepared| DebugTarget::Csharp(adapter, prepared)),
+                KernelDebugAdapter::Python(debugpy) => {
+                    let packages =
+                        Packages::for_python_run(source, connection_kind, data_kind.as_deref())?;
+                    PythonLaunch::prepare(&self.uv_path(), &packages, &mut |event| {
+                        emit(DebugEvent::Kernel { event })
+                    })
+                    .await
+                    .map(|launch| DebugTarget::Python(debugpy, launch))
+                }
+            }
+        };
+        let target = tokio::select! {
             biased;
             _ = closed.changed() => return Err("Script was closed".into()),
             _ = stop_rx.changed() => {
                 return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
             }
-            result = csharp::prepared_launch(&self.csharp, self.data_dir.as_deref(), self.dotnet.as_deref()) => result?,
+            result = prepare => result?,
         };
 
         // Match Run's working directory (the supervisor's cwd); NuGet config
@@ -1582,30 +1686,7 @@ impl Supervisor {
         let cwd = std::env::current_dir()
             .map_err(|error| format!("Could not determine current working directory: {error}"))?;
 
-        // Compute one canonical source path in the host and pass it verbatim to
-        // both DAP setBreakpoints and the C# kernel so breakpoints, PDBs, and
-        // error frames always agree (including Windows 8.3 short paths).
-        let saved_path = path.filter(|saved| !saved.trim().is_empty());
-        let scratch_dir = if saved_path.is_none() {
-            Some(tempfile::tempdir().map_err(|error| error.to_string())?)
-        } else {
-            None
-        };
-        let (dap_source_path, kernel_path, kernel_source_path) = match saved_path {
-            Some(saved) => {
-                let canonical = canonical_script_path(Path::new(saved))?
-                    .to_string_lossy()
-                    .into_owned();
-                (canonical.clone(), Some(canonical), None)
-            }
-            None => {
-                let synthetic =
-                    canonical_script_path(&scratch_dir.as_ref().unwrap().path().join("script.cs"))?
-                        .to_string_lossy()
-                        .into_owned();
-                (synthetic.clone(), None, Some(synthetic))
-            }
-        };
+        let debug_source = DebugSource::resolve(language, source, path)?;
 
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -1619,10 +1700,11 @@ impl Supervisor {
             .map_err(|error| format!("Could not generate channel token: {error}"))?;
         let token_hex = hex_encode(&token);
 
-        let launch = csharp::debug_launch(adapter, &prepared, port, &token_hex, &cwd);
+        let launch = target.launch(&debug_source.dap_path, port, &token_hex, &cwd);
         let (session, buffered_events, mut dap_events) = match dap::DapSession::start(
             launch,
-            dap_source_path,
+            debug_source.dap_path,
+            debug_source.path.clone(),
             &active.breakpoints,
             &mut stop_rx,
         )
@@ -1656,7 +1738,7 @@ impl Supervisor {
             return Err(error);
         }
 
-        // Wait for the debugged C# kernel to authenticate on the loopback socket.
+        // Wait for the debugged kernel to authenticate on the loopback socket.
         let mut extra_events = buffered_events;
         let stream = tokio::select! {
             biased;
@@ -1674,7 +1756,8 @@ impl Supervisor {
                 });
                 return Ok(RunResult { ok: false, stopped: true, cache_cleared: false });
             }
-            connected = csharp_debug_connect::wait_for_kernel(
+            connected = debug_connect::wait_for_kernel(
+                language.name(),
                 &listener,
                 &token,
                 &mut dap_events,
@@ -1701,8 +1784,8 @@ impl Supervisor {
         let mut kernel_lines = BufReader::new(tcp_read).lines();
         let params = prepared_inputs.into_params(
             source,
-            kernel_path.as_deref(),
-            kernel_source_path.as_deref(),
+            debug_source.path.as_deref(),
+            debug_source.source_path.as_deref(),
             self.eager_dumps,
             None,
             None,
@@ -1847,9 +1930,9 @@ impl Supervisor {
         }
         .await;
 
-        session.handle_terminated().await;
-        drop(dap_events);
         if stopped || run_outcome.is_err() {
+            session.handle_terminated().await;
+            drop(dap_events);
             drop(tcp_write);
             drop(kernel_lines);
             session.terminate().await;
@@ -1861,12 +1944,8 @@ impl Supervisor {
                     },
                 });
             }
-            drop(prepared.files);
-            drop(scratch_dir);
         } else {
-            // Clear breakpoints so post-run lazy property evaluation or table
-            // paging on this retained kernel cannot pause inside a getter.
-            let _ = session.clear_breakpoints().await;
+            session.release(dap_events).await;
             guard.debug_kernel = Some(DebugKernel {
                 transport: Some(DebugTransport {
                     input: tcp_write,
@@ -1874,8 +1953,8 @@ impl Supervisor {
                 }),
                 next_id: 1,
                 session: Some(session),
-                _files: prepared.files,
-                _scratch_dir: scratch_dir,
+                _files: target.into_files(),
+                _scratch_dir: debug_source.scratch_dir,
             });
         }
         run_outcome
@@ -1963,6 +2042,24 @@ impl Supervisor {
             .await
     }
 
+    /// The active session, if its scripts can be evaluated: Evaluate and hover
+    /// only read C# and Rust.
+    async fn evaluation_session(&self, script_id: &str) -> Result<Arc<dap::DapSession>, String> {
+        let language = self
+            .lock_debug_sessions()
+            .get(script_id)
+            .map(|active| active.language);
+        match language {
+            Some(language) if !matches!(language, Language::Csharp | Language::Rust) => {
+                Err(format!(
+                    "Evaluate is not available for {} scripts yet.",
+                    language.name()
+                ))
+            }
+            _ => self.active_debug_session(script_id).await,
+        }
+    }
+
     /// Evaluate an expression of the script's language in a script frame of the
     /// current pause. Expression errors are results. A hover returns the local,
     /// parameter, `this` or `self` of that name, or null. With dncdbg and
@@ -1975,7 +2072,7 @@ impl Supervisor {
         expression: &str,
         hover: bool,
     ) -> Result<Value, String> {
-        let session = self.active_debug_session(script_id).await?;
+        let session = self.evaluation_session(script_id).await?;
         // CodeLLDB, for Rust, is the only adapter for native code.
         if session.debugs_native_code() {
             rust::debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
@@ -1995,7 +2092,7 @@ impl Supervisor {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<Value, String> {
-        let session = self.active_debug_session(script_id).await?;
+        let session = self.evaluation_session(script_id).await?;
         if session.debugs_native_code() {
             return Ok(csharp_debug_eval::error("That result cannot be expanded."));
         }
@@ -2407,6 +2504,61 @@ where
     ))
 }
 
+/// An interpreter with the script's packages, and a fresh copy of the kernel.
+struct PythonLaunch {
+    executable: PathBuf,
+    kernel: PathBuf,
+    files: Arc<TempDir>,
+}
+
+impl PythonLaunch {
+    /// Interpreter options for the kernel. -I isolates it from the user's site
+    /// packages and environment.
+    const ARGS: [&'static str; 4] = ["-I", "-u", "-X", "utf8"];
+
+    async fn prepare(
+        uv: &PathBuf,
+        packages: &Packages,
+        emit: &mut (impl FnMut(KernelEvent) + Send),
+    ) -> Result<Self, String> {
+        let mut discover = Command::new(uv);
+        #[cfg(unix)]
+        discover.process_group(0);
+        #[cfg(windows)]
+        discover.creation_flags(0x08000000 | 0x00000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        discover.kill_on_drop(true);
+        let python = discover
+            .args(["python", "find", ">=3.10", "--offline", "--no-config"])
+            .output().await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "uv was not found. Choose Install uv and run to install a private copy for CodingPad, or install uv on PATH yourself and run again.".into()
+                } else { format!("Could not start uv: {e}") }
+            })?;
+        if !python.status.success() {
+            return Err(format!("uv could not find an installed Python. Install Python 3.10+ (for example, `uv python install`) and try again. {}", String::from_utf8_lossy(&python.stderr).trim()));
+        }
+        let mut executable = String::from_utf8(python.stdout).map_err(|e| e.to_string())?;
+        if packages.declared {
+            emit(KernelEvent {
+                method: "stream".into(),
+                params: json!({"runId": 0, "stream": "stderr", "text": "Preparing Python packages (uv cache)…\n"}),
+            });
+            executable = prepare_packages(uv, packages, emit).await?;
+        }
+        let files = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let runtime = files.path().join("runtime/codingpad");
+        std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
+        std::fs::write(runtime.join("__init__.py"), RUNTIME).map_err(|e| e.to_string())?;
+        let kernel = files.path().join("kernel.py");
+        std::fs::write(&kernel, KERNEL).map_err(|e| e.to_string())?;
+        Ok(Self {
+            executable: PathBuf::from(executable.trim()),
+            kernel,
+            files: Arc::new(files),
+        })
+    }
+}
+
 struct Kernel {
     child: Child,
     input: ChildStdin,
@@ -2499,39 +2651,10 @@ impl Kernel {
         packages: Packages,
         emit: &mut (impl FnMut(KernelEvent) + Send),
     ) -> Result<Self, String> {
-        let mut discover = Command::new(uv);
-        #[cfg(unix)]
-        discover.process_group(0);
-        #[cfg(windows)]
-        discover.creation_flags(0x08000000 | 0x00000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-        discover.kill_on_drop(true);
-        let python = discover
-            .args(["python", "find", ">=3.10", "--offline", "--no-config"])
-            .output().await.map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    "uv was not found. Choose Install uv and run to install a private copy for CodingPad, or install uv on PATH yourself and run again.".into()
-                } else { format!("Could not start uv: {e}") }
-            })?;
-        if !python.status.success() {
-            return Err(format!("uv could not find an installed Python. Install Python 3.10+ (for example, `uv python install`) and try again. {}", String::from_utf8_lossy(&python.stderr).trim()));
-        }
-        let mut executable = String::from_utf8(python.stdout).map_err(|e| e.to_string())?;
-        if packages.declared {
-            emit(KernelEvent {
-                method: "stream".into(),
-                params: json!({"runId": 0, "stream": "stderr", "text": "Preparing Python packages (uv cache)…\n"}),
-            });
-            executable = prepare_packages(uv, &packages, emit).await?;
-        }
-        let files = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let runtime = files.path().join("runtime/codingpad");
-        std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
-        std::fs::write(runtime.join("__init__.py"), RUNTIME).map_err(|e| e.to_string())?;
-        let kernel = files.path().join("kernel.py");
-        std::fs::write(&kernel, KERNEL).map_err(|e| e.to_string())?;
-        let mut command = Command::new(executable.trim());
-        command.args(["-I", "-u", "-X", "utf8"]).arg(kernel);
-        Self::spawn(command, Arc::new(files), packages, Language::Python)
+        let launch = PythonLaunch::prepare(uv, &packages, emit).await?;
+        let mut command = Command::new(&launch.executable);
+        command.args(PythonLaunch::ARGS).arg(&launch.kernel);
+        Self::spawn(command, launch.files, packages, Language::Python)
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, CallError> {

@@ -1,21 +1,21 @@
-//! Windows job objects, which end a process with everything it started, even
-//! once the processes in between have exited.
+//! Windows job objects, which hold a process and everything it starts.
 use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
 use tokio::process::Child;
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
-/// Dropping the job ends its processes too.
+/// A job that ends its processes when closed.
 pub(crate) struct Job(OwnedHandle);
 
 impl Job {
-    /// Put a process in a new job. What it starts from then on is in it too.
+    /// Put `process` in a new job, along with every process it starts from now on.
     pub(crate) fn assign(process: &Child) -> Option<Self> {
         let child = process.raw_handle()?;
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -44,5 +44,22 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Terminate the job, and return whether anything in it was still running.
+    /// Processes take a moment to exit, so it can take several calls.
+    pub(crate) fn kill(&self) -> bool {
+        let mut usage = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let known = unsafe {
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut usage).cast(),
+                std::mem::size_of_val(&usage) as u32,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        let _ = self.terminate();
+        known && usage.ActiveProcesses > 0
     }
 }

@@ -1340,6 +1340,9 @@ kbd {
 .debug-call-stack {
   max-height: 30%;
 }
+.debug-call-stack:only-child {
+  max-height: none;
+}
 .debug-evaluate-form {
   display: flex;
   gap: 6px;

@@ -54,6 +54,10 @@ fetch-netcoredbg:
 fetch-dncdbg:
     uv run --offline --no-project --no-config --no-python-downloads python tools/fetch-dncdbg.py
 
+# Download and verify the Python debug adapter.
+fetch-debugpy:
+    uv run --offline --no-project --no-config --no-python-downloads python tools/fetch-debugpy.py
+
 # Download and verify the Rust debug adapter.
 fetch-codelldb:
     uv run --offline --no-project --no-config --no-python-downloads python tools/fetch-codelldb.py

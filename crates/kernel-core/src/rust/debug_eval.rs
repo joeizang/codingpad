@@ -303,7 +303,8 @@ fn array_length(name: &str) -> Option<u32> {
 
 /// How a type is written in Rust. LLDB gives the types that rustc's debug
 /// information describes as enums, tuples and slices as rustc wrote them, and
-/// makes others up from C's names. It has no way to tell `usize` from `u64`.
+/// makes others up from C's names. Before Rust 1.101 it can't
+/// tell `usize` from `u64`.
 fn rust_type_name(name: &str, top_level: bool) -> String {
     /// Longest first where one starts another.
     const PRIMITIVES: &[(&str, &str)] = &[

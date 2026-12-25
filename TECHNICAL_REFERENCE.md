@@ -717,8 +717,8 @@ every process it started at once (D81). Each debug run starts with an empty
 Strings, options, results, structs, enums, vectors, slices and maps expand into
 their contents, and **Show more** loads further pages of a large collection.
 Before Rust 1.101, a `usize` shows as `u64` and an `isize` as `i64`, because the
-debugger can't tell them apart. References other than `&str` and slices, boxes and raw pointers show
-in pointer syntax, such as `i32 *`.
+debugger can't tell them apart. References other than `&str` and slices, boxes
+and raw pointers show in pointer syntax, such as `i32 *`.
 
 Hover over a local while paused to look up its value. Hover evaluates nothing.
 

@@ -603,10 +603,36 @@ them into `[External Code]`.
 debug run's disposable kernel. The warm Run kernel keeps its cached values
 (D81), and a debug run starts with its own `Cache()` state.
 
+### Break on exceptions
+
+Choose what pauses the script under **Exceptions**: in the editor's bar before
+Debug starts, and in the side panel while debugging, where a change applies at
+once. The choice belongs to the tab and is lost when it closes (D79).
+
+| Choice | Pauses at |
+| --- | --- |
+| **Uncaught exceptions** | An exception that nothing in the script catches. |
+| **All exceptions** | Every exception, caught or not. |
+
+The debugger pauses at the script line that threw, or at the script line that
+called the library code that threw, and the side panel shows the exception's type,
+message and inner exceptions. An exception with no script frame on its stack
+doesn't pause. **Continue** lets it go on to its `catch`, or to end the script as
+it does under Run.
+
+- **Async code.** An exception in an `async` method, or anywhere in the top-level
+  code of a script that uses `await`, is stored in a task, so the debugger never
+  sees it as uncaught. Only **All exceptions** pauses there.
+- **Stepping.** .NET 11 refuses to step from an exception, and .NET 10 refuses if
+  library code threw it. CodingPad says so and stays paused; set a breakpoint and
+  continue.
+- **netcoredbg.** This fallback adapter can pause again when an exception is
+  rethrown or leaves the script, and can leave locals out of an exception pause.
+
 ### Inspect values and evaluate expressions
 
-While debugging, the right-hand panel shows **Variables**, **Evaluate**, and
-the **Call stack**, with **Results** still below the editor. Variables uses the
+While debugging, the right-hand panel shows **Variables**, **Evaluate**, the
+**Call stack** and **Exceptions**, with **Results** still below the editor. Variables uses the
 same expandable tree as a dump. Expand a value in the selected script frame
 to inspect its contents. With dncdbg, lists, `Dictionary<TKey, TValue>` and
 `HashSet<T>` show their entries and logical collection counts. **Show more**
@@ -675,8 +701,7 @@ under `target/tools/dncdbg`. To override adapter discovery, set
 `CODINGPAD_DNCDBG` to a dncdbg executable or `CODINGPAD_NETCOREDBG` to a
 netcoredbg executable. The netcoredbg fallback takes precedence if both are set.
 
-Break on exceptions, a watch list, logpoints, hit counts, and set next statement
-are unavailable. [Rust scripts](#rust-debugging-m11) can be debugged too. Python
+A watch list, logpoints, hit counts, and set next statement are unavailable. [Rust scripts](#rust-debugging-m11) can be debugged too. Python
 and TypeScript debugging are planned for 0.5 and 0.7 respectively (D76). SQL scripts run through a connection and have
 no debugger. See the [C# kernel protocol](docs/kernel-protocol.md#c-kernel-m20m23)
 for adapter and stepping details and [Hover and Evaluate](docs/kernel-protocol.md#hover-and-evaluate-m94)
@@ -706,7 +731,11 @@ library, crates and CodingPad's helpers. The **Call stack** lists script frames,
 and **External** shows the others greyed out. Code outside any function appears as
 `<top-level>`.
 
-Panics don't pause; they are reported as with Run. A signal such as SIGSEGV or
+Panics don't pause unless you turn on **Panics** under **Exceptions**, before or
+while debugging. The script then pauses at the line that panicked, even if
+`catch_unwind` catches the panic, and the side panel shows the message. For a
+panic on another thread, the message is in the output instead. A step from a panic
+runs on, as **Continue** does. A signal such as SIGSEGV or
 SIGABRT pauses at the script line that led to it. **Stop** ends the script and
 every process it started at once (D81). Each debug run starts with an empty
 `codingpad::cache` and leaves the cache of Run alone.

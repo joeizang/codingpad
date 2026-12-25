@@ -270,6 +270,7 @@ pub(crate) async fn debug(
         }),
         continuation_paging: false,
         evaluate_conditions_on_stop: true,
+        line_condition: None,
         condition_calls: Some(debug_eval::CONDITION_CALLS),
         capture_runtime_type: false,
         format_variable: Some(if source.top_level {

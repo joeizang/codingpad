@@ -72,6 +72,20 @@ test("resting on a name shows its value until Escape", async () => {
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 });
 
+test("a Python script's names are read by Python's rules", async () => {
+  invoke.mockResolvedValue({ kind: "value", type: "str", value: '"Ada"', variablesReference: 0 });
+  const { point } = mount('print(f"hello {name}")  # greeting', "python");
+
+  for (const word of ["print", "hello", "greeting"]) {
+    point(word);
+    await wait();
+  }
+  expect(invoke).not.toHaveBeenCalled();
+  point("name");
+  await wait();
+  expect(screen.getByRole("tooltip")).toHaveTextContent('name"Ada"');
+});
+
 test("reads Rust source by the rules of Rust", async () => {
   invoke.mockResolvedValue({ kind: "value", type: "&str", value: '"Ada"', variablesReference: 0 });
   // In C#, the lifetime would start a character that runs to the end of the line.

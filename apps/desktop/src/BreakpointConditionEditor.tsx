@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import type { DebugLanguage } from "./debugExpression";
 import type { EditorBreakpoint } from "./protocol";
+import { languageLabel } from "./scriptLanguages";
 
 export function BreakpointConditionEditor({
   breakpoint,
@@ -52,7 +53,7 @@ export function BreakpointConditionEditor({
         <header className="modal-heading">
           <h2 id="breakpoint-condition-heading">Breakpoint on line {breakpoint.line}</h2>
         </header>
-        <label htmlFor="breakpoint-condition">{language === "rust" ? "Rust" : "C#"} condition</label>
+        <label htmlFor="breakpoint-condition">{languageLabel(language)} condition</label>
         <input
           ref={input}
           id="breakpoint-condition"

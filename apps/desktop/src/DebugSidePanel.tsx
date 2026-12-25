@@ -11,8 +11,6 @@ export type DebugSidePanelProps = {
   frames: DebugStackFrame[];
   allFrames: DebugStackFrame[];
   selectedFrameId: number | null;
-  /** Whether Variables and Evaluate work for the script's language. */
-  inspectable?: boolean;
   inspection?: Omit<VariableInspection, "frameId">;
   language?: DebugLanguage;
   onSelectFrame: (frame: DebugStackFrame) => void;
@@ -49,13 +47,12 @@ export function DebugSidePanel({
   frames,
   allFrames,
   selectedFrameId,
-  inspectable = true,
   inspection,
   language = "csharp",
   onSelectFrame,
 }: DebugSidePanelProps) {
   const [showExternal, setShowExternal] = useState(false);
-  // A C# evaluation can change what Variables shows, and dncdbg pages a large
+  // An evaluation can change what Variables shows, and dncdbg pages a large
   // list by its path, so reload instead of paging a replaced object.
   const [evaluations, setEvaluations] = useState(0);
 
@@ -87,42 +84,38 @@ export function DebugSidePanel({
         </span>
       </div>
       <div className="debug-panel-sections">
-        {inspectable && (
-          <>
-            <section className="debug-section debug-variables" aria-label="Variables">
-              <div className="debug-section-header">
-                <h3 className="debug-section-title">
-                  <Braces size={13} strokeWidth={1.8} aria-hidden="true" />
-                  <span>Variables</span>
-                </h3>
-              </div>
-              <div className="debug-section-body">
-                {inspected ? (
-                  <DebugVariables
-                    key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId, evaluations])}
-                    {...inspected}
-                  />
-                ) : (
-                  <p className="debug-empty">Variables not available.</p>
-                )}
-              </div>
-            </section>
-            <section className="debug-section debug-evaluate" aria-label="Evaluate">
-              <div className="debug-section-header">
-                <h3 className="debug-section-title">
-                  <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
-                  <span>Evaluate</span>
-                </h3>
-              </div>
-              <EvaluateBox
-                inspection={inspected}
-                language={language}
-                // Evaluating Rust only reads memory, so what Variables shows still holds.
-                onEvaluated={language === "csharp" ? () => setEvaluations((count) => count + 1) : undefined}
+        <section className="debug-section debug-variables" aria-label="Variables">
+          <div className="debug-section-header">
+            <h3 className="debug-section-title">
+              <Braces size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>Variables</span>
+            </h3>
+          </div>
+          <div className="debug-section-body">
+            {inspected ? (
+              <DebugVariables
+                key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId, evaluations])}
+                {...inspected}
               />
-            </section>
-          </>
-        )}
+            ) : (
+              <p className="debug-empty">Variables not available.</p>
+            )}
+          </div>
+        </section>
+        <section className="debug-section debug-evaluate" aria-label="Evaluate">
+          <div className="debug-section-header">
+            <h3 className="debug-section-title">
+              <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>Evaluate</span>
+            </h3>
+          </div>
+          <EvaluateBox
+            inspection={inspected}
+            language={language}
+            // Evaluating Rust only reads memory, so what Variables shows still holds.
+            onEvaluated={language === "rust" ? undefined : () => setEvaluations((count) => count + 1)}
+          />
+        </section>
         <section className="debug-section debug-call-stack" aria-label="Call stack">
           <div className="debug-section-header">
             <h3 className="debug-section-title">
@@ -139,7 +132,7 @@ export function DebugSidePanel({
                 aria-pressed={showExternal}
                 title={
                   showExternal
-                    ? "Hide external (runtime, library, and kernel) frames"
+                    ? "Hide external (runtime, package, and kernel) frames"
                     : `Show ${externalCount} external frame${externalCount === 1 ? "" : "s"}`
                 }
                 onClick={() => setShowExternal((current) => !current)}

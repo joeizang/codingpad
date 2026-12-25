@@ -355,7 +355,7 @@ function deferred<T>() {
 
 afterEach(() => vi.useRealTimers());
 
-test("while paused, a name with a value replaces the language server's hover", async () => {
+test.each(["csharp", "python"])("while %s is paused, a name with a value replaces the language server's hover", async (language) => {
   invoke.mockReset();
   invoke.mockImplementation(async (command, args) => {
     if (command === "start_language_server") return { uri: COMPLETION_URI };
@@ -369,7 +369,7 @@ test("while paused, a name with a value replaces the language server's hover", a
   const diagnostics = vi.fn();
   const inspection = { scriptId: "paused", generation: 1, frameId: 2 };
   render(
-    <CodeEditor id="paused" language="csharp" source="" inspection={inspection}
+    <CodeEditor id="paused" language={language} source="" inspection={inspection}
       onChange={vi.fn()} onRun={vi.fn()} onDiagnostics={diagnostics} />,
   );
   const source = "total Guid x.total";
@@ -918,37 +918,6 @@ test.each(["csharp", "rust", "python"])("%s editor enables the glyph margin, tog
   view.unmount();
 });
 
-test("Python breakpoints toggle with F9 but offer no conditions", () => {
-  const onToggleBreakpoint = vi.fn();
-  const onEditBreakpoint = vi.fn();
-  render(
-    <CodeEditor
-      id="py-breakpoints"
-      language="python"
-      source="a = 1"
-      breakpoints={[{ line: 1 }]}
-      onChange={vi.fn()}
-      onRun={vi.fn()}
-      onToggleBreakpoint={onToggleBreakpoint}
-      onEditBreakpoint={onEditBreakpoint}
-    />,
-  );
-  const { editor, getDecorations, contextMenu } = mountEditor();
-  const actions = editor.addAction.mock.calls.map(([action]) => action);
-  expect(actions.filter((action) => action.contextMenuGroupId === "debug")).toEqual([]);
-  actions
-    .find((action) => action.id === "codingpad.toggleBreakpoint")!
-    .run(editor as unknown as monaco.editor.ICodeEditor);
-  expect(onToggleBreakpoint).toHaveBeenCalledWith(1);
-  contextMenu({ event: { preventDefault: vi.fn() }, target: { type: 2, position: { lineNumber: 1 } } });
-  expect(onEditBreakpoint).not.toHaveBeenCalled();
-  expect(getDecorations()).toEqual([
-    expect.objectContaining({
-      options: expect.objectContaining({ glyphMarginHoverMessage: { value: "Breakpoint" } }),
-    }),
-  ]);
-});
-
 test("editors without a debugger disable the glyph margin and ignore margin clicks", () => {
   const onToggleBreakpoint = vi.fn();
   const view = render(
@@ -972,13 +941,13 @@ test("editors without a debugger disable the glyph margin and ignore margin clic
 });
 
 
-test("conditional and errored glyphs expose the expression and error while paused", () => {
+test.each(["csharp", "python"])("%s conditional and errored glyphs expose the expression and error while paused", (language) => {
   const onEditBreakpoint = vi.fn();
   const onToggleBreakpoint = vi.fn();
   render(
     <CodeEditor
-      id="cs-conditions"
-      language="csharp"
+      id="conditions"
+      language={language}
       source={"var a = 1;\nvar b = 2;\n"}
       breakpoints={[
         { line: 1, condition: "a == 50" },
@@ -1014,14 +983,16 @@ test("conditional and errored glyphs expose the expression and error while pause
 });
 
 test.each([
-  { breakpoints: [], label: "Add Conditional Breakpoint…" },
-  { breakpoints: [{ line: 1 }], label: "Edit Breakpoint Condition…" },
-])("offers $label in the context menu and via Shift+F9", ({ breakpoints, label }) => {
+  { language: "csharp", breakpoints: [], label: "Add Conditional Breakpoint…" },
+  { language: "csharp", breakpoints: [{ line: 1 }], label: "Edit Breakpoint Condition…" },
+  { language: "python", breakpoints: [], label: "Add Conditional Breakpoint…" },
+  { language: "python", breakpoints: [{ line: 1 }], label: "Edit Breakpoint Condition…" },
+])("$language offers $label in the context menu and via Shift+F9", ({ language, breakpoints, label }) => {
   const onEditBreakpoint = vi.fn();
   render(
     <CodeEditor
-      id="cs-conditions"
-      language="csharp"
+      id="conditions"
+      language={language}
       source="var a = 1;"
       breakpoints={breakpoints}
       onChange={vi.fn()}

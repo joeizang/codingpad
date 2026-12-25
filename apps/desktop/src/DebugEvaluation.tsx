@@ -4,6 +4,7 @@ import type { DebugLanguage } from "./debugExpression";
 import { variableTree, type DapVariable, type VariableInspection } from "./DebugVariables";
 import { DumpTree, type Expand } from "./DumpTree";
 import type { DumpNode } from "./protocol";
+import { languageLabel } from "./scriptLanguages";
 
 /** The host's answer to `debug_evaluate` and `debug_evaluate_expand`. */
 export type DebugEvaluation =
@@ -12,15 +13,20 @@ export type DebugEvaluation =
       kind: "value";
       variablesReference?: number;
     })
-  /** An Evaluate result in C#, from the Roslyn helper in the kernel; expands through it. */
+  /** An Evaluate result from the helper in the kernel; expands through it. */
   | { kind: "dump"; node: DumpNode }
   | { kind: "message"; message: string }
   | { kind: "error"; message: string };
 
 type ValueEvaluation = Extract<DebugEvaluation, { kind: "value" }>;
 
-const SEQUENCE =
-  /^System\.Collections\.Generic\.List<|^(Vec|VecDeque|BinaryHeap|HashMap|HashSet|BTreeMap|BTreeSet)<|\]$/;
+const COLLECTION = new RegExp(
+  [
+    /^System\.Collections\.Generic\.List<|\]$/,
+    /^(Vec|VecDeque|BinaryHeap|HashMap|HashSet|BTreeMap|BTreeSet)</,
+    /^(list|tuple|set|frozenset|deque|dict)$/,
+  ].map((pattern) => pattern.source).join("|"),
+);
 
 function Value({ inspection, result }: { inspection: VariableInspection; result: ValueEvaluation }) {
   const { scriptId, generation, frameId } = inspection;
@@ -37,9 +43,9 @@ function Value({ inspection, result }: { inspection: VariableInspection; result:
       name: type,
       variablesReference: result.variablesReference ?? 0,
     });
-    // Show a list's items at once. Objects wait for a click: reading their
-    // members runs property getters.
-    const shown = node.kind === "lazy" && SEQUENCE.test(type)
+    // Show a list's items at once. Objects wait for a click: reading the
+    // members of a C# object runs property getters.
+    const shown = node.kind === "lazy" && COLLECTION.test(type)
       ? source.expand(node.handle, null)
       : Promise.resolve(node);
     void shown.then(
@@ -139,7 +145,7 @@ export function EvaluateBox({
       <form className="debug-evaluate-form" data-debug-input onSubmit={(event) => void submit(event)}>
         <input
           aria-label="Expression to evaluate"
-          placeholder={language === "rust" ? "Rust expression" : "C# expression"}
+          placeholder={`${languageLabel(language)} expression`}
           spellCheck={false}
           autoComplete="off"
           autoCapitalize="off"

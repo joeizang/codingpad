@@ -19,14 +19,9 @@ export function scriptLanguage({ path, name }: { path?: string; name: string }) 
   return SCRIPT_LANGUAGES.find((language) => language.extension === extension)?.id ?? "plaintext";
 }
 
-/** Languages with breakpoints, stepping and a call stack. */
-export function supportsDebugging(id: string) {
-  return id === "python" || supportsDebugInspection(id);
-}
-
-/** Whether a pause also has Variables, hover and Evaluate, and breakpoints can have conditions. */
-export function supportsDebugInspection(id: string): id is DebugLanguage {
-  return id === "csharp" || id === "rust";
+/** Languages with breakpoints, conditions, stepping and, at a pause, Variables, hover and Evaluate. */
+export function supportsDebugging(id: string): id is DebugLanguage {
+  return id === "csharp" || id === "rust" || id === "python";
 }
 
 export function languageLabel(id: string) {

@@ -72,6 +72,108 @@ test.each([
 });
 
 test.each([
+  ["total = ^people", "people"],
+  ["print(peo^ple.name)", "people"],
+  ["mat^ch = 1", "match"],
+  ["^self.hidden", "self"],
+  ["naïve_^é = 1", "naïve_é"],
+  ["# Done.\npeo^ple", "people"],
+  ["s = 'it\\'s' + ^s", "s"],
+  ['s = "C:\\\\"; ^s', "s"],
+  ['"""a "quoted" word""" + ^b', "b"],
+  ["'''it's''' + ^b", "b"],
+  ['x = 1 if"a"else ^b', "b"],
+  // An unterminated string ends with its line.
+  ["s = 'oops\n^b", "b"],
+  ["s = 'oops\r\n^b", "b"],
+  // A backslash continues it, whichever way the script's lines end.
+  ['s = "a\\\nb" + ^b', "b"],
+  ['s = "a\\\r\nb" + ^b', "b"],
+  ['s = r"a\\\r\nb" + ^b', "b"],
+  ['s = f"a\\\r\n{^b}"', "b"],
+  ["a <^b", "b"],
+  ["^a<b", "a"],
+  ["{^key: 1}", "key"],
+  ["items[^start:end]", "start"],
+  ["items[start:^end]", "end"],
+  ["f(^name)", "name"],
+  ["f(name=^name)", "name"],
+  ["f(^name == 1)", "name"],
+  ["a, ^b = 1, 2", "b"],
+  ["f(x)\na, ^b = 1, 2", "b"],
+  ["[a, ^b] = pair", "b"],
+  ['f"total {cou^nt} items"', "count"],
+  ['F"{cou^nt}"', "count"],
+  ['rf"\\d{cou^nt}"', "count"],
+  ['f"\\{cou^nt}"', "count"],
+  ['f"\\N{BULLET} {cou^nt}"', "count"],
+  ['f"{{{cou^nt}}}"', "count"],
+  ['f"{cou^nt!r:>10}"', "count"],
+  ['f"{cou^nt=}"', "count"],
+  ['f"{cou^nt:%H:%M}"', "count"],
+  ['f"{value:>{wid^th}}"', "width"],
+  ['f"{value:>{width}} {cou^nt}"', "count"],
+  ['f"{items[a:^b]}"', "b"],
+  ['f"{ {1: ^b}[1] }"', "b"],
+  ['f"{a != ^b}"', "b"],
+  ['f"""\n{cou^nt}\n"""', "count"],
+  ["f\"{names['a']} {cou^nt}\"", "count"],
+  ['f"{a}" + ^b', "b"],
+])("reads the Python %j as the name %j", (source, expected) => {
+  expect(at(source, "python")).toMatchObject({ text: expected, member: false });
+});
+
+test.each([
+  "people.na^me",
+  "people . na^me",
+  "(people\n  .na^me)",
+  "(people.  # all\n  na^me)",
+  "people.\\\n  na^me",
+  '"abc".up^per',
+  "items[0].na^me",
+  'f"{people.na^me}"',
+  "Person(na^me=1)",
+  "Person(1, na^me = 2)",
+  "Person(\n  1,  # first\n  na^me=2)",
+  "Person([1, 2], na^me=2)",
+])("takes the Python %j to name a member", (source) => {
+  expect(at(source, "python")).toMatchObject({ member: true });
+});
+
+test.each([
+  "# peo^ple",
+  "x = 1  # peo^ple",
+  '"peo^ple"',
+  "'peo^ple'",
+  '"it\'s peo^ple"',
+  '"""\npeo^ple\n"""',
+  "'''\n\"peo^ple\"\n'''",
+  'r"peo^ple"',
+  'r"\\" peo^ple"',
+  '"a\\\r\npeo^ple"',
+  '^f"{x}"',
+  'b"peo^ple"',
+  '"{peo^ple}"',
+  'f"peo^ple {x}"',
+  'f"{{peo^ple}}"',
+  'f"\\N{BUL^LET}"',
+  'f"{x:peo^ple}"',
+  'f"{x!^r}"',
+  'f"{x} peo^ple"',
+  "f\"{names['peo^ple']}\"",
+  "people.app^end(1)",
+  "pr^int (1)",
+  "imp^ort os",
+  "x is No^ne",
+  "Tr^ue",
+  "wh^ile x:",
+  "1^2",
+  "a ^+ b",
+])("has nothing to show in the Python %j", (source) => {
+  expect(at(source, "python")).toBeNull();
+});
+
+test.each([
   ["let x = ^people;", "people"],
   ["let x = peo^ple.len();", "people"],
   ["se^lf.count + 1", "self"],

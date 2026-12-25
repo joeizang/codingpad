@@ -87,7 +87,6 @@ import type { Sample } from "./samples";
 import {
   SCRIPT_LANGUAGES, languageLabel, scriptLanguage, scriptLanguageDetails, type ScriptLanguage,
   supportsDebugging,
-  supportsDebugInspection,
 } from "./scriptLanguages";
 import {
   formatResultsText,
@@ -1820,8 +1819,8 @@ export default function App() {
         ? "Could not copy results to the clipboard"
         : "Copy results";
   const diagnostics = intelligenceLabel(intelligence);
-  const debuggable = supportsDebugging(language);
-  const debugInspectable = supportsDebugInspection(language);
+  const debugLanguage = supportsDebugging(language) ? language : undefined;
+  const debuggable = debugLanguage !== undefined;
   const debugStepDisabled =
     !active.debug ||
     active.debug.state !== "paused" ||
@@ -2238,7 +2237,7 @@ export default function App() {
                   breakpoints={active.breakpoints}
                   pausedLine={active.debug?.pausedLine ?? null}
                   inspectedLine={inspectedLine}
-                  inspection={active.debug && debugInspectable ? frameInspection(active.debug, debugPause) : undefined}
+                  inspection={active.debug ? frameInspection(active.debug, debugPause) : undefined}
                   toolchainVersion={toolchainVersion}
                   sqlSchema={schemaState.schema}
                   dataRevision={schemaRevision}
@@ -2272,9 +2271,8 @@ export default function App() {
                   frames={active.debug.frames}
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}
-                  inspectable={debugInspectable}
                   inspection={debugPause}
-                  language={debugInspectable ? language : undefined}
+                  language={debugLanguage}
                   onSelectFrame={(frame) => selectDebugFrame(active, frame)}
                 />
               )}
@@ -2447,7 +2445,7 @@ export default function App() {
         <BreakpointConditionEditor
           key={`${active.id}:${editingBreakpoint.line}`}
           breakpoint={editingBreakpoint}
-          language={debugInspectable ? language : undefined}
+          language={debugLanguage}
           onClose={closeConditionEditor}
           onSave={(expression) => {
             const revision = ++breakpointRevision.current;

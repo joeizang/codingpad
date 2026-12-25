@@ -53,6 +53,7 @@ const ALL_FRAMES: DebugStackFrame[] = [
 test("shows starting and running status before pausing", () => {
   const view = render(
     <DebugSidePanel
+      language="csharp"
       state="starting"
       pausedLine={null}
       frames={[]}
@@ -67,6 +68,7 @@ test("shows starting and running status before pausing", () => {
 
   view.rerender(
     <DebugSidePanel
+      language="csharp"
       state="running"
       pausedLine={null}
       frames={[]}
@@ -83,6 +85,7 @@ test("shows only script frames by default, reveals non-clickable external frames
   const onSelectFrame = vi.fn();
   render(
     <DebugSidePanel
+      language="csharp"
       state="paused"
       pausedLine={9}
       frames={SCRIPT_FRAMES}
@@ -242,6 +245,39 @@ test("caps long strings at the dump limit and displays the original length", asy
   expect(variableRow("escaped").getByText(JSON.stringify("\0"))).toHaveClass("value-string");
 });
 
+test("shows Python strings, None and objects, and pages a long list", async () => {
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "debug_scopes") return [localsScope];
+    if (args.reference === 1) return [
+      { name: "text", value: JSON.stringify("x".repeat(10_000)), type: "str", variablesReference: 0, length: 25_000 },
+      { name: "nothing", value: "None", type: "NoneType", variablesReference: 0 },
+      { name: "ratio", value: "0.5", type: "float", variablesReference: 0 },
+      { name: "person", value: "Person (1 fields)", type: "Person", variablesReference: 2, namedVariables: 1 },
+      { name: "big", value: "list (2000 items)", type: "list", variablesReference: 3, indexedVariables: 2000 },
+    ];
+    if (args.reference === 2) return [{ name: "name", value: '"Ada"', type: "str", variablesReference: 0 }];
+    return Array.from({ length: args.count }, (_, offset) => {
+      const index = args.start + offset;
+      return { name: `[${index}]`, value: String(index), type: "int", variablesReference: 0 };
+    });
+  });
+  render(pausedPanel(INITIAL_GENERATION, 10, "python"));
+
+  expect(await variablesPanel().findByText("(truncated, 25000 chars)")).toBeInTheDocument();
+  expect(variableRow("nothing").getByText("None")).toHaveClass("value-null");
+  expect(variableRow("ratio").getByText("0.5")).toHaveClass("value-primitive");
+  fireEvent.click(variableRow("person").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText('"Ada"')).toHaveClass("value-string");
+
+  fireEvent.click(variableRow("big").getByRole("button", { name: "Expand" }));
+  await variablesPanel().findByText("[1900..1999]");
+  fireEvent.click(variableRow("[1900..1999]").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("[1999]")).toBeInTheDocument();
+  expect(invoke).toHaveBeenLastCalledWith("debug_variables", {
+    scriptId: SCRIPT_ID, generation: INITIAL_GENERATION, reference: 3, start: 1900, count: 100,
+  });
+});
+
 test("renders null List and class instances as leaves despite their static members reference", async () => {
   invoke.mockImplementation(async (command) => command === "debug_scopes" ? [localsScope] : [
     { name: "list", value: "null", type: "System.Collections.Generic.List<int>", variablesReference: 2, namedVariables: 1 },
@@ -396,6 +432,7 @@ test("discards a pending expansion when execution resumes and the frame id is re
 
   view.rerender(
     <DebugSidePanel
+      language="csharp"
       state="running"
       pausedLine={null}
       frames={[]}

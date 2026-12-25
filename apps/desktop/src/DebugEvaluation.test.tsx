@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { EvaluateBox } from "./DebugEvaluation";
+import type { DebugLanguage } from "./debugExpression";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -32,7 +33,7 @@ test("shows a Roslyn result as a dump and pages it through the same pause", asyn
         }
       : { kind: "dump", node: { kind: "primitive", v: 99 } },
   );
-  render(<EvaluateBox inspection={PAUSE} />);
+  render(<EvaluateBox language="csharp" inspection={PAUSE} />);
   await evaluate("  people.Count(p => p.Age > 30)  ");
 
   expect(invoke).toHaveBeenCalledWith("debug_evaluate", {
@@ -66,11 +67,49 @@ test("shows a list value with its items", async () => {
           { name: "[1]", value: "43", type: "int", variablesReference: 0 },
         ];
   });
-  render(<EvaluateBox inspection={PAUSE} />);
+  render(<EvaluateBox language="csharp" inspection={PAUSE} />);
   await evaluate("numbers");
 
   expect(await screen.findByText("41")).toBeInTheDocument();
   expect(screen.getByText("43")).toBeInTheDocument();
+});
+
+test.each<[DebugLanguage, string]>([
+  ["csharp", "C# expression"],
+  ["python", "Python expression"],
+])("asks for an expression in the script's language: %s", (language, placeholder) => {
+  render(<EvaluateBox language={language} inspection={PAUSE} />);
+  expect(screen.getByPlaceholderText(placeholder)).toBeInTheDocument();
+});
+
+test.each(["list", "dict"])("shows a Python %s with its items", async (type) => {
+  invoke.mockImplementation(async (command) =>
+    command === "debug_evaluate"
+      ? { kind: "value", type, value: `${type} (2 items)`, variablesReference: 7, indexedVariables: 2 }
+      : [
+          { name: "a", value: '"one"', type: "str", variablesReference: 0 },
+          { name: "b", value: "None", type: "NoneType", variablesReference: 0 },
+        ],
+  );
+  render(<EvaluateBox language="python" inspection={PAUSE} />);
+  await evaluate("names");
+
+  expect(await screen.findByText('"one"')).toHaveClass("value-string");
+  expect(screen.getByText("None")).toHaveClass("value-null");
+  expect(invoke).toHaveBeenLastCalledWith("debug_variables", {
+    scriptId: "s", generation: 1, reference: 7, start: 0, count: 2,
+  });
+});
+
+test("leaves a Python object folded until it is asked for", async () => {
+  invoke.mockResolvedValue({
+    kind: "value", type: "Person", value: "Person (2 fields)", variablesReference: 7, namedVariables: 2,
+  });
+  render(<EvaluateBox language="python" inspection={PAUSE} />);
+  await evaluate("person");
+
+  expect(await screen.findByText("Person (2 fields)")).toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledTimes(1);
 });
 
 test("evaluates Rust, showing a collection's items at once and a struct on request", async () => {
@@ -121,7 +160,7 @@ test.each(["CS1061: no such member", "NotImplementedException: Not yet."])(
     invoke
       .mockResolvedValueOnce({ kind: "error", message })
       .mockResolvedValue({ kind: "message", message: "(no value)" });
-    render(<EvaluateBox inspection={PAUSE} />);
+    render(<EvaluateBox language="csharp" inspection={PAUSE} />);
     await evaluate("broken");
     expect(screen.getByRole("alert")).toHaveTextContent(message);
 
@@ -133,7 +172,7 @@ test.each(["CS1061: no such member", "NotImplementedException: Not yet."])(
 
 test("shows a request the host refused", async () => {
   invoke.mockRejectedValue("The debugger has moved on.");
-  render(<EvaluateBox inspection={PAUSE} />);
+  render(<EvaluateBox language="csharp" inspection={PAUSE} />);
   await evaluate("x");
   expect(screen.getByRole("alert")).toHaveTextContent("The debugger has moved on.");
 });
@@ -144,11 +183,11 @@ test.each([
 ])("discards a reply that arrives after %s", async (_, next) => {
   let reply!: (value: unknown) => void;
   invoke.mockImplementation(() => new Promise((resolve) => { reply = resolve; }));
-  const view = render(<EvaluateBox inspection={PAUSE} />);
+  const view = render(<EvaluateBox language="csharp" inspection={PAUSE} />);
   await evaluate("x");
   expect(screen.getByRole("status")).toHaveTextContent("Evaluating…");
 
-  view.rerender(<EvaluateBox inspection={next} />);
+  view.rerender(<EvaluateBox language="csharp" inspection={next} />);
   await act(async () => reply({ kind: "dump", node: { kind: "primitive", v: "stale value" } }));
 
   expect(screen.queryByText("stale value")).not.toBeInTheDocument();
@@ -159,7 +198,7 @@ test.each([
 });
 
 test("says why nothing can be evaluated while the script is running", () => {
-  render(<EvaluateBox />);
+  render(<EvaluateBox language="csharp" />);
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "x" } });
   expect(screen.getByRole("button", { name: "Evaluate" })).toBeDisabled();
   expect(screen.getByText("Evaluate is available while paused.")).toBeInTheDocument();

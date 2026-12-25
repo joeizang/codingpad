@@ -1782,8 +1782,8 @@ async fn panics_pause_whatever_hook_the_script_has() {
     }
     let supervisor = Arc::new(Supervisor::default());
     let source = concat!(
-        "fn twice(n: i32) -> i32 {\n", // 1 <- breakpoint, once paused
-        "    n * 2\n",
+        "fn twice(n: i32) -> i32 {\n",
+        "    n * 2\n", // 2 <- breakpoint, once paused
         "}\n",
         "let _ = std::panic::catch_unwind(|| std::panic::resume_unwind(Box::new(1)));\n", // 4
         "std::panic::set_hook(Box::new(|_| ()));\n",
@@ -1797,8 +1797,24 @@ async fn panics_pause_whatever_hook_the_script_has() {
         (Some(4), "exception"),
         "no hook is called"
     );
+    // Breaking on panics must restore `target.skip-prologue` to `true` after
+    // setting the panic breakpoint.
+    let skip_prologue = supervisor
+        .debug_dap_request(
+            SCRIPT_ID,
+            "evaluate",
+            Some(json!({ "expression": "settings show target.skip-prologue", "context": "_command" })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        skip_prologue["result"]
+            .as_str()
+            .is_some_and(|text| text.contains("true")),
+        "expected target.skip-prologue to be restored to true, got {skip_prologue}"
+    );
     supervisor
-        .debug_set_breakpoints(SCRIPT_ID, &[DebugBreakpoint::from(1)])
+        .debug_set_breakpoints(SCRIPT_ID, &[DebugBreakpoint::from(2)])
         .await
         .unwrap();
     script.resume().await;
@@ -1806,13 +1822,12 @@ async fn panics_pause_whatever_hook_the_script_has() {
     assert_eq!((pause.line, pause.reason.as_str()), (Some(6), "exception"));
     assert_eq!(pause.exception.unwrap().id, "Rust panic");
 
-    // Breaking on panics leaves other breakpoints past the start of a function,
-    // where its arguments can be read.
     script.resume().await;
     let pause = script.pause().await;
     assert_eq!(pause.reason, "breakpoint");
     assert_eq!(pause.frames[0].name, "twice");
-    assert_eq!(script.evaluate(&pause, "n").await["value"], "21");
+    let evaluated = script.evaluate(&pause, "n").await;
+    assert_eq!(evaluated["value"], "21", "got {evaluated}");
     script.resume().await;
     assert!(script.finish().await.unwrap().ok);
     supervisor.shutdown().await;

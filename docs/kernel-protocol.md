@@ -1067,8 +1067,8 @@ runs code in the script.
 
 - **Variables.** `debug_scopes` returns `Local` and `Static`. CodingPad's panic
   guard, registers and CodeLLDB's `[raw]` rows are left out. Types are written as
-  in Rust, with two exceptions, which LLDB can't tell apart: a `usize` shows as
-  `u64` and an `isize` as `i64`, and references other than `&str` and slices,
+  in Rust, with two exceptions, which LLDB can't tell apart: before Rust 1.101 a
+  `usize` shows as `u64` and an `isize` as `i64`, and references other than `&str` and slices,
   `Box` values and raw pointers show in LLDB's pointer syntax, so both `&i32` and
   `Box<i32>` are `i32 *`.
   Collections of more than 1,000 items are read item by item for the page asked

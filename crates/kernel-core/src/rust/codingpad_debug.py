@@ -1219,6 +1219,17 @@ def float_summary(value, _):
     return "NaN" if math.isnan(number) else repr(number).replace("e+", "e")
 
 
+def unset_variable(name):
+    """Leave a variable out of the environment the script is about to start with.
+    CodeLLDB doesn't apply LLDB's `target.unset-env-vars` to it."""
+    target = lldb.debugger.GetSelectedTarget()
+    info = target.GetLaunchInfo()
+    environment = info.GetEnvironment()
+    environment.Unset(name)
+    info.SetEnvironment(environment, False)
+    target.SetLaunchInfo(info)
+
+
 def __lldb_init_module(debugger, _):
     # As CodeLLDB sets it, but with the methods of enums on Windows, such as
     # `enum2$<core::option::Option<i32> >::unwrap`.

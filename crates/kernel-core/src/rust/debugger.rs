@@ -231,6 +231,19 @@ pub(crate) async fn debug(
     let cwd = script
         .and_then(|path| std::path::absolute(path).ok())
         .and_then(|path| path.parent().map(Path::to_path_buf));
+    let mut environment = json!({
+        "CODINGPAD_RUST_CANCEL": files.path().join("cancel").to_string_lossy(),
+        "CODINGPAD_RUST_CACHE": values.to_string_lossy(),
+        "CODINGPAD_RUST_OUTPUT": address.to_string(),
+        "CODINGPAD_RUST_TOKEN": secret.to_string_lossy(),
+    });
+    // Later than initCommands, to come before the toolchain's formatters.
+    let mut pre_run_commands = vec![helper];
+    // The adapter has a value of its own, which the script would inherit.
+    match std::env::var_os(NO_PYTHON_BYTECODE) {
+        Some(value) => environment[NO_PYTHON_BYTECODE] = json!(value.to_string_lossy()),
+        None => pre_run_commands.push(debug_eval::unset_variable(NO_PYTHON_BYTECODE)),
+    }
     let launch = DapAdapterLaunch {
         program: adapter,
         // CodeLLDB speaks DAP on stdio unless told to use a port.
@@ -240,20 +253,12 @@ pub(crate) async fn debug(
             "program": executable.path.to_string_lossy(),
             "args": [],
             "cwd": cwd.as_deref().unwrap_or(files.path()).to_string_lossy(),
-            "env": {
-                "CODINGPAD_RUST_CANCEL": files.path().join("cancel").to_string_lossy(),
-                "CODINGPAD_RUST_CACHE": values.to_string_lossy(),
-                "CODINGPAD_RUST_OUTPUT": address.to_string(),
-                "CODINGPAD_RUST_TOKEN": secret.to_string_lossy(),
-                // Set for the adapter only. Python takes an empty value as unset.
-                (NO_PYTHON_BYTECODE): std::env::var(NO_PYTHON_BYTECODE).unwrap_or_default(),
-            },
+            "env": environment,
             "sourceLanguages": ["rust"],
             "stopOnEntry": false,
             "terminal": "console",
             "initCommands": output.lldb_commands(),
-            // Later than initCommands, to come before the toolchain's formatters.
-            "preRunCommands": [helper],
+            "preRunCommands": pre_run_commands,
             "_adapterSettings": {
                 "scriptConfig": sysroot.map_or(json!({}), |path| json!({ "lang.rust.sysroot": path })),
             },

@@ -34,6 +34,12 @@ pub(super) fn install(directory: &Path) -> io::Result<String> {
     Ok(format!("command script import \"{path}\""))
 }
 
+/// The LLDB command that keeps an environment variable of the adapter's from the
+/// script. It comes after the helper is loaded and before the script starts.
+pub(super) fn unset_variable(name: &str) -> String {
+    format!("script {HELPER}.unset_variable('{name}')")
+}
+
 /// A Python expression for CodeLLDB that gives Rust code to the helper.
 fn call(function: &str, code: &str, arguments: &str) -> String {
     let mut encoded = String::with_capacity(code.len() * 2);

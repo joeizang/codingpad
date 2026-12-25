@@ -1580,8 +1580,10 @@ async fn debugging_adds_no_files_to_the_adapters_folder() {
     let mut script = Debugged::start(&supervisor, source, &[]);
     assert!(script.finish().await.unwrap().ok, "{:#?}", script.events);
     assert_eq!(files(folder), before);
-    // That setting is for the adapter's Python, not for the script's.
-    assert_ne!(script.output("stdout"), "Ok(\"1\")\n");
+    // That setting is for the adapter's Python. The script gets CodingPad's own
+    // value or none, as with Run.
+    let inherited = std::env::var("PYTHONDONTWRITEBYTECODE");
+    assert_eq!(script.output("stdout"), format!("{inherited:?}\n"));
     supervisor.shutdown().await;
 }
 

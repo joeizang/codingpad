@@ -86,12 +86,16 @@ jobs:
       - name: Fetch the C# debug adapter
         run: just fetch-dncdbg
 
+      - name: Fetch the Python debug adapter
+        run: just fetch-debugpy
+
       - name: Fetch the Rust debug adapter
         run: just fetch-codelldb
 
       - name: just check
         env:
           CODINGPAD_REQUIRE_CSHARP_DEBUGGER: "1"
+          CODINGPAD_REQUIRE_PYTHON_DEBUGGER: "1"
           CODINGPAD_REQUIRE_RUST_DEBUGGER: "1"
         run: just check
 

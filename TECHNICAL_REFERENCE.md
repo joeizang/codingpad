@@ -26,9 +26,10 @@ just bundle
 ```
 
 The installers land in `target/release/bundle/` (`appimage/`, `deb/`, `rpm/`,
-`nsis/`). The app embeds its Python and C# kernels and bundles the C# and Rust
-debug adapters, so an installer is self-contained; it does not include Python for
-scripts, the .NET SDK, Rust, Bun or `uv`. A first
+`nsis/`). The app embeds its Python and C# kernels and bundles the pinned C#,
+Python and Rust debug adapters, which `just bundle` downloads and verifies, so an
+installer is self-contained; it does not include Python for scripts, the .NET
+SDK, Rust, Bun or `uv`. A first
 run offers **Install uv and run**, **Install .NET and run** or **Install Bun and
 run** when a toolchain is missing, or uses one you already have.
 
@@ -701,11 +702,63 @@ under `target/tools/dncdbg`. To override adapter discovery, set
 `CODINGPAD_DNCDBG` to a dncdbg executable or `CODINGPAD_NETCOREDBG` to a
 netcoredbg executable. The netcoredbg fallback takes precedence if both are set.
 
-A watch list, logpoints, hit counts, and set next statement are unavailable. [Rust scripts](#rust-debugging-m11) can be debugged too. Python
-and TypeScript debugging are planned for 0.5 and 0.7 respectively (D76). SQL scripts run through a connection and have
-no debugger. See the [C# kernel protocol](docs/kernel-protocol.md#c-kernel-m20m23)
+A watch list, logpoints, hit counts, and set next statement
+are unavailable. [Python](#python-debugging-m10) and [Rust](#rust-debugging-m11)
+scripts can be debugged too, and TypeScript debugging is planned for 0.7 (D76).
+SQL scripts run through a connection and have no debugger. See the
+[C# kernel protocol](docs/kernel-protocol.md#c-kernel-m20m23)
 for adapter and stepping details and [Hover and Evaluate](docs/kernel-protocol.md#hover-and-evaluate-m94)
 for expression and inspection details.
+
+## Python debugging (M10)
+
+Python scripts have the same debugger as C# (D79): breakpoints with optional
+conditions, Continue and stepping, the **Call stack**, **Variables**, hover and
+**Evaluate**. The controls and shortcuts are those in
+[Breakpoints and stepping](#breakpoints-and-stepping). This section covers what
+is specific to Python.
+
+A debug run uses the same interpreter and packages as **Run**, in a disposable
+kernel of its own. **Stop** ends it even while paused, and the warm Run kernel
+keeps its `cache()` values (D81). A tab with unsaved edits is debugged from a
+temporary copy.
+
+- **Just My Code** stops only in the script's own file. Packages, the standard
+  library and CodingPad's helpers are stepped over, but a callback from them into
+  the script can still pause.
+- **Conditions** are Python expressions, and any true value stops, such as
+  `items` for a list that isn't empty. A condition that raises is marked in the
+  margin and turned off for the run. Conditions have no time limit, so use
+  **Stop** if one never finishes.
+- **Variables and hover** run none of the script's code, so they call neither
+  `__repr__` nor property getters. At the top level, Variables leaves out the
+  script's imports, functions and classes.
+- **Evaluate** also accepts statements and keeps what they assign, as in
+  `total = 0`. It refuses to `del` a variable inside a function. An evaluation is
+  stopped after five seconds. One that can't be interrupted, for example because
+  it waits for another thread, ends the session after 15 seconds.
+
+Before Python 3.13, looking at a function's variables can keep them alive until
+the function returns. Up to Python 3.12, a breakpoint on a line with a
+comprehension pauses again for its iterations.
+
+### Python adapter
+
+The Linux and Windows installers bundle
+[debugpy](https://github.com/microsoft/debugpy) 1.8.23 in `tools/debugpy` (D87),
+so debugging needs no download. For a development build, run
+`just fetch-debugpy` to install the pinned release under `target/tools/debugpy`.
+The download is checked against a pinned SHA-256. To use another copy, set
+`CODINGPAD_DEBUGPY` to a folder that contains the `debugpy` package, or to the
+package itself. An invalid override reports an error.
+
+The Python debugger tests are skipped when debugpy is missing. Set
+`CODINGPAD_REQUIRE_PYTHON_DEBUGGER=1` to make them fail instead, as CI does:
+
+```sh
+just fetch-debugpy
+CODINGPAD_REQUIRE_PYTHON_DEBUGGER=1 cargo test -p codingpad-kernel-core --test python_debug --locked
+```
 
 ## Rust debugging (M11)
 

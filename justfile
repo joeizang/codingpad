@@ -2,6 +2,8 @@
 # CI runs these same recipes (D63).
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
+python := if os() == "windows" { "python" } else { "python3" }
+
 default:
     @just --list
 
@@ -31,8 +33,9 @@ export LINUXDEPLOY_EXCLUDED_LIBRARIES := "liblldb.so;libpython312.so"
 # Build this platform's installer under target/release/bundle (D29, D39).
 bundle:
     npm --prefix apps/desktop ci
-    {{if os() == "windows" { "python" } else { "python3" }}} tools/fetch-dncdbg.py --bundle-config
-    {{if os() == "windows" { "python" } else { "python3" }}} tools/fetch-codelldb.py --bundle-config
+    {{python}} tools/fetch-dncdbg.py --bundle-config
+    {{python}} tools/fetch-debugpy.py --bundle-config
+    {{python}} tools/fetch-codelldb.py --bundle-config
     npm --prefix apps/desktop run tauri -- build --config "{{justfile_directory()}}/target/bundle-tools/tauri.conf.json"
 
 # Measure performance targets (D38, D48, D55). Needs a desktop session; Windows skips app metrics.

@@ -293,7 +293,8 @@ STRINGS = re.compile(
     r"|std::ffi::os_str::OsString|alloc::boxed::Box<(str|str\$), ?.*>)$"
 )
 MAPS = re.compile(r"(std::collections::hash::map::HashMap|(alloc::.*::)BTreeMap)<")
-SHARED = re.compile(r"alloc::(rc::Rc|sync::Arc)<")
+# Since Rust 1.101 these are in alloc::rcs.
+SHARED = re.compile(r"alloc::(rc::Rc|sync::Arc|rcs::rc::Rc|rcs::arc::Arc)<")
 OPTIONS = re.compile(r"(enum2\$<)?core::(option::Option|result::Result)<")
 
 
@@ -566,8 +567,11 @@ def string_layout(value):
     if vec.IsValid():
         length = vec.GetChildMemberWithName("len")
         pointer = vec.GetChildMemberWithName("buf")
-        for name in ("inner", "ptr", "pointer", "pointer"):
+        for name in ("inner", "ptr", "pointer"):
             pointer = pointer.GetChildMemberWithName(name)
+        # Before Rust 1.101 a `Unique` held the `NonNull` that has the pointer.
+        if pointer.IsValid() and not pointer.GetType().IsPointerType():
+            pointer = pointer.GetChildMemberWithName("pointer")
     else:
         pointer = raw.GetChildMemberWithName("data_ptr")
         length = raw.GetChildMemberWithName("length")

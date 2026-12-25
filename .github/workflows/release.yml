@@ -14,9 +14,13 @@ on:
       - apps/desktop/src-tauri/src/main.rs
       - apps/desktop/src-tauri/build.rs
       - crates/kernel-core/src/csharp.rs
+      - crates/kernel-core/src/dap.rs
       - crates/kernel-core/src/lib.rs
       - crates/kernel-core/src/python.rs
+      - crates/kernel-core/src/python_debug_eval.rs
       - justfile
+      - kernels/python/kernel.py
+      - runtimes/python/codingpad/_debug.py
       - THIRD_PARTY_NOTICES.md
       - tools/fetch-debugpy.py
       - tools/fetch-dncdbg.py
@@ -105,6 +109,7 @@ jobs:
           unpacked=$(mktemp -d)
           trap 'rm -rf "$unpacked"' EXIT
 
+          # Usage: check_resources <unpacked installer> [diff option...]
           check_resources() {
             local resources="$1/usr/lib/CodingPad"
             echo "Checking $1 resources"
@@ -119,9 +124,8 @@ jobs:
             local debugpy="$resources/tools/debugpy/debugpy"
             ls -l "$debugpy/adapter/__main__.py" "$debugpy/ThirdPartyNotices.txt" \
               "$debugpy/_vendored/pydevd/pydevd_attach_to_process/attach_linux_amd64.so"
-            # Every file of the package that was staged, and nothing else. The
-            # AppImage tools set a library search path in .so files.
-            diff -r --exclude='*.so' target/bundle-tools/debugpy/debugpy "$debugpy"
+            # Every file of the package that was staged, and nothing else.
+            diff -r "${@:2}" target/bundle-tools/debugpy/debugpy "$debugpy"
             unexpected=$(find "$debugpy" -type f ! -perm 644)
             if [ -n "$unexpected" ]; then
               echo "::error::Expected mode 0644 in $1 for $unexpected"
@@ -138,7 +142,8 @@ jobs:
           check_resources "$unpacked/rpm"
 
           (cd "$unpacked" && "$bundle"/appimage/*.AppImage --appimage-extract > /dev/null)
-          check_resources "$unpacked/squashfs-root"
+          # The AppImage tools set a library search path in .so files.
+          check_resources "$unpacked/squashfs-root" --exclude='*.so'
 
       - name: Verify the Windows installer
         if: runner.os == 'Windows'

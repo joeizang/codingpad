@@ -10,6 +10,8 @@ mod dump;
 pub mod export;
 pub mod html;
 pub mod installer;
+#[cfg(windows)]
+mod job;
 pub mod lsp;
 mod packages;
 mod roslyn;

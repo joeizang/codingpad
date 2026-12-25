@@ -1053,7 +1053,8 @@ app data directory.
 - **Signals.** The debugger pauses at the script line that led to a signal such
   as SIGSEGV or SIGABRT. Panics don't pause; they are reported as with Run.
 - **Stop.** LLDB puts its server and the script in process groups of their own.
-  On Linux the host ends every descendant of the adapter, so nothing survives
-  even a Stop that arrives while the script is starting.
+  On Linux the host ends every descendant of the adapter, and on Windows the
+  adapter runs in a job object that ends with everything in it. So nothing
+  survives even a Stop that arrives while the script is starting.
 
 Evaluate and hover aren't available for Rust yet.

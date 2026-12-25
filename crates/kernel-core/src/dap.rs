@@ -383,6 +383,9 @@ pub(crate) struct DapClient {
     resumes: Arc<std::sync::Mutex<Resumes>>,
     child: Arc<Mutex<Option<Child>>>,
     debuggee_pid: Arc<AtomicU32>,
+    /// Holds the adapter of native code and everything it starts.
+    #[cfg(windows)]
+    job: std::sync::Mutex<Option<crate::job::Job>>,
 }
 
 impl DapClient {
@@ -390,6 +393,7 @@ impl DapClient {
     pub(crate) fn spawn(
         program: &Path,
         args: &[String],
+        native_code: bool,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Value>), String> {
         let mut command = Command::new(program);
         command
@@ -408,6 +412,12 @@ impl DapClient {
                 program.display()
             )
         })?;
+        // The adapter starts nothing before its first request, so all of its
+        // descendants are in the job.
+        #[cfg(windows)]
+        let job = native_code
+            .then(|| crate::job::Job::assign(&child))
+            .flatten();
         let stdin = child.stdin.take().ok_or("Debug adapter has no stdin")?;
         let stdout = child.stdout.take().ok_or("Debug adapter has no stdout")?;
         if let Some(mut stderr) = child.stderr.take() {
@@ -421,7 +431,13 @@ impl DapClient {
                 }
             });
         }
-        Ok(Self::from_streams(stdout, stdin, Some(child)))
+        let (mut client, events) = Self::from_streams(stdout, stdin, Some(child));
+        client.native_code = native_code;
+        #[cfg(windows)]
+        {
+            client.job = std::sync::Mutex::new(job);
+        }
+        Ok((client, events))
     }
 
     /// Build a DAP client over arbitrary async streams (also used by unit tests).
@@ -529,6 +545,8 @@ impl DapClient {
             resumes,
             child: Arc::new(Mutex::new(child)),
             debuggee_pid,
+            #[cfg(windows)]
+            job: std::sync::Mutex::new(None),
         };
         (client, event_rx)
     }
@@ -743,6 +761,9 @@ impl DapClient {
         if !exited {
             self.kill().await;
         }
+        // Run also ends what the script left behind here.
+        #[cfg(windows)]
+        drop(self.take_job());
     }
 
     /// Forcefully end the adapter and debuggee without hanging or leaking processes.
@@ -753,6 +774,7 @@ impl DapClient {
     }
 
     async fn kill(&self) {
+        self.terminate_job();
         self.kill_debuggee();
         let child = self.child.lock().await.take();
         if let Some(mut child) = child {
@@ -760,6 +782,22 @@ impl DapClient {
             kill_process_tree(&mut child);
             let _ = timeout(Duration::from_millis(500), child.wait()).await;
         }
+    }
+
+    /// End the adapter, its debug server and the debuggee at once, wherever the
+    /// debuggee is in starting and whichever of them have already exited.
+    fn terminate_job(&self) {
+        #[cfg(windows)]
+        if self.take_job().is_some_and(|job| job.terminate().is_ok()) {
+            // Nothing is left to find by process ID.
+            self.debuggee_pid.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(windows)]
+    fn take_job(&self) -> Option<crate::job::Job> {
+        let mut job = self.job.lock().unwrap_or_else(|error| error.into_inner());
+        job.take()
     }
 
     fn kill_debuggee(&self) {
@@ -793,6 +831,7 @@ impl DapClient {
     /// nor the debuggee can be orphaned if a session is dropped without awaiting.
     pub(crate) fn terminate_sync(&self) {
         self.writer_task.abort();
+        self.terminate_job();
         self.kill_debuggee();
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(mut child) = guard.take() {
@@ -1550,11 +1589,11 @@ impl DapSession {
         breakpoints: &BreakpointState,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(Self, Vec<Value>, mpsc::UnboundedReceiver<Value>), String> {
-        let (mut client, events) = DapClient::spawn(&launch.program, &launch.args)?;
+        let (mut client, events) =
+            DapClient::spawn(&launch.program, &launch.args, launch.native_code)?;
         client.evaluate_conditions_on_stop = launch.evaluate_conditions_on_stop;
         client.thread_exit_drain = launch.thread_exit_drain;
         client.line_map = launch.line_map;
-        client.native_code = launch.native_code;
         let (mut session, buffered_events, events) = Self::handshake(
             client,
             events,
@@ -3001,6 +3040,61 @@ mod tests {
         .await
         .expect("a descendant survived");
         shell.kill().await.unwrap();
+    }
+
+    /// An adapter that has already exited leaves nothing for `taskkill /T` to
+    /// start from.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_job_ends_what_an_exited_adapter_started() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        for dropped in [false, true] {
+            let started = directory.path().join(format!("started-{dropped}"));
+            let script = format!(
+                "$child = Start-Process ping.exe -ArgumentList '-n 300 127.0.0.1' -NoNewWindow -PassThru; \
+                 [IO.File]::WriteAllText('{0}.part', $child.Id); \
+                 [IO.File]::Move('{0}.part', '{0}')",
+                started.display()
+            );
+            let args = ["-NoProfile", "-NonInteractive", "-Command", &script].map(str::to_owned);
+            let (client, _events) =
+                DapClient::spawn(Path::new("powershell.exe"), &args, true).unwrap();
+            let pid: u32 = timeout(Duration::from_secs(60), async {
+                loop {
+                    if let Ok(pid) = std::fs::read_to_string(&started) {
+                        break pid.trim().parse().unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the adapter started nothing");
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+            let descendant = unsafe { OwnedHandle::from_raw_handle(handle) };
+            let wait = |milliseconds| unsafe {
+                WaitForSingleObject(descendant.as_raw_handle(), milliseconds)
+            };
+            let mut adapter = client.child.lock().await;
+            timeout(Duration::from_secs(60), adapter.as_mut().unwrap().wait())
+                .await
+                .expect("the adapter kept running")
+                .unwrap();
+            drop(adapter);
+            assert_eq!(wait(0), WAIT_TIMEOUT, "ended before the session did");
+
+            if dropped {
+                drop(client);
+            } else {
+                client.terminate().await;
+            }
+            assert_eq!(wait(5000), WAIT_OBJECT_0, "survived; dropped: {dropped}");
+        }
     }
 
     #[tokio::test]

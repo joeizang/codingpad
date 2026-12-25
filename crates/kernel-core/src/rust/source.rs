@@ -131,7 +131,8 @@ impl Source {
 
     /// Match whole lines for the debugger. A generated line counts as the
     /// script's if any of its text was copied from there, other than from the
-    /// frontmatter, which Cargo reads instead.
+    /// frontmatter, which Cargo reads instead. The blank end of a line that the
+    /// wrapper split off doesn't count: the line's text is before the wrapper.
     pub(super) fn line_map(&self) -> LineMap {
         let breaks: Vec<usize> = self
             .original
@@ -142,14 +143,24 @@ impl Source {
         let lines = self.generated.split_inclusive('\n').map(|line| {
             let start = end;
             end += line.len();
-            let offset = self.segments.iter().find_map(|&(from, to, original)| {
-                let first = from.max(start);
-                (first < to.min(end)).then_some(original + first - from)
+            let copied = self.segments.iter().find_map(|&(from, to, original)| {
+                let (first, last) = (from.max(start), to.min(end));
+                if first >= last {
+                    return None;
+                }
+                let copied = original + first - from..original + last - from;
+                let starts_line = self.original[..copied.start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|before| before == '\n');
+                let blank = self.original[copied.clone()].trim().is_empty();
+                (starts_line || !blank).then_some(copied)
             })?;
-            if self.frontmatter.contains(&offset) {
+            // A byte order mark can come before the first fence on its line.
+            if copied.start < self.frontmatter.end && self.frontmatter.start < copied.end {
                 return None;
             }
-            u32::try_from(breaks.partition_point(|&at| at < offset) + 1).ok()
+            u32::try_from(breaks.partition_point(|&at| at < copied.start) + 1).ok()
         });
         let mut map = LineMap::new(lines.collect());
         map.inline = self.inline_code();
@@ -552,6 +563,40 @@ mod tests {
     }
 
     #[test]
+    fn a_line_before_the_generated_main_keeps_its_own_line() {
+        for first in [
+            "#!/usr/bin/env rust-script",
+            "\u{feff}#!/usr/bin/env rust-script",
+            "#![allow(unused)]",
+            "\u{feff}#![allow(unused)]",
+        ] {
+            for end in ["\n", "\r\n", "  \n"] {
+                let original = format!("{first}{end}let a = 1;{end}{end}let b = a;{end}");
+                let source = Source::with_frontmatter(&original, 0..0, "codingpad");
+                assert!(source.top_level);
+                let map = source.line_map();
+                assert_same_line(&source, &map, first);
+                assert_same_line(&source, &map, "let a");
+                assert_same_line(&source, &map, "let b");
+                // The rest of the first line is after the wrapper.
+                let wrapper = line_containing(&source.generated, "fn main()");
+                assert_eq!(map.to_editor(wrapper + 1), None, "{original:?}");
+                // A line that is blank in the script still counts.
+                let blank = map.to_adapter(2).unwrap() + 1;
+                assert_eq!(map.to_adapter(3), Some(blank), "{original:?}");
+                assert_eq!(map.to_editor(blank), Some(3), "{original:?}");
+            }
+        }
+
+        let original = "#!/usr/bin/env rust-script\n#![allow(unused)]\nlet a = 1;\n";
+        let source = Source::with_frontmatter(original, 0..0, "codingpad");
+        let map = source.line_map();
+        for needle in ["#!/usr", "#![allow", "let a"] {
+            assert_same_line(&source, &map, needle);
+        }
+    }
+
+    #[test]
     fn maps_every_line_of_a_native_main_to_itself() {
         let original =
             "fn add(a: i32) -> i32 {\r\n    a + 1\r\n}\r\n\r\nfn main() {\r\n    add(1);\r\n}\r\n";
@@ -585,22 +630,29 @@ mod tests {
 
     #[test]
     fn frontmatter_lines_have_no_counterpart_for_the_debugger() {
-        let original = "---cargo\n[dependencies]\n---\nlet a = 1;\nprintln!(\"{a}\");\n";
-        let manifest = crate::rust::Manifest::parse(original, None).unwrap();
-        let source = Source::with_frontmatter(original, manifest.frontmatter, "codingpad");
-        let map = source.line_map();
-        for line in 1..=3 {
-            assert_eq!(map.to_adapter(line), None, "line {line}");
-        }
-        assert_same_line(&source, &map, "let a");
-        assert_same_line(&source, &map, "println!");
+        for bom in ["", "\u{feff}"] {
+            let original =
+                format!("{bom}---cargo\n[dependencies]\n---\nlet a = 1;\nprintln!(\"{{a}}\");\n");
+            let manifest = crate::rust::Manifest::parse(&original, None).unwrap();
+            assert_eq!(manifest.frontmatter.start, bom.len());
+            let source = Source::with_frontmatter(&original, manifest.frontmatter, "codingpad");
+            let map = source.line_map();
+            for line in 1..=3 {
+                assert_eq!(map.to_adapter(line), None, "line {line} of {original:?}");
+            }
+            assert_same_line(&source, &map, "let a");
+            assert_same_line(&source, &map, "println!");
 
-        let native = original.replace("let a", "fn main() { let a") + "}";
-        let manifest = crate::rust::Manifest::parse(&native, None).unwrap();
-        let map = Source::with_frontmatter(&native, manifest.frontmatter, "codingpad").line_map();
-        assert_eq!(map.to_adapter(2), None);
-        assert_eq!(map.to_editor(2), None);
-        assert_eq!(map.to_adapter(5), Some(5));
+            let native = original.replace("let a", "fn main() { let a") + "}";
+            let manifest = crate::rust::Manifest::parse(&native, None).unwrap();
+            let source = Source::with_frontmatter(&native, manifest.frontmatter, "codingpad");
+            let map = source.line_map();
+            for line in 1..=3 {
+                assert_eq!(map.to_adapter(line), None, "line {line} of {native:?}");
+                assert_eq!(map.to_editor(line), None, "line {line} of {native:?}");
+            }
+            assert_eq!(map.to_adapter(5), Some(5));
+        }
     }
 
     #[test]

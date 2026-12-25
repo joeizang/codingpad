@@ -3,7 +3,7 @@
 //! Hover reads the paused frame's locals. Evaluate and breakpoint conditions go
 //! through `codingpad_debug.py`, which CodingPad loads into CodeLLDB: CodeLLDB's
 //! own expressions give wrong answers for Rust. None of them runs the script.
-use super::debugger::clean_frame_name;
+use super::debugger::{clean_frame_name, path_in_script};
 use crate::{
     csharp_debug_eval::{error, locals, presented, MAX_EXPRESSION_BYTES, TIMEOUT, UNAVAILABLE},
     dap::{CollectionItems, ConditionCalls, DapSession, LargeCollection},
@@ -223,6 +223,8 @@ pub(super) fn filter_rows(command: &str, rows: &mut Vec<Value>) {
         let name = row["name"].as_str().unwrap_or_default();
         let internal = name == PANIC_GUARD
             || name.ends_with("::{vtable}")
+            // Windows debug information has the globals of every library here.
+            || name.strip_prefix("::").is_some_and(|path| path_in_script(path).is_none())
             || name.contains("::__RUST_STD_INTERNAL_");
         !name.is_empty() && !internal && (name != RAW || broken)
     });
@@ -241,13 +243,14 @@ pub(super) fn format_native_variable(row: &mut Value) {
 fn format_rust_variable(row: &mut Value, top_level: bool) {
     // A static's full path.
     let name = row["name"].as_str().filter(|name| name.contains("::"));
-    if let Some(name) = name.map(|name| clean_frame_name(name, top_level)) {
-        row["name"] = json!(name);
+    if let Some(name) = name {
+        let path = name.strip_prefix("::").unwrap_or(name);
+        row["name"] = json!(clean_frame_name(path, top_level));
     }
     let raw_type = row["type"].as_str().unwrap_or_default().to_owned();
     let value = row["value"].as_str().unwrap_or_default().to_owned();
     if !raw_type.is_empty() {
-        row["type"] = json!(rust_type_name(&raw_type, top_level));
+        row["type"] = json!(rust_type_name(&raw_type, top_level, cfg!(windows)));
     }
     let array = array_length(&raw_type);
     if raw_type.starts_with("char[") && value.starts_with('"') {
@@ -301,11 +304,85 @@ fn array_length(name: &str) -> Option<u32> {
     length
 }
 
+/// Write a type or path from Windows debug information as in Rust. There rustc
+/// gives names that C++ can parse, such as `ref$<slice2$<u8> >`.
+pub(super) fn without_msvc_names(name: &str) -> String {
+    const WRAPPERS: &[&str] = &[
+        "array$<",
+        "dyn$<",
+        "enum2$<",
+        "ptr_const$<",
+        "ptr_mut$<",
+        "ref$<",
+        "ref_mut$<",
+        "slice2$<",
+        "tuple$<",
+    ];
+    let starts_word = |start: usize| {
+        !name[..start].ends_with(|character: char| character.is_alphanumeric() || character == '_')
+    };
+    let first = WRAPPERS
+        .iter()
+        .flat_map(|wrapper| name.match_indices(wrapper))
+        .filter(|(start, _)| starts_word(*start))
+        .min();
+    let Some((start, wrapper)) = first else {
+        return name.to_owned();
+    };
+    let inside = &name[start + wrapper.len()..];
+    let mut depth = 0_u32;
+    let mut arguments = Vec::new();
+    let mut argument = 0;
+    let mut end = None;
+    for (position, character) in inside.char_indices() {
+        match character {
+            '>' if depth == 0 => {
+                end = Some(position);
+                break;
+            }
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                arguments.push(&inside[argument..position]);
+                argument = position + 1;
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return name.to_owned();
+    };
+    arguments.push(&inside[argument..end]);
+    let mut arguments: Vec<_> = arguments
+        .into_iter()
+        .map(|argument| without_msvc_names(argument.trim()))
+        .collect();
+    let written = match wrapper {
+        "array$<" => format!("[{}]", arguments.join("; ")),
+        "dyn$<" => format!("dyn {}", arguments.join(" + ")),
+        "enum2$<" => arguments.join(", "),
+        "ptr_const$<" => format!("*const {}", arguments.join(", ")),
+        "ptr_mut$<" => format!("*mut {}", arguments.join(", ")),
+        "ref$<" => format!("&{}", arguments.join(", ")),
+        "ref_mut$<" => format!("&mut {}", arguments.join(", ")),
+        "slice2$<" => format!("[{}]", arguments.join(", ")),
+        _ => {
+            if arguments.len() == 1 && !arguments[0].is_empty() {
+                arguments.push(String::new());
+            }
+            format!("({})", arguments.join(", ").trim_end())
+        }
+    };
+    let rest = without_msvc_names(&inside[end + 1..]);
+    format!("{}{written}{rest}", &name[..start])
+}
+
 /// How a type is written in Rust. LLDB gives the types that rustc's debug
 /// information describes as enums, tuples and slices as rustc wrote them, and
-/// makes others up from C's names. Before Rust 1.101 it can't
-/// tell `usize` from `u64`.
-fn rust_type_name(name: &str, top_level: bool) -> String {
+/// makes others up from C's names. Before Rust 1.101 it can't tell `usize` from
+/// `u64`. In Windows debug information rustc wrote the names of all types but the
+/// primitive ones, and C's `long` has 32 bits.
+fn rust_type_name(name: &str, top_level: bool, windows: bool) -> String {
     /// Longest first where one starts another.
     const PRIMITIVES: &[(&str, &str)] = &[
         ("unsigned __int128", "u128"),
@@ -327,21 +404,12 @@ fn rust_type_name(name: &str, top_level: bool) -> String {
     ];
     let in_word = |character: char| character.is_alphanumeric() || matches!(character, '_' | '$');
     let mut name = clean_frame_name(name, top_level);
-    for (full, short) in [
-        ("alloc::alloc::Global", ""),
-        ("std::hash::random::RandomState", ""),
-        // Names from Windows debug information.
-        ("ref$<str$>", "&str"),
-        ("ref_mut$<str$>", "&mut str"),
-    ] {
-        if short.is_empty() {
-            name = name
-                .replace(&format!(", {full}"), "")
-                .replace(&format!(",{full}"), "");
-        } else {
-            name = name.replace(full, short);
-        }
+    for full in ["alloc::alloc::Global", "std::hash::random::RandomState"] {
+        name = name
+            .replace(&format!(", {full}"), "")
+            .replace(&format!(",{full}"), "");
     }
+    name = without_msvc_names(&name);
     // Each pass leaves every other space.
     while name.contains("> >") {
         name = name.replace("> >", ">>");
@@ -358,7 +426,8 @@ fn rust_type_name(name: &str, top_level: bool) -> String {
             let inside = *written_by_rustc.last().unwrap_or(&false);
             match character {
                 '<' => {
-                    written_by_rustc.push(inside || matches!(word, "Option" | "Result" | "Cow"));
+                    let known = matches!(word, "Option" | "Result" | "Cow");
+                    written_by_rustc.push(inside || windows || known);
                 }
                 '(' | '[' => written_by_rustc.push(true),
                 '>' | ')' | ']' if written_by_rustc.len() > 1 => {
@@ -368,10 +437,19 @@ fn rust_type_name(name: &str, top_level: bool) -> String {
             }
             result.push(character);
             rest = &rest[character.len_utf8()..];
+            // rustc leaves this space out for Windows.
+            if character == ',' && !rest.starts_with([' ', ')']) {
+                result.push(' ');
+            }
             continue;
         }
         let primitive = PRIMITIVES.iter().find_map(|(c, rust)| {
             let after = rest.strip_prefix(c)?;
+            let rust = match *c {
+                "unsigned long" if windows => &"u32",
+                "long" if windows => &"i32",
+                _ => rust,
+            };
             (!after.starts_with(in_word) && !after.starts_with("::")).then_some((*rust, after))
         });
         if let Some((rust, after)) = primitive {
@@ -386,6 +464,8 @@ fn rust_type_name(name: &str, top_level: bool) -> String {
                 .any(|library| path.starts_with(library));
             word = match path {
                 "char" if written_by_rustc.last() == Some(&false) => "i8",
+                "str$" => "str",
+                "never$" => "!",
                 _ if library => path.rsplit("::").next().unwrap_or(path),
                 _ => path,
             };
@@ -481,16 +561,67 @@ mod tests {
             ("unsigned char[3]", "[u8; 3]"),
             ("&str[2][3]", "[[&str; 3]; 2]"),
             ("int *", "i32 *"),
-            ("ref$<str$>", "&str"),
             // Not the names of C's types.
             ("interval::Short", "interval::Short"),
             ("int::Kind", "int::Kind"),
         ] {
-            assert_eq!(rust_type_name(lldb, false), rust, "{lldb}");
+            assert_eq!(rust_type_name(lldb, false, false), rust, "{lldb}");
         }
         let point = format!("alloc::vec::Vec<{CRATE}::main::Point, alloc::alloc::Global>");
-        assert_eq!(rust_type_name(&point, true), "Vec<Point>");
-        assert_eq!(rust_type_name(&point, false), "Vec<main::Point>");
+        assert_eq!(rust_type_name(&point, true, false), "Vec<Point>");
+        assert_eq!(rust_type_name(&point, false, false), "Vec<main::Point>");
+    }
+
+    #[test]
+    fn types_from_windows_debug_information_are_written_as_in_rust() {
+        for (lldb, rust) in [
+            // C's `long` has 32 bits there.
+            ("unsigned long", "u32"),
+            ("long", "i32"),
+            ("unsigned long long", "u64"),
+            ("long long", "i64"),
+            ("char", "i8"),
+            ("char32_t", "char"),
+            ("long[2][3]", "[[i32; 3]; 2]"),
+            ("ref$<str$>", "&str"),
+            ("ref_mut$<str$>", "&mut str"),
+            ("&str", "&str"),
+            ("ref$<slice2$<u8> >", "&[u8]"),
+            ("ptr_const$<array$<u8,4> >", "*const [u8; 4]"),
+            // rustc wrote this `char`, so it is Rust's.
+            ("alloc::vec::Vec<char,alloc::alloc::Global>", "Vec<char>"),
+            (
+                "alloc::vec::Vec<ref$<str$>,alloc::alloc::Global>",
+                "Vec<&str>",
+            ),
+            (
+                "enum2$<core::result::Result<i32,alloc::string::String> >",
+                "Result<i32, String>",
+            ),
+            (
+                "core::result::Result<i32,alloc::string::String>",
+                "Result<i32, String>",
+            ),
+            (
+                "tuple$<i32,tuple$<f64,char>,enum2$<core::option::Option<u8> > >",
+                "(i32, (f64, char), Option<u8>)",
+            ),
+            ("(i32,tuple$<f64,char>)", "(i32, (f64, char))"),
+            ("tuple$<i32>", "(i32,)"),
+            ("tuple$<>", "()"),
+            (
+                "alloc::boxed::Box<dyn$<core::fmt::Debug>,alloc::alloc::Global>",
+                "Box<dyn Debug>",
+            ),
+            ("enum2$<core::result::Result<u8,never$> >", "Result<u8, !>"),
+            // Neither cut short nor a name that rustc gives.
+            ("ref$<str$", "ref$<str"),
+            ("my_ref$<u8>", "my_ref$<u8>"),
+        ] {
+            assert_eq!(rust_type_name(lldb, false, true), rust, "{lldb}");
+        }
+        let points = format!("ref$<slice2$<{CRATE}::main::Point> >");
+        assert_eq!(rust_type_name(&points, true, true), "&[Point]");
     }
 
     #[test]
@@ -560,6 +691,20 @@ mod tests {
             ],
         );
         assert_eq!(names(&rows), ["x::COUNTER"]);
+        // From Windows debug information.
+        let level = format!("::{CRATE}::main::LEVEL");
+        let mut rows = filtered(
+            "variables",
+            &[
+                "::impl$<i32, core::fmt::Debug>::vtable$",
+                "::codingpad::OUTPUT",
+                "::is_initialized_as_dll",
+                &level,
+            ],
+        );
+        assert_eq!(names(&rows), [level]);
+        format_top_level_variable(&mut rows[0]);
+        assert_eq!(rows[0]["name"], "LEVEL");
         // Without a member that can be read, the unformatted value is all there is.
         assert_eq!(names(&filtered("variables", &["", RAW])), [RAW]);
 

@@ -114,24 +114,19 @@ fn resolve_from(
 /// Replace what a build adds to the script's own names: the generated crate
 /// and, in a script without a `main`, the function its statements are put in.
 pub(super) fn clean_frame_name(name: &str, top_level: bool) -> String {
-    let crate_prefix = BINARY_PREFIX.replace('-', "_");
+    let crate_prefix = crate_prefix();
     let mut clean = String::with_capacity(name.len());
     let mut rest = name;
     while let Some(start) = rest.find(&crate_prefix) {
         let (before, found) = rest.split_at(start);
         clean.push_str(before);
-        let after = &found[crate_prefix.len()..];
-        let path = after
-            .split_at_checked(SCRIPT_BINARY_HASH_LENGTH)
-            .filter(|(hash, _)| hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .and_then(|(_, path)| path.strip_prefix("::"));
-        rest = match path {
+        rest = match path_in_script(found) {
             Some("main") if top_level && clean.is_empty() => return "<top-level>".into(),
             Some(path) if top_level => path.strip_prefix("main::").unwrap_or(path),
             Some(path) => path,
             None => {
                 clean.push_str(&crate_prefix);
-                after
+                &found[crate_prefix.len()..]
             }
         };
     }
@@ -139,12 +134,24 @@ pub(super) fn clean_frame_name(name: &str, top_level: bool) -> String {
     clean
 }
 
+fn crate_prefix() -> String {
+    BINARY_PREFIX.replace('-', "_")
+}
+
+/// The rest of a path that starts with the crate generated for a script.
+pub(super) fn path_in_script(path: &str) -> Option<&str> {
+    path.strip_prefix(&crate_prefix())?
+        .split_at_checked(SCRIPT_BINARY_HASH_LENGTH)
+        .filter(|(hash, _)| hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .and_then(|(_, path)| path.strip_prefix("::"))
+}
+
 fn native_frame_name(name: &str) -> String {
-    clean_frame_name(name, false)
+    debug_eval::without_msvc_names(&clean_frame_name(name, false))
 }
 
 fn top_level_frame_name(name: &str) -> String {
-    clean_frame_name(name, true)
+    debug_eval::without_msvc_names(&clean_frame_name(name, true))
 }
 
 /// What the supervisor gives a debug run beyond an ordinary one.
@@ -673,6 +680,9 @@ mod tests {
             "<main::Circle as main::Shape>::area"
         );
         assert_eq!(top_level_frame_name(&method), "<Circle as Shape>::area");
+        // From Windows debug information.
+        let method = format!("enum2$<{CRATE}::main::Shape>::area");
+        assert_eq!(top_level_frame_name(&method), "Shape::area");
         for unrelated in [
             "core::ops::function::FnOnce::call_once",
             "codingpad::dump::<i32>",

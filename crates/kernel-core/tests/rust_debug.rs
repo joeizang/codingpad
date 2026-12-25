@@ -390,7 +390,14 @@ async fn stepping_stays_in_the_script() {
     assert_eq!(pause.stack(), [("<top-level>", 8)]);
 
     // Into the standard library, then into CodingPad's own dump().
-    assert_eq!(script.step_into().await.stack(), [("<top-level>", 9)]);
+    let pause = script.step_into().await;
+    assert_eq!(
+        pause.stack(),
+        [("<top-level>", 9)],
+        "{}: {:#?}",
+        pause.reason,
+        pause.all_frames
+    );
     assert!(script.dumps().is_empty());
     assert_eq!(script.step_into().await.stack(), [("<top-level>", 10)]);
     assert_eq!(script.dumps()[0]["v"], 23);
@@ -567,6 +574,7 @@ async fn variables_show_rust_values_and_nothing_internal() {
     );
 
     let locals = script.locals(&pause).await;
+    let mut wrong = Vec::new();
     for name in ["__codingpad_panic_guard", "[raw]"] {
         assert!(locals.iter().all(|row| row["name"] != name), "{locals:#?}");
     }
@@ -591,7 +599,9 @@ async fn variables_show_rust_values_and_nothing_internal() {
         ("empty", "BTreeMap<i32, i32>", "size=0"),
     ] {
         let row = row(&locals, name);
-        assert_eq!((&row["type"], &row["value"]), (&json!(ty), &json!(value)));
+        if (&row["type"], &row["value"]) != (&json!(ty), &json!(value)) {
+            wrong.push(row.to_string());
+        }
     }
     // A string is one value, not a list of bytes.
     assert_eq!(row(&locals, "owned")["variablesReference"], 0);
@@ -619,8 +629,11 @@ async fn variables_show_rust_values_and_nothing_internal() {
         ("empty", pairs([])),
     ] {
         let found = script.children(&pause, row(&locals, name)).await;
-        assert_eq!(found, children, "{name}");
+        if found != children {
+            wrong.push(format!("{name}: {found:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     // Entries of a map in order, across its nodes.
     #[cfg(not(windows))]
     {
@@ -929,7 +942,13 @@ async fn hover_reads_locals_and_runs_nothing() {
 
     script.resume().await;
     let inside = script.pause().await;
-    assert_eq!(inside.stack()[0], ("<Counter>::add", 4));
+    // Windows debug information names methods as C++ does.
+    let method = if cfg!(windows) {
+        "Counter::add"
+    } else {
+        "<Counter>::add"
+    };
+    assert_eq!(inside.stack()[0], (method, 4));
     assert_eq!(script.ask(&inside, "amount", true).await["value"], "2");
     let this = script.ask(&inside, "self", true).await;
     assert_eq!(
@@ -979,6 +998,7 @@ async fn evaluate_follows_the_rules_of_rust() {
     let mut script = Debugged::start(&supervisor, source, &[18]);
     let pause = script.pause().await;
     let before = script.output("stdout");
+    let mut wrong = Vec::new();
     for (expression, ty, value) in [
         ("point.x", "i32", "3"),
         (" point . tags [ index ] ", "String", "\"é\""),
@@ -1041,13 +1061,13 @@ async fn evaluate_follows_the_rules_of_rust() {
         ("yes || nope", "bool", "true"),
     ] {
         let result = script.evaluate(&pause, expression).await;
-        assert_eq!(
-            (&result["kind"], &result["type"], &result["value"]),
-            (&json!("value"), &json!(ty), &json!(value)),
-            "{expression}: {result}"
-        );
-        assert_eq!(result["variablesReference"], 0, "{expression}");
+        let expected =
+            json!({ "kind": "value", "type": ty, "value": value, "variablesReference": 0 });
+        if result != expected {
+            wrong.push(format!("{expression}: {result}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 
     // LLDB cuts off a long string, so the helper does it first.
     for (character, most) in [("a", 1_000), ("é", 170)] {
@@ -1131,10 +1151,12 @@ async fn evaluate_follows_the_rules_of_rust() {
         ("", "Type an expression"),
     ] {
         let result = script.evaluate(&pause, expression).await;
-        assert_eq!(result["kind"], "error", "{expression}: {result}");
-        let found = result["message"].as_str().unwrap();
-        assert!(found.contains(message), "{expression}: {found}");
+        let found = result["message"].as_str().unwrap_or_default();
+        if result["kind"] != "error" || !found.contains(message) {
+            wrong.push(format!("{expression}: {result}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     let long = script.evaluate(&pause, &"1+".repeat(3_000)).await;
     assert_eq!(long["kind"], "error");
     // Rust gives no dumps to expand.

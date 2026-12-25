@@ -141,7 +141,7 @@ impl Session {
             let queued = queued.map(<[_]>::to_vec);
             async move {
                 let reservation = supervisor
-                    .reserve_debug_session_with_breakpoints(id, Language::Python, &breakpoints)
+                    .reserve_debug_session_with_breakpoints(id, Language::Python, &breakpoints, &[])
                     .await?;
                 if let Some(queued) = queued {
                     supervisor.debug_set_breakpoints(id, &queued).await?;
@@ -184,6 +184,7 @@ impl Session {
                         reason,
                         frames,
                         all_frames,
+                        exception: _,
                     } => {
                         return Some(Pause {
                             thread_id,

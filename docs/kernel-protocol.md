@@ -526,6 +526,40 @@ With netcoredbg, a shared native binding can report a stop alongside the error.
 The host uses `hitBreakpointIds` when present and writes a one-line note when
 it resumes. Editing the condition or starting another run retries it.
 
+### Breaking on exceptions
+
+`debug_script` takes `exceptionFilters`, and
+`debug_set_exception_breakpoints({scriptId, filters})` replaces them while
+debugging, through the same startup queue as breakpoints. They are the adapter's
+own filter names: `user-unhandled` and `all` for C#, and `rust_panic` for Rust.
+The desktop offers none for Python yet.
+The host sends DAP `setExceptionBreakpoints` after `setBreakpoints` and before
+`configurationDone`, and only when the filters differ from the last ones sent. It
+refuses a filter the adapter hasn't advertised.
+
+The desktop sends `["all"]` alone when both C# choices are on: with both filters,
+dncdbg pauses twice on one uncaught exception.
+
+On a stop with reason `exception`, the host pauses at the topmost script frame
+without `stepOut`, which would let the exception go. With no script frame left it
+continues. It then asks for `exceptionInfo` and waits up to 20 seconds, since
+reading a message can run the script's code. Unlike a slow Evaluate, a slow answer
+is used and doesn't count as an aborted evaluation. dncdbg's `stopped` event has
+no text, so this is the only source there. `Paused` carries the answer as
+`exception: { id, description, details? }`: the type, the message, and up to five
+inner exceptions, one to a line. If the request fails, `description` is the text
+of the `stopped` event, and without any the field is left out.
+
+- `user-unhandled` never fires for an exception an async state machine catches
+  into its task, in both adapters. That includes all top-level code of a script
+  that uses `await`.
+- Both adapters refuse a step from an exception with `0x80004005`: always on .NET
+  11, and on .NET 10 if library code threw. The host explains this and keeps the
+  pause.
+- When the script ends, the host clears both kinds of breakpoint and resumes a
+  thread that had already stopped. The retained kernel has nobody to resume it, so
+  later edits aren't sent.
+
 ### Hover and Evaluate (M9.4)
 
 The desktop sends `debug_evaluate({scriptId, generation, frameId, expression,
@@ -1051,7 +1085,21 @@ app data directory.
 - **Generated code.** A step that ends in the generated start of `main`
   continues, and finishes the user's action if it returns to the same line.
 - **Signals.** The debugger pauses at the script line that led to a signal such
-  as SIGSEGV or SIGABRT. Panics don't pause; they are reported as with Run.
+  as SIGSEGV or SIGABRT, with reason `exception`.
+- **Panics.** The `rust_panic` filter
+  ([Breaking on exceptions](#breaking-on-exceptions)) pauses on every panic, caught
+  or not. CodeLLDB advertises it in a `capabilities` event after `launch`, and
+  reports a panic as a hit on the breakpoint whose ID `setExceptionBreakpoints`
+  returned. The host turns that into reason `exception` with the ID `Rust panic`.
+  Its message comes from the runtime's panic hook, which covers the main thread
+  only. For other threads the description refers to the output.
+  LLDB puts a breakpoint on a function past what it takes for the start. With
+  Windows debug information that is past the call in `rust_panic` that unwinds, so
+  no panic gets there. The host therefore sets `target.skip-prologue` to false
+  around `setExceptionBreakpoints`, through CodeLLDB's `_command` evaluate context.
+  It isn't left off: a line breakpoint on the start of a function would then pause
+  before its arguments can be read.
+  Without the filter, panics are reported as with Run.
 - **Stop.** LLDB puts its server and the script in process groups of their own.
   On Linux the host ends every descendant of the adapter, and on Windows the
   adapter runs in a job object that ends with everything in it. So nothing

@@ -108,6 +108,16 @@ export type DebugBreakpoint = {
   revision?: number;
 };
 
+/** What the debug adapters call the exceptions they can break on. */
+export type ExceptionFilter = "user-unhandled" | "all" | "rust_panic";
+
+export type DebugExceptionInfo = {
+  id: string;
+  description: string;
+  /** The exceptions behind this one, a line for each. */
+  details?: string;
+};
+
 export type EditorBreakpoint = DebugBreakpoint & { error?: string };
 
 export type DebugEvent =
@@ -121,6 +131,7 @@ export type DebugEvent =
       reason: string;
       frames?: DebugStackFrame[];
       allFrames?: DebugStackFrame[];
+      exception?: DebugExceptionInfo;
     }
   | { kind: "breakpointError"; breakpoint: DebugBreakpoint; message: string }
   | { kind: "continued"; threadId: number | null }

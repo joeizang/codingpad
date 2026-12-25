@@ -42,8 +42,13 @@ pub(crate) const VARIABLES_UNAVAILABLE: &str = "Variables are not available for 
 // A delayed request can reach a replacement session for the same script.
 static NEXT_PAUSE_GENERATION: AtomicU64 = AtomicU64::new(1);
 const MAX_JMC_AUTO_STEPS: u32 = 64;
+const MAX_EXCEPTION_CAUSES: usize = 5;
 const JMC_EXTERNAL_PAUSE_NOTE: &str = "Stepped over code outside your script";
 const CORDBG_E_BAD_THREAD_STATE: &str = "0x8013132d";
+const E_FAIL: &str = "0x80004005";
+const NO_STEP_FROM_EXCEPTION: &str =
+    "The debugger can't step from this exception. Continue instead, \
+     after setting a breakpoint where you want to pause next.";
 /// How long a resume keeps draining thread exits before reporting the failure.
 const THREAD_EXIT_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
@@ -207,6 +212,8 @@ pub(crate) enum StepAction {
 }
 
 /// Outcome of processing a DAP `stopped` event with Just My Code filtering.
+// One is made for each stop and taken apart at once, so its size is no matter.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum StoppedOutcome {
     /// Pause the UI at a frame inside the user's script (with an optional
     /// short diagnostic note for run output).
@@ -241,6 +248,59 @@ impl From<u32> for DebugBreakpoint {
     }
 }
 
+/// The exception a debug run is paused on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugExceptionInfo {
+    /// What was thrown, such as the exception's type.
+    pub id: String,
+    pub description: String,
+    /// The exceptions behind this one, a line for each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+impl DebugExceptionInfo {
+    /// Read a `stopped` event, which says little and sometimes nothing.
+    pub(crate) fn from_stopped(body: &Value) -> Option<Self> {
+        let text = |key: &str| body[key].as_str().filter(|text| !text.is_empty());
+        Some(Self {
+            id: "Exception".into(),
+            description: text("description").or_else(|| text("text"))?.into(),
+            details: None,
+        })
+    }
+
+    /// Read an `exceptionInfo` response.
+    fn from_response(body: &Value) -> Option<Self> {
+        let id = body["exceptionId"].as_str()?;
+        // CodeLLDB breaks on panics with a breakpoint, and describes only that.
+        if id == "Breakpoint" {
+            return None;
+        }
+        let details = &body["details"];
+        let message = details["message"].as_str().filter(|text| !text.is_empty());
+        let mut causes = Vec::new();
+        let mut inner = &details["innerException"];
+        while let Some(cause) = inner.get(0).filter(|_| causes.len() < MAX_EXCEPTION_CAUSES) {
+            let name = cause["fullTypeName"].as_str().unwrap_or("Exception");
+            let message = cause["message"].as_str().unwrap_or_default();
+            causes.push(format!("{name}: {message}"));
+            inner = &cause["innerException"];
+        }
+        Some(Self {
+            id: details["fullTypeName"]
+                .as_str()
+                .unwrap_or_else(|| id.strip_prefix("CLR/").unwrap_or(id))
+                .into(),
+            description: message
+                .or_else(|| body["description"].as_str())
+                .unwrap_or_default()
+                .into(),
+            details: (!causes.is_empty()).then(|| causes.join("\n")),
+        })
+    }
+}
+
 /// Events streamed from an active debug run to the desktop UI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -261,6 +321,9 @@ pub enum DebugEvent {
         /// Full call stack including external (.NET, package, kernel, helper) frames.
         #[serde(default, rename = "allFrames")]
         all_frames: Vec<DebugStackFrame>,
+        /// Set if `reason` is `exception` and the adapter could describe it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exception: Option<DebugExceptionInfo>,
     },
     /// A condition failed in the adapter and this breakpoint is disabled for this run.
     BreakpointError {
@@ -427,6 +490,9 @@ pub(crate) struct DapClient {
     thread_exit_drain: Option<&'static str>,
     line_map: Option<Arc<LineMap>>,
     native_code: bool,
+    /// The names of the exception filters that the adapter has.
+    exception_filters: Vec<String>,
+    supports_exception_info: bool,
     next_seq: AtomicU64,
     pending: PendingRequests,
     resumes: Arc<std::sync::Mutex<Resumes>>,
@@ -603,6 +669,8 @@ impl DapClient {
             thread_exit_drain: None,
             line_map: None,
             native_code: false,
+            exception_filters: Vec::new(),
+            supports_exception_info: false,
             next_seq: AtomicU64::new(1),
             pending,
             resumes,
@@ -711,6 +779,54 @@ impl DapClient {
             })),
         )
         .await
+    }
+
+    pub(crate) async fn set_exception_breakpoints(
+        &self,
+        filters: &[String],
+    ) -> Result<Value, String> {
+        if let Some(unknown) = filters
+            .iter()
+            .find(|filter| !self.exception_filters.contains(filter))
+        {
+            return Err(format!("The debugger can't break on '{unknown}'."));
+        }
+        let set = self.request(
+            "setExceptionBreakpoints",
+            Some(json!({ "filters": filters })),
+        );
+        if !self.native_code || filters.is_empty() {
+            return set.await;
+        }
+        // LLDB puts a breakpoint on a function past what it takes for the start.
+        // In Windows debug information for `rust_panic`, that is past the call
+        // that unwinds, where a panic never gets.
+        self.skip_function_starts(false).await?;
+        let response = set.await;
+        self.skip_function_starts(true).await?;
+        response
+    }
+
+    /// Where LLDB puts the breakpoints set from now on. A line breakpoint on the
+    /// start of a function has to skip it, for its arguments to be readable.
+    async fn skip_function_starts(&self, skip: bool) -> Result<(), String> {
+        let command = format!("settings set target.skip-prologue {skip}");
+        let arguments = json!({ "expression": command, "context": "_command" });
+        self.request("evaluate", Some(arguments)).await.map(drop)
+    }
+
+    /// Learn about exceptions from the adapter's capabilities. CodeLLDB sends
+    /// the filters for Rust in an event, once `launch` has named the language.
+    fn read_capabilities(&mut self, capabilities: &Value) {
+        if let Some(filters) = capabilities["exceptionBreakpointFilters"].as_array() {
+            self.exception_filters = filters
+                .iter()
+                .filter_map(|filter| filter["filter"].as_str().map(str::to_owned))
+                .collect();
+        }
+        if let Some(supported) = capabilities["supportsExceptionInfoRequest"].as_bool() {
+            self.supports_exception_info = supported;
+        }
     }
 
     /// The line of the adapter's source for an editor line, if it has one.
@@ -1078,6 +1194,59 @@ fn process_parents() -> Vec<(u32, u32)> {
 pub(crate) struct BreakpointState {
     inner: Mutex<BreakpointInner>,
     apply_lock: Mutex<()>,
+    exceptions: ExceptionBreakpoints,
+}
+
+/// Which exceptions to break on, by the adapter's filter names.
+#[derive(Default)]
+struct ExceptionBreakpoints {
+    latest: std::sync::Mutex<Vec<String>>,
+    /// Locked until the adapter has answered, so that a stop is only looked up
+    /// once the breakpoints that caused it are known.
+    applied: Mutex<AppliedExceptions>,
+}
+
+#[derive(Default)]
+struct AppliedExceptions {
+    filters: Vec<String>,
+    /// Every breakpoint the adapter has used for them.
+    ids: HashSet<i64>,
+    ended: bool,
+}
+
+impl ExceptionBreakpoints {
+    fn set(&self, filters: &[String]) {
+        *self.latest.lock().expect("exception filters") = filters.to_vec();
+    }
+
+    async fn apply(&self, client: &DapClient) -> Result<(), String> {
+        let mut applied = self.applied.lock().await;
+        let filters = self.latest.lock().expect("exception filters").clone();
+        if applied.ended || applied.filters == filters {
+            return Ok(());
+        }
+        let response = client.set_exception_breakpoints(&filters).await?;
+        applied.ids.extend(
+            response["breakpoints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|breakpoint| breakpoint["id"].as_i64()),
+        );
+        applied.filters = filters;
+        Ok(())
+    }
+
+    /// Break on nothing from now on, whatever is still queued.
+    async fn end(&self, client: &DapClient) -> Result<(), String> {
+        let mut applied = self.applied.lock().await;
+        applied.ended = true;
+        if !applied.filters.is_empty() {
+            client.set_exception_breakpoints(&[]).await?;
+            applied.filters.clear();
+        }
+        Ok(())
+    }
 }
 
 struct BreakpointInner {
@@ -1183,7 +1352,55 @@ impl BreakpointState {
                 line_map: None,
             }),
             apply_lock: Mutex::new(()),
+            exceptions: ExceptionBreakpoints::default(),
         }
+    }
+
+    pub(crate) fn with_exceptions(self, filters: &[String]) -> Self {
+        self.exceptions.set(filters);
+        self
+    }
+
+    /// `update` for the exceptions to break on.
+    pub(crate) async fn update_exceptions(&self, filters: &[String]) -> Result<(), String> {
+        self.exceptions.set(filters);
+        match self.session().await {
+            Some(session) => self.apply_exceptions(&session.client).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn apply_exceptions(&self, client: &DapClient) -> Result<(), String> {
+        // `set_exception_breakpoints` changes a setting of LLDB's meanwhile, which
+        // no line breakpoint may be set with.
+        let _apply = self.apply_lock.lock().await;
+        self.exceptions.apply(client).await
+    }
+
+    /// Whether the debuggee stopped at a breakpoint the adapter set in order to
+    /// break on exceptions. CodeLLDB reports panics as any other breakpoint.
+    pub(crate) async fn hit_exception(&self, stopped: &Value) -> bool {
+        let Some(hit) = stopped["hitBreakpointIds"]
+            .as_array()
+            .filter(|_| stopped["reason"] == "breakpoint")
+        else {
+            return false;
+        };
+        let applied = self.exceptions.applied.lock().await;
+        hit.iter()
+            .filter_map(Value::as_i64)
+            .any(|id| applied.ids.contains(&id))
+    }
+
+    /// Whether the user has asked to break on any exceptions.
+    pub(crate) async fn breaks_on_exceptions(&self) -> bool {
+        !self.exceptions.applied.lock().await.filters.is_empty()
+    }
+
+    /// Break on no exceptions from now on. The kernel of a finished run has
+    /// nobody to resume it.
+    pub(crate) async fn end_exceptions(&self, session: &DapSession) {
+        let _ = self.exceptions.end(&session.client).await;
     }
 
     /// Record the latest requested breakpoints and apply immediately if the
@@ -1240,7 +1457,8 @@ impl BreakpointState {
     /// Mark the session ready and flush edits made during configurationDone.
     pub(crate) async fn attach_session(&self, session: Arc<DapSession>) -> Result<(), String> {
         self.inner.lock().await.session = Some(Arc::clone(&session));
-        self.apply(&session.client, &session.source_path).await
+        self.apply(&session.client, &session.source_path).await?;
+        self.apply_exceptions(&session.client).await
     }
 
     pub(crate) async fn session(&self) -> Option<Arc<DapSession>> {
@@ -1613,6 +1831,7 @@ struct JmcState {
     /// origin script line and depth, finishes the user's requested action with
     /// one follow-up step.
     paused_in_external: bool,
+    paused_on_exception: bool,
 }
 
 impl JmcState {
@@ -1623,6 +1842,7 @@ impl JmcState {
         self.passed_generated_code = false;
         self.last_external_stop = None;
         self.paused_in_external = false;
+        self.paused_on_exception = false;
         if !keep_last_location {
             self.last_paused_location = None;
         }
@@ -1760,6 +1980,9 @@ pub(crate) struct DapSession {
     /// resume command waits for it: netcoredbg aborts a running evaluation when
     /// one arrives, and a second abort hangs the adapter.
     evaluation: Mutex<()>,
+    /// What the debuggee itself has said about the exception it is about to
+    /// stop on.
+    announced_exception: Mutex<Option<DebugExceptionInfo>>,
     /// Whether an evaluation in this session was aborted for taking too long.
     timed_out: AtomicBool,
     /// Whether the holder of `evaluation` is running code in the debuggee.
@@ -1781,7 +2004,8 @@ impl Drop for EvaluationGuard<'_> {
 
 impl DapSession {
     /// Spawn the adapter and complete the standard DAP startup handshake:
-    /// `initialize` -> `launch` -> wait for `initialized` -> `setBreakpoints` -> `configurationDone`.
+    /// `initialize` -> `launch` -> wait for `initialized` -> `setBreakpoints` ->
+    /// `setExceptionBreakpoints` if there are any -> `configurationDone`.
     pub(crate) async fn start(
         launch: DapAdapterLaunch,
         source_path: String,
@@ -1818,7 +2042,7 @@ impl DapSession {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handshake(
-        client: DapClient,
+        mut client: DapClient,
         mut events: mpsc::UnboundedReceiver<Value>,
         adapter_id: &str,
         launch_arguments: Value,
@@ -1835,9 +2059,12 @@ impl DapSession {
             }
             result = client.initialize(adapter_id) => result,
         };
-        if let Err(error) = init_result {
-            client.terminate().await;
-            return Err(format!("Could not initialize debug adapter: {error}"));
+        match init_result {
+            Ok(capabilities) => client.read_capabilities(&capabilities),
+            Err(error) => {
+                client.terminate().await;
+                return Err(format!("Could not initialize debug adapter: {error}"));
+            }
         }
 
         let mut launch_rx = match client.send_request("launch", Some(launch_arguments)).await {
@@ -1880,6 +2107,9 @@ impl DapSession {
                         return Err("Debug adapter exited before completing initialization".into());
                     };
                     let is_initialized = event.get("event").and_then(Value::as_str) == Some("initialized");
+                    if event["event"] == "capabilities" {
+                        client.read_capabilities(&event["body"]["capabilities"]);
+                    }
                     buffered_events.push(event);
                     if is_initialized {
                         break;
@@ -1899,6 +2129,7 @@ impl DapSession {
                 breakpoints
                     .apply(&client, &source_path)
                     .await?;
+                breakpoints.apply_exceptions(&client).await?;
                 client.configuration_done().await?;
                 if !launch_done {
                     match timeout(DAP_REQUEST_TIMEOUT, launch_rx).await {
@@ -1930,6 +2161,7 @@ impl DapSession {
                 pause_state: Mutex::new(PauseState::default()),
                 load_locals: Mutex::default(),
                 evaluation: Mutex::default(),
+                announced_exception: Mutex::default(),
                 timed_out: AtomicBool::new(false),
                 evaluating: AtomicBool::new(false),
                 broken: watch::channel(None).0,
@@ -1956,10 +2188,12 @@ impl DapSession {
         frame: &DebugStackFrame,
         script_frames: &[DebugStackFrame],
         paused_in_external: bool,
+        paused_on_exception: bool,
     ) -> u64 {
         let mut state = self.pause_state.lock().await;
         state.jmc.reset(false);
         state.jmc.paused_in_external = paused_in_external;
+        state.jmc.paused_on_exception = paused_on_exception;
         state.jmc.last_paused_location = Some(PausedLocation {
             line: frame.line,
             column: frame.column,
@@ -1998,8 +2232,10 @@ impl DapSession {
     ///   short run-output note instead of silently continuing.
     /// - If a step ends in code generated around the script's, step past it, and
     ///   then finish the user's action if that returns to the line it began on.
-    /// - In native code, a signal pauses at the topmost script frame at once, and
-    ///   a breakpoint's later locations on the line already paused at are skipped.
+    /// - An exception, or a signal in native code, pauses at the topmost script
+    ///   frame at once: stepping out would lose it.
+    /// - In native code, a breakpoint's later locations on the line already paused
+    ///   at are skipped.
     /// - If no script frame remains on the stack (e.g., stepped out of top
     ///   level or over the last line into kernel code), issue `continue` so the
     ///   run finishes normally without pausing outside the script.
@@ -2008,6 +2244,7 @@ impl DapSession {
         thread_id: i64,
         mut reason: String,
         condition_stop: Option<ConditionStop<'_>>,
+        exception: Option<DebugExceptionInfo>,
     ) -> StoppedOutcome {
         {
             let mut state = self.pause_state.lock().await;
@@ -2090,6 +2327,7 @@ impl DapSession {
                     reason,
                     frames: Vec::new(),
                     all_frames: Vec::new(),
+                    exception,
                 },
                 note,
             };
@@ -2102,7 +2340,7 @@ impl DapSession {
         {
             return StoppedOutcome::AutoResumed;
         }
-        let signalled = self.client.native_code && reason == "exception";
+        let threw = reason == "exception";
         if let Some(top) = all_frames.first().filter(|frame| frame.script) {
             if self.client.native_code
                 && self
@@ -2114,6 +2352,7 @@ impl DapSession {
             let follow_up_action = {
                 let mut state = self.pause_state.lock().await;
                 let returned_to_origin_line = !condition_stop
+                    && !threw
                     && state.jmc.auto_steps < MAX_JMC_AUTO_STEPS
                     && state.jmc.origin.as_ref().is_some_and(|origin| {
                         let returned = state.jmc.stepped_out_of_external
@@ -2147,8 +2386,9 @@ impl DapSession {
                     return StoppedOutcome::AutoResumed;
                 }
             }
+            let exception = self.exception_info(thread_id, &reason, exception).await;
             let generation = self
-                .record_pause_location(thread_id, top, &script_frames, false)
+                .record_pause_location(thread_id, top, &script_frames, false, threw)
                 .await;
             return StoppedOutcome::Paused {
                 event: DebugEvent::Paused {
@@ -2159,6 +2399,7 @@ impl DapSession {
                     reason,
                     frames: script_frames,
                     all_frames,
+                    exception,
                 },
                 note,
             };
@@ -2174,10 +2415,7 @@ impl DapSession {
             let can_step_out = {
                 let mut state = self.pause_state.lock().await;
                 let stuck = signature.is_some() && state.jmc.last_external_stop == signature;
-                if !condition_stop
-                    && !signalled
-                    && state.jmc.auto_steps < MAX_JMC_AUTO_STEPS
-                    && !stuck
+                if !condition_stop && !threw && state.jmc.auto_steps < MAX_JMC_AUTO_STEPS && !stuck
                 {
                     state.jmc.auto_steps += 1;
                     state.jmc.stepped_out_of_external = true;
@@ -2193,8 +2431,9 @@ impl DapSession {
                 state.invalidate();
                 return StoppedOutcome::AutoResumed;
             }
+            let exception = self.exception_info(thread_id, &reason, exception).await;
             let generation = self
-                .record_pause_location(thread_id, &top_script, &script_frames, true)
+                .record_pause_location(thread_id, &top_script, &script_frames, true, threw)
                 .await;
             return StoppedOutcome::Paused {
                 event: DebugEvent::Paused {
@@ -2205,9 +2444,10 @@ impl DapSession {
                     reason,
                     frames: script_frames,
                     all_frames,
+                    exception,
                 },
                 note: note.or_else(|| {
-                    (!condition_stop && !signalled).then(|| JMC_EXTERNAL_PAUSE_NOTE.into())
+                    (!condition_stop && !threw).then(|| JMC_EXTERNAL_PAUSE_NOTE.into())
                 }),
             };
         }
@@ -2221,6 +2461,51 @@ impl DapSession {
         }
         let _ = self.client.continue_execution(thread_id).await;
         StoppedOutcome::AutoResumed
+    }
+
+    pub(crate) async fn announce_exception(&self, exception: DebugExceptionInfo) {
+        *self.announced_exception.lock().await = Some(exception);
+    }
+
+    pub(crate) async fn take_announced_exception(&self) -> Option<DebugExceptionInfo> {
+        self.announced_exception.lock().await.take()
+    }
+
+    /// Describe the exception a thread has just stopped on. `known` is what is
+    /// known without asking the adapter.
+    async fn exception_info(
+        &self,
+        thread_id: i64,
+        reason: &str,
+        known: Option<DebugExceptionInfo>,
+    ) -> Option<DebugExceptionInfo> {
+        if reason != "exception" {
+            return None;
+        }
+        if !self.client.supports_exception_info {
+            return known;
+        }
+        // Reading the message can run code of the script's.
+        let Ok(_evaluation) = self.begin_evaluation().await else {
+            return known;
+        };
+        const COMMAND: &str = "exceptionInfo";
+        let Ok(response) = self
+            .client
+            .send_request(COMMAND, Some(json!({ "threadId": thread_id })))
+            .await
+        else {
+            return known;
+        };
+        // Not a `watched_request`: a slow answer is still a good one, and doesn't
+        // mean that an evaluation was aborted.
+        let wait = crate::csharp_debug_eval::TIMEOUT;
+        let (reply, _) = DapClient::wait_for_response(COMMAND, response, wait).await;
+        reply
+            .ok()
+            .as_ref()
+            .and_then(DebugExceptionInfo::from_response)
+            .or(known)
     }
 
     /// Keep stepping when a step ends in code generated around the script's, such
@@ -2381,9 +2666,16 @@ impl DapSession {
             self.send_step_action(action, target).await
         };
         if let Err(error) = result {
+            // .NET 11 refuses any step from an exception, and .NET 10 one from an
+            // exception that the script didn't throw itself.
+            let refused = prev_jmc.paused_on_exception && error.contains(E_FAIL);
             self.restore_pause_if_unchanged(generation, target, prev_jmc)
                 .await;
-            return Err(error);
+            return Err(if refused {
+                NO_STEP_FROM_EXCEPTION.into()
+            } else {
+                error
+            });
         }
         Ok(())
     }
@@ -3748,7 +4040,7 @@ mod tests {
         assert_eq!(thread_id, 42);
 
         let outcome = session
-            .handle_stopped(thread_id, "breakpoint".into(), None)
+            .handle_stopped(thread_id, "breakpoint".into(), None, None)
             .await;
         match outcome {
             StoppedOutcome::Paused {
@@ -4186,7 +4478,9 @@ mod tests {
 
         // 1. Initial breakpoint pause at line 3.
         assert!(matches!(
-            session.handle_stopped(7, "breakpoint".into(), None).await,
+            session
+                .handle_stopped(7, "breakpoint".into(), None, None)
+                .await,
             StoppedOutcome::Paused {
                 event: DebugEvent::Paused { line: Some(3), .. },
                 note: None,
@@ -4195,16 +4489,16 @@ mod tests {
         // 2. User issues Step Into -> lands in external frame -> JMC auto-issues stepOut.
         session.step(StepAction::Into, None).await.unwrap();
         assert!(matches!(
-            session.handle_stopped(7, "step".into(), None).await,
+            session.handle_stopped(7, "step".into(), None, None).await,
             StoppedOutcome::AutoResumed
         ));
         // 3. stepOut returns to line 3 -> JMC auto-issues stepIn to finish the line.
         assert!(matches!(
-            session.handle_stopped(7, "step".into(), None).await,
+            session.handle_stopped(7, "step".into(), None, None).await,
             StoppedOutcome::AutoResumed
         ));
         // 4. Follow-up stepIn lands on line 4 -> pauses for the user!
-        match session.handle_stopped(7, "step".into(), None).await {
+        match session.handle_stopped(7, "step".into(), None, None).await {
             StoppedOutcome::Paused {
                 event:
                     DebugEvent::Paused {
@@ -4260,6 +4554,7 @@ mod tests {
             }),
             load_locals: Mutex::default(),
             evaluation: Mutex::default(),
+            announced_exception: Mutex::default(),
             timed_out: AtomicBool::new(false),
             evaluating: AtomicBool::new(false),
             broken: watch::channel(None).0,
@@ -4462,17 +4757,17 @@ mod tests {
 
         // 1. Zero script frames -> immediately issues `continue`.
         assert!(matches!(
-            session.handle_stopped(9, "step".into(), None).await,
+            session.handle_stopped(9, "step".into(), None, None).await,
             StoppedOutcome::AutoResumed
         ));
         // 2. First external frame with script below -> issues `stepOut`.
         assert!(matches!(
-            session.handle_stopped(9, "step".into(), None).await,
+            session.handle_stopped(9, "step".into(), None, None).await,
             StoppedOutcome::AutoResumed
         ));
         // 3. Exact same external frame again (stuck) -> pauses at the topmost
         //    script frame with a short note instead of silently continuing.
-        match session.handle_stopped(9, "step".into(), None).await {
+        match session.handle_stopped(9, "step".into(), None, None).await {
             StoppedOutcome::Paused {
                 event:
                     DebugEvent::Paused {
@@ -4500,10 +4795,10 @@ mod tests {
         //    one follow-up `next` and pauses on script line 6.
         session.step(StepAction::Over, Some(9)).await.unwrap();
         assert!(matches!(
-            session.handle_stopped(9, "step".into(), None).await,
+            session.handle_stopped(9, "step".into(), None, None).await,
             StoppedOutcome::AutoResumed
         ));
-        match session.handle_stopped(9, "step".into(), None).await {
+        match session.handle_stopped(9, "step".into(), None, None).await {
             StoppedOutcome::Paused {
                 event: DebugEvent::Paused { line, frames, .. },
                 note,
@@ -4592,11 +4887,11 @@ mod tests {
 
         // First external stop auto-issues stepOut; second identical stop triggers fallback pause.
         assert!(matches!(
-            session.handle_stopped(9, "step".into(), None).await,
+            session.handle_stopped(9, "step".into(), None, None).await,
             StoppedOutcome::AutoResumed
         ));
         assert!(matches!(
-            session.handle_stopped(9, "step".into(), None).await,
+            session.handle_stopped(9, "step".into(), None, None).await,
             StoppedOutcome::Paused {
                 note: Some(note),
                 ..
@@ -4606,11 +4901,11 @@ mod tests {
         session.step(action, Some(9)).await.unwrap();
         for _ in 0..(total_stops - 3) {
             assert!(matches!(
-                session.handle_stopped(9, "step".into(), None).await,
+                session.handle_stopped(9, "step".into(), None, None).await,
                 StoppedOutcome::AutoResumed
             ));
         }
-        let final_outcome = session.handle_stopped(9, "step".into(), None).await;
+        let final_outcome = session.handle_stopped(9, "step".into(), None, None).await;
 
         drop(session);
         let all_commands = server_task.await.unwrap();
@@ -4819,7 +5114,10 @@ mod tests {
 
         let session = start_mock_session(client_read, client_write, "/work/script.cs").await;
 
-        match session.handle_stopped(12, "breakpoint".into(), None).await {
+        match session
+            .handle_stopped(12, "breakpoint".into(), None, None)
+            .await
+        {
             StoppedOutcome::Paused {
                 event:
                     DebugEvent::Paused {
@@ -4932,7 +5230,7 @@ mod tests {
         let session = start_mock_session(client_read, client_write, "/work/script.cs").await;
 
         // 1. stepOut fails while script frames remain -> pauses at topmost script frame (line 14).
-        match session.handle_stopped(5, "step".into(), None).await {
+        match session.handle_stopped(5, "step".into(), None, None).await {
             StoppedOutcome::Paused {
                 event:
                     DebugEvent::Paused {
@@ -4956,11 +5254,11 @@ mod tests {
         // 2. Hit MAX_JMC_AUTO_STEPS distinct external stops -> the next stop hits the cap and pauses.
         for _ in 0..MAX_JMC_AUTO_STEPS {
             assert!(matches!(
-                session.handle_stopped(5, "step".into(), None).await,
+                session.handle_stopped(5, "step".into(), None, None).await,
                 StoppedOutcome::AutoResumed
             ));
         }
-        match session.handle_stopped(5, "step".into(), None).await {
+        match session.handle_stopped(5, "step".into(), None, None).await {
             StoppedOutcome::Paused {
                 event:
                     DebugEvent::Paused {
@@ -5052,7 +5350,9 @@ mod tests {
 
         // Pause on thread 7: wrong thread_id is rejected.
         assert!(matches!(
-            session.handle_stopped(7, "breakpoint".into(), None).await,
+            session
+                .handle_stopped(7, "breakpoint".into(), None, None)
+                .await,
             StoppedOutcome::Paused { .. }
         ));
         assert_eq!(
@@ -5073,7 +5373,7 @@ mod tests {
 
         // Pause again, step once, then verify a second step before the next stop is rejected.
         assert!(matches!(
-            session.handle_stopped(7, "step".into(), None).await,
+            session.handle_stopped(7, "step".into(), None, None).await,
             StoppedOutcome::Paused { .. }
         ));
         session.step(StepAction::Over, Some(7)).await.unwrap();
@@ -5190,7 +5490,9 @@ mod tests {
 
         // 1. Step fails AFTER a concurrent `continued` event -> must NOT restore paused_thread.
         assert!(matches!(
-            session.handle_stopped(7, "breakpoint".into(), None).await,
+            session
+                .handle_stopped(7, "breakpoint".into(), None, None)
+                .await,
             StoppedOutcome::Paused { .. }
         ));
         let (step_result, _) = tokio::join!(session.step(StepAction::Over, Some(7)), async {
@@ -5206,7 +5508,9 @@ mod tests {
 
         // 2. Continue fails AFTER a concurrent `continued` event -> must NOT restore paused_thread.
         assert!(matches!(
-            session.handle_stopped(7, "breakpoint".into(), None).await,
+            session
+                .handle_stopped(7, "breakpoint".into(), None, None)
+                .await,
             StoppedOutcome::Paused { .. }
         ));
         let (cont_result, _) = tokio::join!(session.continue_execution(Some(7)), async {
@@ -5227,7 +5531,9 @@ mod tests {
 
         // 3. Control case: step fails with NO intervening event -> paused_thread IS restored.
         assert!(matches!(
-            session.handle_stopped(7, "breakpoint".into(), None).await,
+            session
+                .handle_stopped(7, "breakpoint".into(), None, None)
+                .await,
             StoppedOutcome::Paused { .. }
         ));
         assert_eq!(
@@ -5238,5 +5544,508 @@ mod tests {
 
         session.terminate().await;
         server_task.await.unwrap();
+    }
+
+    /// Every command an adapter was sent, with its arguments.
+    type Sent = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+    /// An adapter with exception filters, which arrive the way CodeLLDB sends
+    /// them. `answer` replies to what isn't one of the handshake's own commands.
+    async fn exception_session(
+        filters: &[&str],
+        answer: impl Fn(&str, &Value) -> Result<Value, &'static str> + Send + 'static,
+    ) -> (
+        Result<Arc<DapSession>, String>,
+        BreakpointState,
+        mpsc::UnboundedReceiver<Value>,
+        Sent,
+    ) {
+        exception_session_for(false, filters, answer).await
+    }
+
+    async fn exception_session_for(
+        native_code: bool,
+        filters: &[&str],
+        answer: impl Fn(&str, &Value) -> Result<Value, &'static str> + Send + 'static,
+    ) -> (
+        Result<Arc<DapSession>, String>,
+        BreakpointState,
+        mpsc::UnboundedReceiver<Value>,
+        Sent,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let sent = Sent::default();
+        let commands = Arc::clone(&sent);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            while let Ok(Some(request)) = read_dap_message(&mut reader).await {
+                let command = request["command"].as_str().unwrap().to_owned();
+                let arguments = request["arguments"].clone();
+                let result = match command.as_str() {
+                    "initialize" => Ok(json!({
+                        "supportsExceptionInfoRequest": true,
+                        "exceptionBreakpointFilters": [{ "filter": "cpp_throw" }],
+                    })),
+                    "launch" => {
+                        for event in [
+                            json!({"type": "event", "event": "capabilities", "body": {
+                                "capabilities": { "exceptionBreakpointFilters": [
+                                    { "filter": "all", "label": "All" },
+                                    { "filter": "user-unhandled", "label": "Uncaught" },
+                                    { "filter": "rust_panic", "label": "Rust: on panic" },
+                                ]},
+                            }}),
+                            json!({"type": "event", "event": "initialized"}),
+                        ] {
+                            write_dap_message(&mut server_write, &event).await.unwrap();
+                        }
+                        Ok(json!({}))
+                    }
+                    "setBreakpoints" | "configurationDone" => Ok(json!({})),
+                    "setExceptionBreakpoints" => Ok(json!({ "breakpoints": [{ "id": 31 }] })),
+                    _ => answer(&command, &arguments),
+                };
+                let mut response = json!({
+                    "type": "response", "request_seq": request["seq"], "command": command,
+                    "success": result.is_ok(),
+                });
+                match result {
+                    Ok(body) => response["body"] = body,
+                    Err(message) => response["message"] = message.into(),
+                }
+                commands.lock().unwrap().push((command, arguments));
+                write_dap_message(&mut server_write, &response)
+                    .await
+                    .unwrap();
+            }
+        });
+        let (mut client, events) = DapClient::from_streams(client_read, client_write, None);
+        client.native_code = native_code;
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let filters: Vec<String> = filters.iter().map(ToString::to_string).collect();
+        let breakpoints = BreakpointState::new(&[]).with_exceptions(&filters);
+        let (session, events) = match DapSession::handshake(
+            client,
+            events,
+            "mock",
+            json!({}),
+            "/work/script.cs".into(),
+            None,
+            &breakpoints,
+            &mut stop_rx,
+        )
+        .await
+        {
+            Ok((session, _, events)) => (Ok(Arc::new(session)), events),
+            Err(error) => (Err(error), mpsc::unbounded_channel().1),
+        };
+        (session, breakpoints, events, sent)
+    }
+
+    fn names(commands: &[(String, Value)]) -> Vec<&str> {
+        commands.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    fn sent_filters(commands: &[(String, Value)]) -> Vec<&Value> {
+        commands
+            .iter()
+            .filter(|(name, _)| name == "setExceptionBreakpoints")
+            .map(|(_, arguments)| &arguments["filters"])
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn exception_filters_are_set_before_configuration_done_and_on_each_change() {
+        let (session, breakpoints, _events, sent) =
+            exception_session(&["user-unhandled"], |_, _| Err("unexpected")).await;
+        let session = session.unwrap();
+        breakpoints
+            .attach_session(Arc::clone(&session))
+            .await
+            .unwrap();
+        assert!(breakpoints.breaks_on_exceptions().await);
+
+        let all = ["all".to_owned()];
+        breakpoints.update_exceptions(&all).await.unwrap();
+        // The same again has nothing to say.
+        breakpoints.update_exceptions(&all).await.unwrap();
+        assert_eq!(
+            breakpoints.update_exceptions(&["cpp_throw".into()]).await,
+            Err("The debugger can't break on 'cpp_throw'.".into())
+        );
+        breakpoints.update_exceptions(&[]).await.unwrap();
+        assert!(!breakpoints.breaks_on_exceptions().await);
+
+        let commands = sent.lock().unwrap();
+        assert_eq!(
+            names(&commands)[..5],
+            [
+                "initialize",
+                "launch",
+                "setBreakpoints",
+                "setExceptionBreakpoints",
+                "configurationDone"
+            ]
+        );
+        assert_eq!(
+            sent_filters(&commands),
+            [&json!(["user-unhandled"]), &json!(["all"]), &json!([])]
+        );
+    }
+
+    #[tokio::test]
+    async fn exception_filters_are_sent_only_if_chosen_and_known() {
+        let (session, _breakpoints, _events, sent) =
+            exception_session(&[], |_, _| Err("unexpected")).await;
+        session.unwrap();
+        assert!(sent_filters(&sent.lock().unwrap()).is_empty());
+
+        let (session, ..) = exception_session(&["swift_throw"], |_, _| Err("unexpected")).await;
+        let error = session.err().unwrap();
+        assert!(error.contains("can't break on 'swift_throw'"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn panic_breakpoints_go_to_the_very_start_of_the_function() {
+        let (session, breakpoints, _events, sent) =
+            exception_session_for(true, &["rust_panic"], |_, _| Ok(json!({}))).await;
+        breakpoints.attach_session(session.unwrap()).await.unwrap();
+        breakpoints.update_exceptions(&[]).await.unwrap();
+        breakpoints
+            .update_exceptions(&["rust_panic".into()])
+            .await
+            .unwrap();
+
+        let commands = sent.lock().unwrap();
+        let commands: Vec<_> = commands
+            .iter()
+            .map(|(name, arguments)| match name.as_str() {
+                "evaluate" => arguments["expression"].as_str().unwrap(),
+                name => name,
+            })
+            .collect();
+        let entry = "settings set target.skip-prologue false";
+        let normal = "settings set target.skip-prologue true";
+        let set = "setExceptionBreakpoints";
+        assert_eq!(
+            commands[2..],
+            [
+                "setBreakpoints",
+                entry,
+                set,
+                normal,
+                "configurationDone",
+                // Turned off, and on again.
+                set,
+                entry,
+                set,
+                normal,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_panic_breakpoint_leaves_line_breakpoints_as_they_were() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let (mut client, _events) = DapClient::from_streams(client_read, client_write, None);
+        client.native_code = true;
+        client.exception_filters = vec!["rust_panic".into()];
+        let adapter = async {
+            let mut reader = BufReader::new(server_read);
+            let mut last = Value::Null;
+            for _ in 0..3 {
+                last = read_dap_message(&mut reader).await.unwrap().unwrap();
+                let response = json!({
+                    "type": "response", "request_seq": last["seq"], "command": last["command"],
+                    "success": last["command"] == "evaluate", "message": "refused",
+                });
+                write_dap_message(&mut server_write, &response)
+                    .await
+                    .unwrap();
+            }
+            last
+        };
+        let filters = ["rust_panic".to_owned()];
+        let (result, last) = tokio::join!(client.set_exception_breakpoints(&filters), adapter);
+        assert!(result.unwrap_err().contains("refused"));
+        assert_eq!(
+            last["arguments"]["expression"],
+            "settings set target.skip-prologue true"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_breaks_on_no_exceptions_from_then_on() {
+        let (session, breakpoints, _events, sent) =
+            exception_session(&["all"], |_, _| Err("unexpected")).await;
+        let session = session.unwrap();
+        breakpoints
+            .attach_session(Arc::clone(&session))
+            .await
+            .unwrap();
+        breakpoints.end_exceptions(&session).await;
+        // An edit in the editor no longer reaches the retained kernel.
+        breakpoints
+            .update_exceptions(&["user-unhandled".into()])
+            .await
+            .unwrap();
+
+        let commands = sent.lock().unwrap();
+        assert_eq!(sent_filters(&commands), [&json!(["all"]), &json!([])]);
+    }
+
+    #[tokio::test]
+    async fn an_exception_breakpoint_is_known_by_its_id() {
+        let (session, breakpoints, _events, _sent) =
+            exception_session(&["all"], |_, _| Err("unexpected")).await;
+        session.unwrap();
+        let hit = |reason: &str, ids: Value| json!({ "reason": reason, "hitBreakpointIds": ids });
+        assert!(
+            breakpoints
+                .hit_exception(&hit("breakpoint", json!([4, 31])))
+                .await
+        );
+        assert!(
+            !breakpoints
+                .hit_exception(&hit("breakpoint", json!([4])))
+                .await
+        );
+        assert!(!breakpoints.hit_exception(&hit("step", json!([31]))).await);
+        assert!(
+            !breakpoints
+                .hit_exception(&json!({ "reason": "breakpoint" }))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn only_native_code_has_breakpoints_that_are_panics() {
+        for native_code in [false, true] {
+            let (session, breakpoints, _events, _sent) =
+                exception_session_for(native_code, &["all"], |command, _| match command {
+                    "stackTrace" => Ok(json!({ "stackFrames": [{
+                        "id": 1, "name": "main", "line": 5, "source": { "path": "/work/script.cs" },
+                    }]})),
+                    "evaluate" => Ok(json!({})),
+                    _ => Err("no information"),
+                })
+                .await;
+            let session = session.unwrap();
+            let stopped = json!({ "event": "stopped", "body": {
+                "reason": "breakpoint", "threadId": 7, "hitBreakpointIds": [31],
+            }});
+            let (_stop, mut stop) = watch::channel(false);
+            let mut pauses = Vec::new();
+            crate::handle_dap_event(
+                &session,
+                stopped,
+                &breakpoints,
+                &mut None,
+                &mut |event| {
+                    if let DebugEvent::Paused {
+                        reason, exception, ..
+                    } = event
+                    {
+                        pauses.push((reason, exception.map(|exception| exception.id)));
+                    }
+                },
+                &mut stop,
+            )
+            .await;
+            let expected = if native_code {
+                ("exception".to_owned(), Some("Rust panic".to_owned()))
+            } else {
+                ("breakpoint".to_owned(), None)
+            };
+            assert_eq!(pauses, [expected]);
+        }
+    }
+
+    fn library_above_script() -> Value {
+        json!({ "stackFrames": [
+            { "id": 1, "name": "Number.Throw", "line": 0 },
+            { "id": 2, "name": "Script.Main", "line": 5, "source": { "path": "/work/script.cs" } },
+        ]})
+    }
+
+    #[tokio::test]
+    async fn an_exception_in_a_library_pauses_at_the_script_without_stepping_out() {
+        let (session, _breakpoints, _events, sent) =
+            exception_session(&["all"], |command, _| match command {
+                "stackTrace" => Ok(library_above_script()),
+                "exceptionInfo" => Ok(json!({
+                    "exceptionId": "CLR/System.FormatException",
+                    "details": { "message": "Not a number" },
+                })),
+                "stepOut" => Err("Failed command 'stepOut' : 0x80004005"),
+                _ => Err("unexpected"),
+            })
+            .await;
+        let session = session.unwrap();
+        let StoppedOutcome::Paused {
+            event:
+                DebugEvent::Paused {
+                    line,
+                    reason,
+                    exception,
+                    all_frames,
+                    ..
+                },
+            note,
+        } = session
+            .handle_stopped(7, "exception".into(), None, None)
+            .await
+        else {
+            panic!("expected a pause");
+        };
+        assert_eq!((line, reason.as_str(), note), (Some(5), "exception", None));
+        assert_eq!(all_frames.len(), 2);
+        let exception = exception.unwrap();
+        assert_eq!(exception.id, "System.FormatException");
+        assert_eq!(exception.description, "Not a number");
+
+        // A refused step says what to do instead, and can be followed by another.
+        for _ in 0..2 {
+            assert_eq!(
+                session.step(StepAction::Over, Some(7)).await,
+                Err(NO_STEP_FROM_EXCEPTION.into())
+            );
+        }
+        assert_eq!(
+            names(&sent.lock().unwrap())[5..],
+            ["stackTrace", "exceptionInfo", "stepOut", "stepOut"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exception_outside_the_script_goes_on() {
+        let (session, _breakpoints, _events, sent) =
+            exception_session(&["all"], |command, _| match command {
+                "stackTrace" => Ok(json!({ "stackFrames": [{ "id": 1, "name": "Host.Run" }] })),
+                "continue" => Ok(json!({})),
+                _ => Err("unexpected"),
+            })
+            .await;
+        let session = session.unwrap();
+        assert!(matches!(
+            session
+                .handle_stopped(7, "exception".into(), None, None)
+                .await,
+            StoppedOutcome::AutoResumed
+        ));
+        assert_eq!(
+            names(&sent.lock().unwrap())[5..],
+            ["stackTrace", "continue"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exception_the_adapter_cannot_describe_keeps_what_the_stop_said() {
+        let (session, _breakpoints, _events, _sent) =
+            exception_session(&["all"], |command, _| match command {
+                "stackTrace" => Ok(library_above_script()),
+                _ => Err("no information"),
+            })
+            .await;
+        let known = DebugExceptionInfo::from_stopped(&json!({ "text": "It broke" }));
+        assert_eq!(known.as_ref().unwrap().description, "It broke");
+        let outcome = session
+            .unwrap()
+            .handle_stopped(7, "exception".into(), None, known.clone())
+            .await;
+        let StoppedOutcome::Paused {
+            event: DebugEvent::Paused { exception, .. },
+            ..
+        } = outcome
+        else {
+            panic!("expected a pause");
+        };
+        assert_eq!(exception, known);
+    }
+
+    #[tokio::test]
+    async fn a_slow_description_of_an_exception_is_not_an_aborted_evaluation() {
+        let (session, _breakpoints, _events, _sent) =
+            exception_session(&["all"], |command, _| match command {
+                "stackTrace" => Ok(library_above_script()),
+                "exceptionInfo" => Ok(json!({
+                    "exceptionId": "CLR/System.FormatException", "description": "Not a number",
+                })),
+                _ => Err("unexpected"),
+            })
+            .await;
+        // What C# does with a reply it takes for an aborted evaluation's.
+        let mut session = session.unwrap();
+        Arc::get_mut(&mut session).unwrap().watch_reply = Some(|session, _, _, _| {
+            session.record_timeout();
+            Err("aborted".into())
+        });
+        let outcome = session
+            .handle_stopped(7, "exception".into(), None, None)
+            .await;
+        let StoppedOutcome::Paused {
+            event: DebugEvent::Paused { exception, .. },
+            ..
+        } = outcome
+        else {
+            panic!("expected a pause");
+        };
+        assert_eq!(exception.unwrap().description, "Not a number");
+        assert!(!session.timed_out.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reads_what_adapters_say_about_an_exception() {
+        // dncdbg, with inner exceptions.
+        let mut inner = json!({ "fullTypeName": "System.IO.IOException", "message": "disk 9" });
+        for depth in (0..9).rev() {
+            inner = json!({
+                "fullTypeName": "System.Exception",
+                "message": format!("cause {depth}"),
+                "innerException": [inner],
+            });
+        }
+        let info = DebugExceptionInfo::from_response(&json!({
+            "exceptionId": "CLR/System.InvalidOperationException",
+            "description": "a longer text",
+            "details": {
+                "fullTypeName": "System.InvalidOperationException",
+                "message": "No order",
+                "innerException": [inner],
+            },
+        }))
+        .unwrap();
+        assert_eq!(info.id, "System.InvalidOperationException");
+        assert_eq!(info.description, "No order");
+        let details = info.details.unwrap();
+        assert_eq!(details.lines().count(), MAX_EXCEPTION_CAUSES);
+        assert!(details.starts_with("System.Exception: cause 0\n"));
+
+        // CodeLLDB, for a signal and for a panic.
+        let signal = DebugExceptionInfo::from_response(
+            &json!({ "exceptionId": "Signal", "description": "signal SIGABRT" }),
+        );
+        assert_eq!(
+            signal,
+            Some(DebugExceptionInfo {
+                id: "Signal".into(),
+                description: "signal SIGABRT".into(),
+                details: None,
+            })
+        );
+        assert_eq!(
+            DebugExceptionInfo::from_response(
+                &json!({ "exceptionId": "Breakpoint", "description": "breakpoint 1.1" })
+            ),
+            None
+        );
+        assert_eq!(
+            DebugExceptionInfo::from_stopped(&json!({ "text": "" })),
+            None
+        );
     }
 }

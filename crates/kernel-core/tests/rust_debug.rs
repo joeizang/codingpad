@@ -4,13 +4,15 @@ use codingpad_kernel_core::{
     databases::{Connection, ConnectionStore, DatabaseKind, TlsMode},
     resolve_rust_debug_adapter,
     secrets::{SecretStore, Vault},
-    DebugBreakpoint, DebugEvent, DebugStackFrame, Language, RunResult, Supervisor,
+    DebugBreakpoint, DebugEvent, DebugExceptionInfo, DebugStackFrame, Language, RunResult,
+    Supervisor,
 };
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::{process::Command, sync::mpsc, task::JoinHandle, time::timeout};
 
 const SCRIPT_ID: &str = "rust-debug";
+const RUST_PANIC: &str = "rust_panic";
 /// Enough for a first build of the runtime crate on a busy machine.
 const WAIT: Duration = Duration::from_secs(120);
 /// Windows debug information doesn't give the types of a map's entries, so there
@@ -40,6 +42,7 @@ struct Pause {
     reason: String,
     frames: Vec<DebugStackFrame>,
     all_frames: Vec<DebugStackFrame>,
+    exception: Option<DebugExceptionInfo>,
 }
 
 impl Pause {
@@ -71,19 +74,40 @@ impl Debugged {
         path: Option<&str>,
         breakpoints: &[u32],
     ) -> Self {
+        let breakpoints: Vec<_> = breakpoints.iter().copied().map(Into::into).collect();
+        Self::start_with(supervisor, source, path, breakpoints, Vec::new())
+    }
+
+    fn start_breaking_on_panics(supervisor: &Arc<Supervisor>, source: &str) -> Self {
+        let panics = vec![RUST_PANIC.to_owned()];
+        Self::start_with(supervisor, source, None, Vec::new(), panics)
+    }
+
+    fn start_with(
+        supervisor: &Arc<Supervisor>,
+        source: &str,
+        path: Option<&str>,
+        breakpoints: Vec<DebugBreakpoint>,
+        exceptions: Vec<String>,
+    ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let supervisor = Arc::clone(supervisor);
         let source = source.to_owned();
         let path = path.map(str::to_owned);
-        let breakpoints = breakpoints.to_vec();
         let host = Arc::clone(&supervisor);
         let run = tokio::spawn(async move {
-            host.debug_language_at_with_data(
-                SCRIPT_ID,
+            let reservation = host
+                .reserve_debug_session_with_breakpoints(
+                    SCRIPT_ID,
+                    Language::Rust,
+                    &breakpoints,
+                    &exceptions,
+                )
+                .await?;
+            host.debug_reserved_language_at_with_data(
+                reservation,
                 &source,
-                Language::Rust,
                 path.as_deref(),
-                &breakpoints,
                 None,
                 move |event| {
                     let _ = tx.send(event);
@@ -123,6 +147,7 @@ impl Debugged {
                 reason,
                 frames,
                 all_frames,
+                exception,
                 ..
             } => Some(Pause {
                 generation: *generation,
@@ -130,6 +155,7 @@ impl Debugged {
                 reason: reason.clone(),
                 frames: frames.clone(),
                 all_frames: all_frames.clone(),
+                exception: exception.clone(),
             }),
             _ => None,
         })
@@ -1632,6 +1658,9 @@ async fn a_signal_pauses_at_the_script_line_that_caused_it() {
     let mut script = Debugged::start(&supervisor, source, &[]);
     let pause = script.pause().await;
     assert_eq!(pause.stack(), [("<top-level>", 2)]);
+    let exception = pause.exception.unwrap();
+    assert_eq!(exception.id, "Signal");
+    assert!(exception.description.contains("SIGABRT"), "{exception:?}");
     assert!(!pause.all_frames[0].script);
     assert_eq!(script.output("stdout"), "before\n");
     assert!(
@@ -1641,6 +1670,166 @@ async fn a_signal_pauses_at_the_script_line_that_caused_it() {
     );
     script.resume().await;
     assert!(!script.finish().await.unwrap().ok);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn panics_pause_at_the_script_line_that_panicked() {
+    if skip_without_debug_adapter("panics_pause_at_the_script_line_that_panicked") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "fn pick(items: &[i32], n: usize) -> i32 {\n", // 1
+        "    items[n]\n",                              // 2 <- panics
+        "}\n",                                         // 3
+        "let items = vec![1, 2];\n",                   // 4
+        "let caught = std::panic::catch_unwind(|| pick(&[1], 5));\n", // 5
+        "println!(\"caught {}\", caught.is_err());\n", // 6
+        "println!(\"{}\", pick(&items, 7));\n",        // 7
+    );
+    let mut script = Debugged::start_breaking_on_panics(&supervisor, source);
+    for (index, line, output) in [(5, 5, ""), (7, 7, "caught true\n")] {
+        let pause = script.pause().await;
+        assert_eq!(pause.reason, "exception");
+        assert_eq!(pause.line, Some(2));
+        assert_eq!(pause.frames[0].name, "pick");
+        assert_eq!(pause.frames.last().unwrap().name, "<top-level>");
+        assert_eq!(pause.frames.last().unwrap().line, Some(line));
+        assert!(!pause.all_frames[0].script);
+        let exception = pause.exception.as_ref().unwrap();
+        assert_eq!(exception.id, "Rust panic");
+        assert!(
+            exception
+                .description
+                .contains(&format!("the index is {index}")),
+            "{exception:?}"
+        );
+        assert_eq!(script.output("stdout"), output);
+        assert!(!script.output("stderr").contains("The script received"));
+        // The paused frame can be looked into.
+        assert_eq!(
+            script.evaluate(&pause, "n").await["value"],
+            index.to_string()
+        );
+        script.resume().await;
+    }
+    // The run then reports the panic as it does without the debugger.
+    assert!(!script.finish().await.unwrap().ok);
+    let error = script.dumps()[0].clone();
+    assert_eq!(error["type"], "Rust panic", "{:#?}", script.events);
+    assert_eq!(error["traceback"][0]["line"], 2);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn panic_breaks_can_be_changed_while_paused() {
+    if skip_without_debug_adapter("panic_breaks_can_be_changed_while_paused") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "let attempt = |n: i32| std::panic::catch_unwind(move || panic!(\"number {n}\"));\n",
+        "let _ = attempt(1);\n",
+        "println!(\"between\");\n", // 3 <- breakpoint
+        "let _ = attempt(2);\n",
+        "let _ = attempt(3);\n",
+        "let _ = std::thread::spawn(|| { panic!(\"elsewhere\") }).join();\n",
+        "println!(\"end\");\n", // 7 <- breakpoint
+        "let _ = attempt(4);\n",
+    );
+    let mut script = Debugged::start(&supervisor, source, &[3, 7]);
+    assert_eq!(script.pause().await.line, Some(3));
+    let choose = |filters: Vec<String>| {
+        let supervisor = Arc::clone(&supervisor);
+        async move {
+            supervisor
+                .debug_set_exception_breakpoints(SCRIPT_ID, &filters)
+                .await
+        }
+    };
+    choose(vec![RUST_PANIC.into()]).await.unwrap();
+    for number in [2, 3] {
+        script.resume().await;
+        let exception = script.pause().await.exception.unwrap();
+        assert_eq!(exception.description, format!("number {number}"));
+    }
+    // The hook that knows the message only covers the main thread.
+    script.resume().await;
+    let pause = script.pause().await;
+    assert_eq!(pause.line, Some(6));
+    let exception = pause.exception.unwrap();
+    assert_eq!(exception.id, "Rust panic");
+    assert!(!exception.description.contains("number"), "{exception:?}");
+    assert!(script.output("stderr").contains("elsewhere"));
+
+    script.resume().await;
+    let pause = script.pause().await;
+    assert_eq!((pause.line, pause.reason.as_str()), (Some(7), "breakpoint"));
+    assert_eq!(pause.exception, None);
+    let unknown = choose(vec!["all".into()]).await.unwrap_err();
+    assert_eq!(unknown, "The debugger can't break on 'all'.");
+    choose(Vec::new()).await.unwrap();
+    script.resume().await;
+    assert!(script.finish().await.unwrap().ok);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn panics_pause_whatever_hook_the_script_has() {
+    if skip_without_debug_adapter("panics_pause_whatever_hook_the_script_has") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "fn twice(n: i32) -> i32 {\n",
+        "    n * 2\n", // 2 <- breakpoint, once paused
+        "}\n",
+        "let _ = std::panic::catch_unwind(|| std::panic::resume_unwind(Box::new(1)));\n", // 4
+        "std::panic::set_hook(Box::new(|_| ()));\n",
+        "let _ = std::panic::catch_unwind(|| panic!(\"quiet\"));\n", // 6
+        "println!(\"{}\", twice(21));\n",
+    );
+    let mut script = Debugged::start_breaking_on_panics(&supervisor, source);
+    let pause = script.pause().await;
+    assert_eq!(
+        (pause.line, pause.reason.as_str()),
+        (Some(4), "exception"),
+        "no hook is called"
+    );
+    // Breaking on panics must restore `target.skip-prologue` to `true` after
+    // setting the panic breakpoint.
+    let skip_prologue = supervisor
+        .debug_dap_request(
+            SCRIPT_ID,
+            "evaluate",
+            Some(json!({ "expression": "settings show target.skip-prologue", "context": "_command" })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        skip_prologue["result"]
+            .as_str()
+            .is_some_and(|text| text.contains("true")),
+        "expected target.skip-prologue to be restored to true, got {skip_prologue}"
+    );
+    supervisor
+        .debug_set_breakpoints(SCRIPT_ID, &[DebugBreakpoint::from(2)])
+        .await
+        .unwrap();
+    script.resume().await;
+    let pause = script.pause().await;
+    assert_eq!((pause.line, pause.reason.as_str()), (Some(6), "exception"));
+    assert_eq!(pause.exception.unwrap().id, "Rust panic");
+
+    script.resume().await;
+    let pause = script.pause().await;
+    assert_eq!(pause.reason, "breakpoint");
+    assert_eq!(pause.frames[0].name, "twice");
+    let evaluated = script.evaluate(&pause, "n").await;
+    assert_eq!(evaluated["value"], "21", "got {evaluated}");
+    script.resume().await;
+    assert!(script.finish().await.unwrap().ok);
     supervisor.shutdown().await;
 }
 

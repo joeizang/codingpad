@@ -76,7 +76,11 @@ can pin other folders to keep frequently used scripts on hand.
    use **Continue** (**F5**), **Step over** (**F10**), **Step into** (**F11**),
    or **Step out** (**Shift+F11**). Stepping stays in your script. Click
    **External** in the **Call stack** to see library and kernel frames.
-3. Expand values in **Variables** and use **Show more** to page through large
+3. To pause where an exception is thrown in C#, open **Exceptions** and choose
+   **Uncaught exceptions** or **All exceptions**. While debugging, the choices
+   are at the bottom of the side panel. In a script that uses `await`, choose
+   **All exceptions**.
+4. Expand values in **Variables** and use **Show more** to page through large
    collections. Hover over a variable to look up its value. Use **Evaluate** to
    run an expression in the selected script frame. **Results** labels output
    written by the expression **Evaluate:**.
@@ -85,7 +89,7 @@ can pin other folders to keep frequently used scripts on hand.
 values. Debugging is available in the desktop app only. The Linux and Windows
 installers bundle the debug adapters: debugpy for Python and dncdbg for C#.
 Python debugging is new in 0.5, and TypeScript debugging is planned for 0.7.
-Breaking on exceptions and a watch list are planned for later.
+A watch list is planned for later.
 See the reference for [Python](TECHNICAL_REFERENCE.md#python-debugging-m10) and
 [C#](TECHNICAL_REFERENCE.md#c-debugging-m9) for Evaluate limits and adapter setup.
 
@@ -98,6 +102,8 @@ hover and **Evaluate** work as they do for Python and C#, with these differences
   `i == 50`, `items[3].name`, `scores["ada"]` or `names.len() > 2`. They never
   run your code, so calls to your own functions, macros and assignments are
   refused.
+- **Exceptions** offers **Panics**, which pauses where the script panics, even if
+  the panic is caught.
 - On Windows, a map can't be searched by key, and `BTreeMap` entries may be
   missing from **Variables**.
 

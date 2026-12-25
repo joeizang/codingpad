@@ -29,7 +29,7 @@ pub mod updates;
 mod windows_job;
 
 pub use csharp::{resolve_csharp_debug_adapter, CsharpDebugAdapter};
-pub use dap::{DebugBreakpoint, DebugEvent, DebugStackFrame};
+pub use dap::{DebugBreakpoint, DebugEvent, DebugExceptionInfo, DebugStackFrame};
 pub use python::resolve_python_debug_adapter;
 pub use rust::resolve_rust_debug_adapter;
 
@@ -319,8 +319,25 @@ async fn handle_dap_event(
                 hit_ids: body.get("hitBreakpointIds"),
             });
             if let Some(thread_id) = thread_id {
+                // Only CodeLLDB reports what it breaks on as a breakpoint.
+                let panicked = session.debugs_native_code()
+                    && tokio::select! {
+                        biased;
+                        _ = stop.changed() => return true,
+                        hit = breakpoints.hit_exception(&body) => hit,
+                    };
+                let exception = if panicked {
+                    let announced = session.take_announced_exception().await;
+                    Some(announced.unwrap_or_else(rust::unannounced_panic))
+                } else if body["reason"] == "exception" {
+                    DebugExceptionInfo::from_stopped(&body)
+                } else {
+                    None
+                };
                 let reason = if checked.interrupted_step {
                     "breakpointConditionError"
+                } else if panicked {
+                    "exception"
                 } else {
                     body["reason"].as_str().unwrap_or("pause")
                 }
@@ -328,7 +345,7 @@ async fn handle_dap_event(
                 let outcome = tokio::select! {
                     biased;
                     _ = stop.changed() => return true,
-                    outcome = session.handle_stopped(thread_id, reason, condition_stop) => outcome,
+                    outcome = session.handle_stopped(thread_id, reason, condition_stop, exception) => outcome,
                 };
                 let (note, paused) = match outcome {
                     dap::StoppedOutcome::Paused { event, note } => (note, Some(event)),
@@ -561,12 +578,18 @@ struct ActiveDebug {
 }
 
 impl ActiveDebug {
-    fn new(language: Language, initial_breakpoints: &[DebugBreakpoint]) -> Self {
+    fn new(
+        language: Language,
+        initial_breakpoints: &[DebugBreakpoint],
+        exception_filters: &[String],
+    ) -> Self {
         Self {
             language,
             stop: watch::channel(false).0,
             done: Arc::new(Mutex::new(())),
-            breakpoints: Arc::new(dap::BreakpointState::new(initial_breakpoints)),
+            breakpoints: Arc::new(
+                dap::BreakpointState::new(initial_breakpoints).with_exceptions(exception_filters),
+            ),
         }
     }
 }
@@ -1421,15 +1444,18 @@ impl Supervisor {
             .copied()
             .map(DebugBreakpoint::from)
             .collect();
-        self.reserve_debug_session_with_breakpoints(script_id, language, &breakpoints)
+        self.reserve_debug_session_with_breakpoints(script_id, language, &breakpoints, &[])
             .await
     }
 
+    /// `reserve_debug_session` with conditions, and the exceptions to break on
+    /// (see `debug_set_exception_breakpoints`).
     pub async fn reserve_debug_session_with_breakpoints(
         &self,
         script_id: &str,
         language: Language,
         breakpoints: &[DebugBreakpoint],
+        exception_filters: &[String],
     ) -> Result<DebugReservation, String> {
         if script_id.is_empty() {
             return Err("A script id is required".into());
@@ -1456,7 +1482,7 @@ impl Supervisor {
             }
         };
 
-        let active = Arc::new(ActiveDebug::new(language, breakpoints));
+        let active = Arc::new(ActiveDebug::new(language, breakpoints, exception_filters));
         let done = Arc::clone(&active.done).lock_owned().await;
         {
             let mut sessions = self.lock_debug_sessions();
@@ -1986,6 +2012,7 @@ impl Supervisor {
                 });
             }
         } else {
+            active.breakpoints.end_exceptions(&session).await;
             session.release(dap_events).await;
             guard.debug_kernel = Some(DebugKernel {
                 transport: Some(DebugTransport {
@@ -2053,6 +2080,21 @@ impl Supervisor {
             return Ok(());
         };
         active.breakpoints.update(breakpoints).await
+    }
+
+    /// Choose which exceptions pause an active debug session, by the names its
+    /// adapter gives them: `user-unhandled` and `all` for C#, `rust_panic` for
+    /// Rust. Like line breakpoints, they are queued while starting.
+    pub async fn debug_set_exception_breakpoints(
+        &self,
+        script_id: &str,
+        filters: &[String],
+    ) -> Result<(), String> {
+        let active = self.lock_debug_sessions().get(script_id).cloned();
+        let Some(active) = active else {
+            return Ok(());
+        };
+        active.breakpoints.update_exceptions(filters).await
     }
 
     /// Read the scopes of a script frame in the current pause.

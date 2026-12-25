@@ -42,6 +42,7 @@ import CodeEditor, { type EditorHandle } from "./CodeEditor";
 import { ConnectionsDialog, type Connection } from "./ConnectionsDialog";
 import { CrashScreen } from "./CrashScreen";
 import { DebugSidePanel, frameInspection } from "./DebugSidePanel";
+import { ExceptionsMenu, breaksOnExceptions, exceptionFilters } from "./ExceptionBreaks";
 import { usePendingCrash } from "./crash";
 import {
   DumpTree,
@@ -56,8 +57,10 @@ import {
   putBreakpoint,
   type CompileDiagnostic,
   type DebugEvent,
+  type DebugExceptionInfo,
   type DebugStackFrame,
   type EditorBreakpoint,
+  type ExceptionFilter,
   type DumpNode,
   type KernelEvent,
   type Output,
@@ -162,10 +165,13 @@ type Script = {
   compilation?: { source: string; diagnostics: CompileDiagnostic[] };
   /** Breakpoints and conditions live only while the tab is open (D79). */
   breakpoints: EditorBreakpoint[];
+  /** The exceptions that pause the debugger, which live as long (D79). */
+  exceptionBreaks?: ExceptionFilter[];
   debug?: {
     state: "starting" | "running" | "paused";
     pausedLine: number | null;
     pauseReason?: string;
+    exception?: DebugExceptionInfo;
     threadId: number | null;
     continuing?: boolean;
     pauseSeq: number;
@@ -767,20 +773,44 @@ export default function App() {
     const apply = (item: Script) => ({ ...item, breakpoints });
     scriptsRef.current = scriptsRef.current.map((item) => item.id === scriptId ? apply(item) : item);
     update(scriptId, apply);
-    if (!target.debug) return;
+    sendToDebugger(target, "breakpoints", () => invoke<void>("debug_set_breakpoints", { scriptId, breakpoints }),
+      (item) => item.breakpoints === breakpoints);
+  }
 
+  function updateExceptionBreaks(scriptId: string, exceptionBreaks: ExceptionFilter[]) {
+    const target = scriptsRef.current.find((item) => item.id === scriptId);
+    if (!target) return;
+    const language = scriptLanguage(target);
+    if (!supportsDebugging(language)) return;
+    const apply = (item: Script) => ({ ...item, exceptionBreaks });
+    scriptsRef.current = scriptsRef.current.map((item) => item.id === scriptId ? apply(item) : item);
+    update(scriptId, apply);
+    const filters = exceptionFilters(language, exceptionBreaks);
+    sendToDebugger(target, "exceptions", () => invoke<void>("debug_set_exception_breakpoints", { scriptId, filters }),
+      (item) => item.exceptionBreaks === exceptionBreaks);
+  }
+
+  /** Tell the debugger of a change to a tab, if it is being debugged. */
+  function sendToDebugger(
+    target: Script,
+    what: string,
+    request: () => Promise<void>,
+    isLatest: (item: Script) => boolean,
+  ) {
+    if (!target.debug) return;
+    const scriptId = target.id;
     // Send tab snapshots in edit order, including while debug_script prepares.
     const send = () => {
       if (generation.current.get(scriptId) !== target.version || !running.current.has(scriptId)) return;
-      return invoke<void>("debug_set_breakpoints", { scriptId, breakpoints });
+      return request();
     };
     const previous = breakpointUpdates.current.get(scriptId);
-    const request = (previous ? previous.then(send) : send()) ?? Promise.resolve();
-    const settled = request.catch((error) => {
+    const sent = (previous ? previous.then(send) : send()) ?? Promise.resolve();
+    const settled = sent.catch((error) => {
       if (generation.current.get(scriptId) !== target.version) return;
       update(scriptId, (item) =>
-        item.debug && item.breakpoints === breakpoints
-          ? { ...item, error: `Could not update breakpoints: ${String(error)}` }
+        item.debug && isLatest(item)
+          ? { ...item, error: `Could not update ${what}: ${String(error)}` }
           : item,
       );
     }).finally(() => {
@@ -913,6 +943,7 @@ export default function App() {
             state: "paused",
             pausedLine: event.line,
             pauseReason: event.reason,
+            exception: event.exception,
             threadId: event.threadId,
             continuing: false,
             pauseSeq: (item.debug?.pauseSeq ?? 0) + 1,
@@ -951,6 +982,7 @@ export default function App() {
         language,
         path: script.path ?? null,
         breakpoints: script.breakpoints,
+        exceptionFilters: exceptionFilters(language, script.exceptionBreaks ?? []),
         onEvent,
       });
       update(script.id, (item) => ({
@@ -2196,6 +2228,14 @@ export default function App() {
                 </>
               )}
               <div className="context-actions">
+                {debugLanguage && breaksOnExceptions(debugLanguage) && !active.debug && (
+                  <ExceptionsMenu
+                    key={active.id}
+                    language={debugLanguage}
+                    selected={active.exceptionBreaks ?? []}
+                    onChange={(selected) => updateExceptionBreaks(active.id, selected)}
+                  />
+                )}
                 {language === "rust" && (
                   <button
                     type="button"
@@ -2268,6 +2308,10 @@ export default function App() {
                 <DebugSidePanel
                   state={active.debug.state}
                   pausedLine={active.debug.pausedLine}
+                  pauseReason={active.debug.pauseReason}
+                  exception={active.debug.exception}
+                  exceptionBreaks={active.exceptionBreaks}
+                  onExceptionBreaks={(selected) => updateExceptionBreaks(active.id, selected)}
                   frames={active.debug.frames}
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}

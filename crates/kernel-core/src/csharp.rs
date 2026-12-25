@@ -241,6 +241,8 @@ fn format_csharp_variable(row: &mut serde_json::Value) {
 /// in the call stack.
 pub(crate) fn format_csharp_frame_name(raw: &str) -> String {
     let raw = raw.split_once('(').map_or(raw, |(name, _)| name);
+    // dncdbg marks the frame that an unhandled exception was thrown in.
+    let raw = raw.strip_prefix("[Exception] ").unwrap_or(raw);
 
     // Local functions (sync or async): e.g.
     // `Program.<<Main>$>g__Add|0_0()` -> `Add()`
@@ -460,6 +462,10 @@ mod tests {
         );
         assert_eq!(
             super::format_csharp_frame_name("Program.<>c.<<Main>$>b__0_0()"),
+            "<lambda>"
+        );
+        assert_eq!(
+            super::format_csharp_frame_name("[Exception] Program.<>c.<<Main>$>b__0_0()"),
             "<lambda>"
         );
         assert_eq!(

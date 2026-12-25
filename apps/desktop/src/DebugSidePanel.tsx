@@ -1,13 +1,18 @@
 import { useState } from "react";
-import { Bug, Braces, Eye, EyeOff, Layers, SquareTerminal } from "lucide-react";
+import { Bug, Braces, CircleAlert, Eye, EyeOff, Layers, SquareTerminal } from "lucide-react";
 import { EvaluateBox } from "./DebugEvaluation";
 import type { DebugLanguage } from "./debugExpression";
 import { DebugVariables, type VariableInspection } from "./DebugVariables";
-import type { DebugStackFrame } from "./protocol";
+import { ExceptionToggles, breaksOnExceptions } from "./ExceptionBreaks";
+import type { DebugExceptionInfo, DebugStackFrame, ExceptionFilter } from "./protocol";
 
 export type DebugSidePanelProps = {
   state: "starting" | "running" | "paused";
   pausedLine: number | null;
+  pauseReason?: string;
+  exception?: DebugExceptionInfo;
+  exceptionBreaks?: ExceptionFilter[];
+  onExceptionBreaks?: (selected: ExceptionFilter[]) => void;
   frames: DebugStackFrame[];
   allFrames: DebugStackFrame[];
   selectedFrameId: number | null;
@@ -44,6 +49,10 @@ function externalSourceLabel(source: string | null): string {
 export function DebugSidePanel({
   state,
   pausedLine,
+  pauseReason,
+  exception,
+  exceptionBreaks = [],
+  onExceptionBreaks = () => {},
   frames,
   allFrames,
   selectedFrameId,
@@ -83,6 +92,13 @@ export function DebugSidePanel({
           {statusLabel}
         </span>
       </div>
+      {state === "paused" && (exception || pauseReason === "exception") && (
+        <div className="debug-exception" role="alert">
+          <strong>{exception?.id ?? "Exception"}</strong>
+          <p>{exception?.description || "The debugger has no details of this exception."}</p>
+          {exception?.details && <small>{exception.details}</small>}
+        </div>
+      )}
       <div className="debug-panel-sections">
         <section className="debug-section debug-variables" aria-label="Variables">
           <div className="debug-section-header">
@@ -203,6 +219,17 @@ export function DebugSidePanel({
             )}
           </div>
         </section>
+        {breaksOnExceptions(language) && (
+          <section className="debug-section debug-exceptions" aria-label="Exceptions">
+            <div className="debug-section-header">
+              <h3 className="debug-section-title">
+                <CircleAlert size={13} strokeWidth={1.8} aria-hidden="true" />
+                <span>Exceptions</span>
+              </h3>
+            </div>
+            <ExceptionToggles language={language} selected={exceptionBreaks} onChange={onExceptionBreaks} />
+          </section>
+        )}
       </div>
     </aside>
   );

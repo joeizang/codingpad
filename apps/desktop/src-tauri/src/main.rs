@@ -343,6 +343,7 @@ async fn debug_script(
     language: Option<Language>,
     path: Option<String>,
     breakpoints: Vec<DebugBreakpoint>,
+    exception_filters: Vec<String>,
     on_event: Channel<DebugEvent>,
 ) -> Result<RunResult, String> {
     // Tauri builds each command's future on the main thread and moves it
@@ -351,7 +352,12 @@ async fn debug_script(
     Box::pin(async move {
         let language = language.unwrap_or_default();
         let reservation = supervisor
-            .reserve_debug_session_with_breakpoints(&script_id, language, &breakpoints)
+            .reserve_debug_session_with_breakpoints(
+                &script_id,
+                language,
+                &breakpoints,
+                &exception_filters,
+            )
             .await?;
         let Some((data, data_error)) = reservation
             .prepare(attached_data_context(
@@ -438,6 +444,17 @@ async fn debug_set_breakpoints(
 ) -> Result<(), String> {
     supervisor
         .debug_set_breakpoints(&script_id, &breakpoints)
+        .await
+}
+
+#[tauri::command]
+async fn debug_set_exception_breakpoints(
+    supervisor: State<'_, Supervisor>,
+    script_id: String,
+    filters: Vec<String>,
+) -> Result<(), String> {
+    supervisor
+        .debug_set_exception_breakpoints(&script_id, &filters)
         .await
 }
 
@@ -908,6 +925,7 @@ fn main() {
             debug_step_into,
             debug_step_out,
             debug_set_breakpoints,
+            debug_set_exception_breakpoints,
             debug_scopes,
             debug_variables,
             debug_evaluate,

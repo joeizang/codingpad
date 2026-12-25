@@ -244,7 +244,8 @@ export default function CodeEditor({
   const inspectedLineRef = useRef(inspectedLine);
   inspectedLineRef.current = inspectedLine;
   const debuggable = isDebuggable(language);
-  const inspectionKey = inspection && language === "csharp"
+  const debugLanguage = debuggable ? language : undefined;
+  const inspectionKey = inspection && debuggable
     ? JSON.stringify([inspection.scriptId, inspection.generation, inspection.frameId])
     : null;
   const debugLookup = useMemo(
@@ -887,7 +888,9 @@ export default function CodeEditor({
             if (model !== editor.getModel()) return null;
             // While paused, a name with a value shows the value hover instead.
             const lookup = debugLookupRef.current;
-            const expression = lookup && debugExpressionAt(model.getValue(), model.getOffsetAt(position));
+            const expression = lookup && debugExpressionAt(
+              model.getValue(), model.getOffsetAt(position), debugLanguage,
+            );
             if (lookup && expression && !expression.member && await lookup(expression.text)) return null;
             const hovered = (docs?: string) => {
               const texts = [docs, expression?.member ? MEMBER_HINT : undefined];
@@ -933,6 +936,7 @@ export default function CodeEditor({
       <DebugHover
         key={inspectionKey}
         editor={editorRef}
+        language={debugLanguage}
         inspection={inspection}
         lookup={debugLookup}
       />

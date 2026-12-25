@@ -1,6 +1,7 @@
 //! Builds and runs an editor snapshot in a reusable Cargo shadow project.
 mod build_cache;
 mod debug;
+pub(crate) mod debug_eval;
 mod debugger;
 mod dumps;
 mod editor;

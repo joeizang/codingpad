@@ -1057,4 +1057,37 @@ app data directory.
   adapter runs in a job object that ends with everything in it. So nothing
   survives even a Stop that arrives while the script is starting.
 
-Evaluate and hover aren't available for Rust yet.
+#### Inspecting a paused script (M11.2)
+
+CodeLLDB's own expressions give wrong answers for Rust: a `bool` variable used as
+a condition is always false, `7 / 2` is 3.5, and an index past the end of a `Vec`
+reads whatever is there. So each run loads `codingpad_debug.py` into CodeLLDB's
+Python. It evaluates Rust syntax by Rust's rules, only reads memory, and never
+runs code in the script.
+
+- **Variables.** `debug_scopes` returns `Local` and `Static`. CodingPad's panic
+  guard, registers and CodeLLDB's `[raw]` rows are left out. Types are written as
+  in Rust, with two exceptions, which LLDB can't tell apart: a `usize` shows as
+  `u64` and an `isize` as `i64`, and references other than `&str` and slices,
+  `Box` values and raw pointers show in LLDB's pointer syntax, so both `&i32` and
+  `Box<i32>` are `i32 *`.
+  Collections of more than 1,000 items are read item by item for the page asked
+  for, because CodeLLDB cuts off a list that takes over 5 seconds.
+- **Maps on Windows.** Windows debug information doesn't give the types of a
+  map's entries. So there `HashMap` and `HashSet` keep the Rust toolchain's
+  formatters, which are slow for large maps and can cost the variables after
+  them, and the entries of a `BTreeMap` or `BTreeSet` may be missing. Evaluate
+  and conditions can't look up a key in any map, and answer "Maps can't be
+  searched on Windows."
+- **Hover.** `debug_evaluate` with `hover: true` looks a name up among the paused
+  frame's locals and evaluates nothing. It returns `value` or null.
+- **Evaluate.** Fields, indexes, map keys (not on Windows), statics, comparisons,
+  arithmetic with Rust's overflow rules, `as`, `&`, `*`, and the methods `len`,
+  `is_empty`, `is_some`, `is_none`, `is_ok`, `is_err` and `unwrap`. Numbers of
+  different types can't be mixed without `as`, except that a `usize` goes with a
+  `u64` and an `isize` with an `i64`. Other calls, macros and assignments are
+  refused with a message. The result is a `value`, which expands
+  through `debug_variables`; `debug_evaluate_expand` is for C# only.
+- **Conditions.** The adapter evaluates a condition at each hit and stops if it is
+  true or fails. The host then evaluates it again to tell which: a failure sends
+  `breakpointError`, turns that breakpoint off, and the script goes on.

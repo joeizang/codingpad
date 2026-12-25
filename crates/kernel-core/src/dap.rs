@@ -56,8 +56,13 @@ pub struct DapAdapterLaunch {
     pub format_script_frame_name: Option<fn(&str) -> String>,
     pub(crate) continuation_paging: bool,
     pub(crate) evaluate_conditions_on_stop: bool,
+    /// For an adapter that needs conditions rewritten before it can evaluate them.
+    pub(crate) condition_calls: Option<ConditionCalls>,
     pub(crate) capture_runtime_type: bool,
     pub(crate) format_variable: Option<fn(&mut Value)>,
+    /// Drops what the user shouldn't see from all the rows of a reply, given the
+    /// command it answers, before they are divided into pages.
+    pub(crate) filter_rows: Option<fn(&str, &mut Vec<Value>)>,
     /// For an adapter that can't resume while a thread's exit is still
     /// unreported: an expression that runs the debuggee, but none of the user's
     /// code, when evaluated.
@@ -70,6 +75,37 @@ pub struct DapAdapterLaunch {
     /// have several breakpoint locations, signals stop the debuggee, and the
     /// debuggee is outside the adapter's process group.
     pub(crate) native_code: bool,
+}
+
+/// Turns a breakpoint's condition into expressions for the adapter.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConditionCalls {
+    /// Set on the breakpoint, so that the debuggee doesn't stop while the
+    /// condition is false. It is true if the condition can't be evaluated.
+    pub(crate) on_breakpoint: fn(&str) -> String,
+    /// Evaluated once the debuggee has stopped. It fails, saying why, if the
+    /// condition can't be evaluated.
+    pub(crate) on_stop: fn(&str) -> String,
+}
+
+/// A collection whose items are too many for the adapter to list in the time it
+/// allows itself, so that a page of them has to be read item by item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LargeCollection {
+    pub(crate) length: u64,
+    /// How to read its items, if there is a way.
+    pub(crate) items: Option<CollectionItems>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CollectionItems {
+    /// An expression for the collection.
+    pub(crate) expression: String,
+    /// Whether the adapter wrote the expression, rather than the user. It
+    /// numbers the entries of a map, where the user gives a key.
+    pub(crate) adapter_path: bool,
+    /// Whether the items have names other than their positions.
+    pub(crate) named: bool,
 }
 
 /// How lines in the editor correspond to lines in the source file the adapter
@@ -375,6 +411,7 @@ pub(crate) struct DapClient {
     tx: mpsc::UnboundedSender<Value>,
     writer_task: tokio::task::AbortHandle,
     evaluate_conditions_on_stop: bool,
+    condition_calls: Option<ConditionCalls>,
     thread_exit_drain: Option<&'static str>,
     line_map: Option<Arc<LineMap>>,
     native_code: bool,
@@ -537,6 +574,7 @@ impl DapClient {
             tx: write_tx,
             writer_task: writer_task.abort_handle(),
             evaluate_conditions_on_stop: false,
+            condition_calls: None,
             thread_exit_drain: None,
             line_map: None,
             native_code: false,
@@ -1125,7 +1163,16 @@ impl BreakpointState {
                 let mut lines = HashSet::new();
                 wire.retain(|breakpoint| lines.insert(breakpoint.line));
                 for breakpoint in &mut wire {
-                    breakpoint.condition = None;
+                    let shared = breakpoints
+                        .iter()
+                        .filter(|other| other.line == breakpoint.line)
+                        .nth(1)
+                        .is_some();
+                    let calls = client.condition_calls.filter(|_| !shared);
+                    breakpoint.condition = breakpoint
+                        .condition
+                        .take()
+                        .and_then(|condition| Some((calls?.on_breakpoint)(&condition)));
                 }
             }
             let response = client.set_breakpoints(source_path, &wire).await?;
@@ -1268,23 +1315,31 @@ impl BreakpointState {
             Ok(guard) => guard,
             Err(_) => return outcome,
         };
+        let mut arguments = json!({ "context": "watch" });
+        // dncdbg supplies the last stopped thread's top frame when frameId is
+        // omitted. The event loop processes this stop before resuming.
+        if session.client.native_code {
+            let Ok(stack) = session.client.stack_trace(thread_id, 0, 1).await else {
+                return outcome;
+            };
+            arguments["frameId"] = stack["stackFrames"][0]["id"].clone();
+        }
         let mut stop = false;
         for breakpoint in &applicable {
             let Some(condition) = &breakpoint.condition else {
                 stop = true;
                 continue;
             };
-            // dncdbg supplies the last stopped thread's top frame when frameId
-            // is omitted. The event loop processes this stop before resuming.
+            arguments["expression"] = match session.client.condition_calls {
+                Some(calls) => (calls.on_stop)(condition).into(),
+                None => condition.as_str().into(),
+            };
             let result = session
                 .watched_request(
                     "evaluate",
                     session
                         .client
-                        .send_request(
-                            "evaluate",
-                            Some(json!({ "expression": condition, "context": "watch" })),
-                        )
+                        .send_request("evaluate", Some(arguments.clone()))
                         .await,
                     crate::csharp_debug_eval::TIMEOUT,
                 )
@@ -1450,6 +1505,7 @@ struct PauseState {
     /// `evaluateName`s of the arrays and lists whose pages can be read directly.
     paged_paths: HashMap<i64, String>,
     variable_pages: HashMap<i64, BTreeMap<u64, i64>>,
+    large_collections: HashMap<i64, LargeCollection>,
     jmc: JmcState,
     /// Survives a resume, unlike the rest of the pause. Native code only.
     last_script_stop: Option<ScriptStop>,
@@ -1466,6 +1522,7 @@ impl PauseState {
         self.outdated_locals.clear();
         self.paged_paths.clear();
         self.variable_pages.clear();
+        self.large_collections.clear();
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -1555,6 +1612,7 @@ pub(crate) struct DapSession {
     continuation_paging: bool,
     capture_runtime_type: bool,
     format_variable: Option<fn(&mut Value)>,
+    filter_rows: Option<fn(&str, &mut Vec<Value>)>,
     pause_state: Mutex<PauseState>,
     load_locals: Mutex<()>,
     /// Held across each sequence of requests that evaluates an expression. A
@@ -1592,6 +1650,7 @@ impl DapSession {
         let (mut client, events) =
             DapClient::spawn(&launch.program, &launch.args, launch.native_code)?;
         client.evaluate_conditions_on_stop = launch.evaluate_conditions_on_stop;
+        client.condition_calls = launch.condition_calls;
         client.thread_exit_drain = launch.thread_exit_drain;
         client.line_map = launch.line_map;
         let (mut session, buffered_events, events) = Self::handshake(
@@ -1609,6 +1668,7 @@ impl DapSession {
         session.continuation_paging = launch.continuation_paging;
         session.capture_runtime_type = launch.capture_runtime_type;
         session.format_variable = launch.format_variable;
+        session.filter_rows = launch.filter_rows;
         Ok((session, buffered_events, events))
     }
 
@@ -1721,6 +1781,7 @@ impl DapSession {
                 continuation_paging: false,
                 capture_runtime_type: false,
                 format_variable: None,
+                filter_rows: None,
                 pause_state: Mutex::new(PauseState::default()),
                 load_locals: Mutex::default(),
                 evaluation: Mutex::default(),
@@ -2245,6 +2306,11 @@ impl DapSession {
                 .continuation_variables(generation, reference, start, count)
                 .await;
         }
+        if self.client.native_code {
+            return self
+                .native_variables(generation, reference, start, count)
+                .await;
+        }
         self.inspect_pause(
             generation,
             "variables",
@@ -2252,6 +2318,96 @@ impl DapSession {
             |state| state.variable_references.contains_key(&reference),
         )
         .await
+    }
+
+    async fn native_variables(
+        &self,
+        generation: u64,
+        reference: i64,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<Value>, String> {
+        let (local_frame, large, frame_id) = {
+            let state = self.pause_state.lock().await;
+            if !state.is_current(generation) {
+                return Err(VARIABLES_UNAVAILABLE.into());
+            }
+            (
+                state.local_scopes.get(&reference).copied(),
+                state.large_collections.get(&reference).cloned(),
+                state.variable_references.get(&reference).copied(),
+            )
+        };
+        if let Some(frame_id) = local_frame {
+            return self
+                .local_variables(generation, frame_id, reference, start, count)
+                .await;
+        }
+        let left = large.as_ref().map_or(0, |collection| {
+            collection.length.saturating_sub(start.into())
+        });
+        let expected = left.min(count.into()) as usize;
+        let items = large.and_then(|collection| collection.items);
+        if let (Some(items), Some(frame_id), true) = (items, frame_id, expected > 0) {
+            let range = start..start + expected as u32;
+            // An adapter's path to it is not always an expression.
+            if let Ok(rows) =
+                crate::rust::debug_eval::items(self, generation, frame_id, &items, range).await
+            {
+                return Ok(rows);
+            }
+        }
+        let rows = self
+            .inspect_pause(
+                generation,
+                "variables",
+                json!({ "variablesReference": reference, "start": start, "count": count }),
+                |state| state.variable_references.contains_key(&reference),
+            )
+            .await?;
+        // The adapter leaves out what it had no time for.
+        if rows.len() < expected {
+            return Err("The debugger could not read that many items.".into());
+        }
+        Ok(rows)
+    }
+
+    /// Make an evaluated value part of the current pause, as though it were a row
+    /// of its variables. `items` says how to read it if it's a large collection.
+    pub(crate) async fn adopt_value(
+        &self,
+        generation: u64,
+        frame_id: i64,
+        row: &mut Value,
+        items: Option<CollectionItems>,
+    ) -> Result<(), String> {
+        let mut state = self.pause_state.lock().await;
+        if !state.is_current(generation) {
+            return Err(VARIABLES_UNAVAILABLE.into());
+        }
+        if let Some(format) = self.format_variable {
+            format(row);
+        }
+        self.record_reference(&mut state, frame_id, row, items);
+        Ok(())
+    }
+
+    fn record_reference(
+        &self,
+        state: &mut PauseState,
+        frame_id: i64,
+        row: &Value,
+        items: Option<CollectionItems>,
+    ) {
+        let Some(reference) = row["variablesReference"].as_i64().filter(|id| *id > 0) else {
+            return;
+        };
+        state.variable_references.insert(reference, frame_id);
+        if self.client.native_code {
+            if let Some(large) = crate::rust::debug_eval::large_collection(row, items) {
+                state.large_collections.insert(reference, large);
+            }
+        }
     }
 
     async fn local_variables(
@@ -2490,6 +2646,9 @@ impl DapSession {
                 "Invalid '{command}' response from the debug adapter."
             ));
         };
+        if let Some(filter) = self.filter_rows {
+            filter(command, &mut rows);
+        }
         // CodeLLDB always returns every row.
         if self.client.native_code {
             let start = start.unwrap_or(0) as usize;
@@ -2513,12 +2672,20 @@ impl DapSession {
             let Some(reference) = row["variablesReference"].as_i64().filter(|id| *id > 0) else {
                 continue;
             };
-            state.variable_references.insert(reference, frame_id);
+            self.record_reference(&mut state, frame_id, row, None);
+            let locals = if self.client.native_code {
+                "Local"
+            } else {
+                "Locals"
+            };
+            if command == "scopes"
+                && row["name"] == locals
+                && (self.client.native_code || self.continuation_paging)
+            {
+                state.local_scopes.insert(reference, frame_id);
+            }
             if !self.continuation_paging {
                 continue;
-            }
-            if command == "scopes" && row["name"] == "Locals" {
-                state.local_scopes.insert(reference, frame_id);
             }
             if command == "variables"
                 && row["type"].as_str().is_some_and(|ty| {
@@ -3780,6 +3947,7 @@ mod tests {
             continuation_paging: false,
             capture_runtime_type: false,
             format_variable: None,
+            filter_rows: None,
             pause_state: Mutex::new(PauseState {
                 paused_thread: Some(1),
                 generation,

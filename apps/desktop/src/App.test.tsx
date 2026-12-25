@@ -2478,7 +2478,7 @@ test("Results labels what the Evaluate box wrote", async () => {
   ]);
 });
 
-test("a Rust script debugs with its breakpoints, and can't evaluate yet", async () => {
+test("a Rust script debugs with its breakpoints, conditions and Evaluate", async () => {
   let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
     if (command === "debug_scopes") return [];
@@ -2491,19 +2491,21 @@ test("a Rust script debugs with its breakpoints, and can't evaluate yet", async 
   render(<App />);
   createScript("Rust");
   expect(screen.getByRole("button", { name: /^Debug/ })).toBeEnabled();
-  fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 2" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add conditional breakpoint line 2" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Rust condition" }), { target: { value: "i == 50" } });
+  fireEvent.submit(screen.getByRole("dialog", { name: "Breakpoint on line 2" }));
   expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2");
   fireEvent.keyDown(window, { key: "F5" });
   await waitFor(() => expect(invoke).toHaveBeenCalledWith(
     "debug_script",
-    expect.objectContaining({ language: "rust", breakpoints: [{ line: 2 }] }),
+    expect.objectContaining({ language: "rust", breakpoints: [{ line: 2, condition: "i == 50", revision: 1 }] }),
   ));
 
   // An edit while running goes to the debugger.
   fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 4" }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith(
     "debug_set_breakpoints",
-    expect.objectContaining({ breakpoints: [{ line: 2 }, { line: 4 }] }),
+    expect.objectContaining({ breakpoints: [{ line: 2, condition: "i == 50", revision: 1 }, { line: 4 }] }),
   ));
 
   const frame = {
@@ -2518,7 +2520,8 @@ test("a Rust script debugs with its breakpoints, and can't evaluate yet", async 
   const panel = within(screen.getByRole("complementary", { name: "Debugger" }));
   expect(panel.getByRole("button", { name: /<top-level>/ })).toBeInTheDocument();
   expect(panel.getByRole("region", { name: "Variables" })).toBeInTheDocument();
-  expect(panel.queryByRole("region", { name: "Evaluate" })).not.toBeInTheDocument();
+  const evaluate = within(panel.getByRole("region", { name: "Evaluate" }));
+  expect(evaluate.getByPlaceholderText("Rust expression")).toBeInTheDocument();
 });
 
 test("missing C# debugger shows a clear message without crashing", async () => {

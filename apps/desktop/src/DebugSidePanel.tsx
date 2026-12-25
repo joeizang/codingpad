@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Bug, Braces, Eye, EyeOff, Layers, SquareTerminal } from "lucide-react";
 import { EvaluateBox } from "./DebugEvaluation";
+import type { DebugLanguage } from "./debugExpression";
 import { DebugVariables, type VariableInspection } from "./DebugVariables";
 import type { DebugStackFrame } from "./protocol";
 
@@ -11,8 +12,7 @@ export type DebugSidePanelProps = {
   allFrames: DebugStackFrame[];
   selectedFrameId: number | null;
   inspection?: Omit<VariableInspection, "frameId">;
-  /** Whether the script's language can evaluate expressions while paused. */
-  canEvaluate?: boolean;
+  language?: DebugLanguage;
   onSelectFrame: (frame: DebugStackFrame) => void;
 };
 
@@ -48,11 +48,11 @@ export function DebugSidePanel({
   allFrames,
   selectedFrameId,
   inspection,
-  canEvaluate = true,
+  language = "csharp",
   onSelectFrame,
 }: DebugSidePanelProps) {
   const [showExternal, setShowExternal] = useState(false);
-  // An evaluation can change what Variables shows, and dncdbg pages a large
+  // A C# evaluation can change what Variables shows, and dncdbg pages a large
   // list by its path, so reload instead of paging a replaced object.
   const [evaluations, setEvaluations] = useState(0);
 
@@ -102,20 +102,20 @@ export function DebugSidePanel({
             )}
           </div>
         </section>
-        {canEvaluate && (
-          <section className="debug-section debug-evaluate" aria-label="Evaluate">
-            <div className="debug-section-header">
-              <h3 className="debug-section-title">
-                <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
-                <span>Evaluate</span>
-              </h3>
-            </div>
-            <EvaluateBox
-              inspection={inspected}
-              onEvaluated={() => setEvaluations((count) => count + 1)}
-            />
-          </section>
-        )}
+        <section className="debug-section debug-evaluate" aria-label="Evaluate">
+          <div className="debug-section-header">
+            <h3 className="debug-section-title">
+              <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>Evaluate</span>
+            </h3>
+          </div>
+          <EvaluateBox
+            inspection={inspected}
+            language={language}
+            // Evaluating Rust only reads memory, so what Variables shows still holds.
+            onEvaluated={language === "csharp" ? () => setEvaluations((count) => count + 1) : undefined}
+          />
+        </section>
         <section className="debug-section debug-call-stack" aria-label="Call stack">
           <div className="debug-section-header">
             <h3 className="debug-section-title">

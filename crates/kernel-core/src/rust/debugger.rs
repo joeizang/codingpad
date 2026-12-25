@@ -1,9 +1,9 @@
 //! Runs a script under CodeLLDB: finding the adapter, starting the program and
 //! serving its runtime channel while the debugger controls it.
 use super::{
-    build, peer_closed, script_name, services, stopped, token, write_runtime_reply, BuildCache,
-    BuiltScript, Dumps, Events, RunPaths, RuntimeMessage, BINARY_PREFIX, SCRIPT_BINARY_HASH_LENGTH,
-    SCRIPT_FILE,
+    build, debug_eval, peer_closed, script_name, services, stopped, token, write_runtime_reply,
+    BuildCache, BuiltScript, Dumps, Events, RunPaths, RuntimeMessage, BINARY_PREFIX,
+    SCRIPT_BINARY_HASH_LENGTH, SCRIPT_FILE,
 };
 use crate::{
     dap::{BreakpointState, DapAdapterLaunch, DapSession, DebugEvent},
@@ -113,7 +113,7 @@ fn resolve_from(
 
 /// Replace what a build adds to the script's own names: the generated crate
 /// and, in a script without a `main`, the function its statements are put in.
-fn clean_frame_name(name: &str, top_level: bool) -> String {
+pub(super) fn clean_frame_name(name: &str, top_level: bool) -> String {
     let crate_prefix = BINARY_PREFIX.replace('-', "_");
     let mut clean = String::with_capacity(name.len());
     let mut rest = name;
@@ -219,6 +219,8 @@ pub(crate) async fn debug(
     let (token, secret) = token()?;
     let mut output = Output::create(files.path())
         .map_err(|error| format!("Could not capture the script's output: {error}"))?;
+    let helper = debug_eval::install(files.path())
+        .map_err(|error| format!("Could not prepare the Rust debugger: {error}"))?;
     let cwd = script
         .and_then(|path| std::path::absolute(path).ok())
         .and_then(|path| path.parent().map(Path::to_path_buf));
@@ -241,6 +243,8 @@ pub(crate) async fn debug(
             "stopOnEntry": false,
             "terminal": "console",
             "initCommands": output.lldb_commands(),
+            // Later than initCommands, to come before the toolchain's formatters.
+            "preRunCommands": [helper],
             "_adapterSettings": {
                 "scriptConfig": sysroot.map_or(json!({}), |path| json!({ "lang.rust.sysroot": path })),
             },
@@ -251,9 +255,15 @@ pub(crate) async fn debug(
             native_frame_name
         }),
         continuation_paging: false,
-        evaluate_conditions_on_stop: false,
+        evaluate_conditions_on_stop: true,
+        condition_calls: Some(debug_eval::CONDITION_CALLS),
         capture_runtime_type: false,
-        format_variable: None,
+        format_variable: Some(if source.top_level {
+            debug_eval::format_top_level_variable
+        } else {
+            debug_eval::format_native_variable
+        }),
+        filter_rows: Some(debug_eval::filter_rows),
         thread_exit_drain: None,
         watch_reply: None,
         line_map: Some(Arc::new(source.line_map())),

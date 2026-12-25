@@ -1963,9 +1963,10 @@ impl Supervisor {
             .await
     }
 
-    /// Evaluate a C# expression in a script frame of the current pause.
-    /// Expression errors are results. A hover returns the local, parameter or
-    /// `this` of that name, or null. With dncdbg it reads the Variables snapshot.
+    /// Evaluate an expression of the script's language in a script frame of the
+    /// current pause. Expression errors are results. A hover returns the local,
+    /// parameter, `this` or `self` of that name, or null. With dncdbg and
+    /// CodeLLDB it reads the Variables snapshot.
     pub async fn debug_evaluate(
         &self,
         script_id: &str,
@@ -1974,11 +1975,17 @@ impl Supervisor {
         expression: &str,
         hover: bool,
     ) -> Result<Value, String> {
-        let session = self.evaluating_debug_session(script_id).await?;
-        csharp_debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
+        let session = self.active_debug_session(script_id).await?;
+        // CodeLLDB, for Rust, is the only adapter for native code.
+        if session.debugs_native_code() {
+            rust::debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
+        } else {
+            csharp_debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
+        }
     }
 
-    /// Expand part of a dump returned by `debug_evaluate` in the same pause.
+    /// Expand part of a dump returned by `debug_evaluate` in the same pause. Rust
+    /// gives values, which expand through `debug_variables`, and never dumps.
     pub async fn debug_evaluate_expand(
         &self,
         script_id: &str,
@@ -1988,7 +1995,10 @@ impl Supervisor {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<Value, String> {
-        let session = self.evaluating_debug_session(script_id).await?;
+        let session = self.active_debug_session(script_id).await?;
+        if session.debugs_native_code() {
+            return Ok(csharp_debug_eval::error("That result cannot be expanded."));
+        }
         csharp_debug_eval::expand(&session, generation, frame_id, handle, cursor, limit).await
     }
 
@@ -2004,17 +2014,6 @@ impl Supervisor {
             return Err("Use the pause-scoped debug inspection commands.".into());
         }
         session.request(command, arguments).await
-    }
-
-    async fn evaluating_debug_session(
-        &self,
-        script_id: &str,
-    ) -> Result<Arc<dap::DapSession>, String> {
-        let session = self.active_debug_session(script_id).await?;
-        if session.debugs_native_code() {
-            return Err("Evaluating expressions is not available for Rust scripts yet.".into());
-        }
-        Ok(session)
     }
 
     async fn active_debug_session(&self, script_id: &str) -> Result<Arc<dap::DapSession>, String> {

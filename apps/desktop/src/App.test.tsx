@@ -3017,3 +3017,85 @@ test.each(["C#", "Python"] as const)("saving a new conditional %s breakpoint cre
   expect(input()).toHaveValue("i == 50");
   await act(async () => finish({ ok: true }));
 });
+
+test("exceptions chosen before Debug go with it, and changes while debugging go to the debugger", async () => {
+  let channel: { onmessage: (event: DebugEvent) => void } | undefined;
+  let finishDebug: (value: { ok: boolean }) => void = () => {};
+  let finishUpdate: (() => void) | undefined;
+  let updateError: string | undefined;
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_script") {
+      channel = args?.onEvent as typeof channel;
+      return new Promise<{ ok: boolean }>((resolve) => { finishDebug = resolve; });
+    }
+    if (command === "debug_set_exception_breakpoints") {
+      if (updateError) throw updateError;
+      return new Promise<void>((resolve) => { finishUpdate = resolve; });
+    }
+    return undefined;
+  });
+  render(<App />);
+  createScript("C#");
+  const menu = () => screen.queryByRole("button", { name: "Exceptions" });
+  const uncaught = () => screen.getByRole("checkbox", { name: "Uncaught exceptions" });
+  const all = () => screen.getByRole("checkbox", { name: "All exceptions" });
+
+  fireEvent.click(menu()!);
+  fireEvent.click(uncaught());
+  expect(uncaught()).toBeChecked();
+  fireEvent.keyDown(uncaught(), { key: "Escape" });
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(menu()).toHaveFocus();
+  expect(invoke).not.toHaveBeenCalledWith("debug_set_exception_breakpoints", expect.anything());
+
+  fireEvent.keyDown(window, { key: "F5" });
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("debug_script", expect.objectContaining({
+    exceptionFilters: ["user-unhandled"],
+  })));
+  // The panel has them now.
+  expect(menu()).toBeNull();
+  expect(uncaught()).toBeChecked();
+
+  act(() => channel!.onmessage({
+    kind: "paused", generation: 1, line: 4, threadId: 1, source: "script.cs", reason: "exception",
+    exception: { id: "System.InvalidOperationException", description: "No order" },
+  }));
+  expect(screen.getByRole("alert")).toHaveTextContent("System.InvalidOperationExceptionNo order");
+
+  // All covers the uncaught ones, and Continue waits until the debugger has it.
+  fireEvent.click(all());
+  expect(invoke).toHaveBeenLastCalledWith("debug_set_exception_breakpoints", {
+    scriptId: expect.any(String), filters: ["all"],
+  });
+  fireEvent.keyDown(window, { key: "F5" });
+  expect(invoke).not.toHaveBeenCalledWith("debug_continue", expect.anything());
+  await act(async () => finishUpdate!());
+  expect(invoke).toHaveBeenLastCalledWith("debug_continue", expect.objectContaining({ threadId: 1 }));
+  expect(screen.queryByText("No order")).toBeNull();
+
+  updateError = "adapter gone";
+  fireEvent.click(all());
+  expect(invoke).toHaveBeenLastCalledWith("debug_set_exception_breakpoints", {
+    scriptId: expect.any(String), filters: ["user-unhandled"],
+  });
+  expect(await screen.findByText(/Could not update exceptions: adapter gone/)).toBeInTheDocument();
+
+  // The tab keeps its choice for the next Debug.
+  await act(async () => finishDebug({ ok: true }));
+  fireEvent.click(menu()!);
+  expect(uncaught()).toBeChecked();
+  expect(all()).not.toBeChecked();
+});
+
+test("exceptions belong to one tab, and Python offers none", () => {
+  invoke.mockResolvedValue(undefined);
+  render(<App />);
+  createScript("Rust");
+  fireEvent.click(screen.getByRole("button", { name: "Exceptions" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Panics" }));
+  createScript("Rust");
+  fireEvent.click(screen.getByRole("button", { name: "Exceptions" }));
+  expect(screen.getByRole("checkbox", { name: "Panics" })).not.toBeChecked();
+  createScript("Python");
+  expect(screen.queryByRole("button", { name: "Exceptions" })).toBeNull();
+});

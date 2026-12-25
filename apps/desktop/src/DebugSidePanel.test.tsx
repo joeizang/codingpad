@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { DebugSidePanel } from "./DebugSidePanel";
 import type { DebugLanguage } from "./debugExpression";
-import type { DebugStackFrame } from "./protocol";
+import type { DebugStackFrame, ExceptionFilter } from "./protocol";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -584,4 +584,72 @@ test("reloads Variables after an evaluation, which may have changed them", async
   expect(await variablesPanel().findByText("2")).toBeInTheDocument();
   expect(variableRow("count").getByText("2")).toBeInTheDocument();
   expect(variablesPanel().queryByText("Items")).not.toBeInTheDocument();
+});
+
+function exceptionPanel(props: Partial<Parameters<typeof DebugSidePanel>[0]> = {}) {
+  return (
+    <DebugSidePanel
+      state="running"
+      pausedLine={null}
+      frames={[]}
+      allFrames={[]}
+      selectedFrameId={null}
+      onSelectFrame={() => {}}
+      {...props}
+    />
+  );
+}
+
+test.each<[DebugLanguage, string[]]>([
+  ["csharp", ["Uncaught exceptions", "All exceptions"]],
+  ["rust", ["Panics"]],
+])("offers the exceptions %s can pause on, off at first", (language, labels) => {
+  render(exceptionPanel({ language }));
+  const section = within(screen.getByRole("region", { name: "Exceptions" }));
+  const boxes = section.getAllByRole("checkbox");
+  expect(boxes.map((box) => box.closest("label")?.textContent)).toEqual(labels);
+  for (const box of boxes) expect(box).not.toBeChecked();
+});
+
+test("reports the exceptions chosen, and shows that All covers the uncaught ones", () => {
+  const onExceptionBreaks = vi.fn();
+  const panel = (exceptionBreaks: ExceptionFilter[]) =>
+    exceptionPanel({ language: "csharp", exceptionBreaks, onExceptionBreaks });
+  const view = render(panel(["user-unhandled"]));
+  const uncaught = () => screen.getByRole("checkbox", { name: "Uncaught exceptions" });
+  const all = () => screen.getByRole("checkbox", { name: "All exceptions" });
+
+  fireEvent.click(all());
+  expect(onExceptionBreaks).toHaveBeenLastCalledWith(["user-unhandled", "all"]);
+  view.rerender(panel(["all"]));
+  expect(uncaught()).toBeChecked();
+  expect(uncaught()).toBeDisabled();
+  fireEvent.click(all());
+  expect(onExceptionBreaks).toHaveBeenLastCalledWith([]);
+});
+
+test("a pause on an exception says what was thrown, until the script resumes", () => {
+  const paused = {
+    state: "paused" as const,
+    pausedLine: 9,
+    frames: [],
+    pauseReason: "exception",
+    exception: {
+      id: "System.InvalidOperationException",
+      description: "No order",
+      details: "System.IO.IOException: disk full",
+    },
+  };
+  const view = render(exceptionPanel(paused));
+  const banner = screen.getByRole("alert");
+  expect(banner).toHaveTextContent("System.InvalidOperationException");
+  expect(banner).toHaveTextContent("No order");
+  expect(banner).toHaveTextContent("System.IO.IOException: disk full");
+
+  view.rerender(exceptionPanel({ ...paused, exception: undefined }));
+  expect(screen.getByRole("alert")).toHaveTextContent("The debugger has no details of this exception.");
+  view.rerender(exceptionPanel({ ...paused, pauseReason: "breakpoint", exception: undefined }));
+  expect(screen.queryByRole("alert")).toBeNull();
+  view.rerender(exceptionPanel({ ...paused, state: "running" }));
+  expect(screen.queryByRole("alert")).toBeNull();
 });

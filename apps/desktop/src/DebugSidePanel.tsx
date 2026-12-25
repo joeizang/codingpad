@@ -3,6 +3,7 @@ import { Bug, Braces, CircleAlert, Eye, EyeOff, Layers, SquareTerminal } from "l
 import { EvaluateBox } from "./DebugEvaluation";
 import type { DebugLanguage } from "./debugExpression";
 import { DebugVariables, type VariableInspection } from "./DebugVariables";
+import { DebugWatch, type WatchExpression } from "./DebugWatch";
 import { ExceptionToggles, breaksOnExceptions } from "./ExceptionBreaks";
 import type { DebugExceptionInfo, DebugStackFrame, ExceptionFilter } from "./protocol";
 
@@ -13,6 +14,8 @@ export type DebugSidePanelProps = {
   exception?: DebugExceptionInfo;
   exceptionBreaks?: ExceptionFilter[];
   onExceptionBreaks?: (selected: ExceptionFilter[]) => void;
+  watches?: WatchExpression[];
+  onWatches?: (watches: WatchExpression[]) => void;
   frames: DebugStackFrame[];
   allFrames: DebugStackFrame[];
   selectedFrameId: number | null;
@@ -21,7 +24,7 @@ export type DebugSidePanelProps = {
   onSelectFrame: (frame: DebugStackFrame) => void;
 };
 
-/** The script frame that Variables, hover and Evaluate read, if it can be inspected. */
+/** The script frame that Variables, Watch, hover and Evaluate read, if it can be inspected. */
 export function frameInspection(
   { state, frames, selectedFrameId }: Pick<DebugSidePanelProps, "state" | "frames" | "selectedFrameId">,
   pause: DebugSidePanelProps["inspection"],
@@ -53,6 +56,8 @@ export function DebugSidePanel({
   exception,
   exceptionBreaks = [],
   onExceptionBreaks = () => {},
+  watches = [],
+  onWatches = () => {},
   frames,
   allFrames,
   selectedFrameId,
@@ -61,8 +66,8 @@ export function DebugSidePanel({
   onSelectFrame,
 }: DebugSidePanelProps) {
   const [showExternal, setShowExternal] = useState(false);
-  // An evaluation can change what Variables shows, and dncdbg pages a large
-  // list by its path, so reload instead of paging a replaced object.
+  // An evaluation can change what Variables and Watch show, and dncdbg pages a
+  // large list by its path, so reload instead of paging a replaced object.
   const [evaluations, setEvaluations] = useState(0);
 
   const externalCount = Math.max(0, allFrames.length - frames.length);
@@ -118,6 +123,7 @@ export function DebugSidePanel({
             )}
           </div>
         </section>
+        <DebugWatch watches={watches} onChange={onWatches} inspection={inspected} evaluations={evaluations} />
         <section className="debug-section debug-evaluate" aria-label="Evaluate">
           <div className="debug-section-header">
             <h3 className="debug-section-title">
@@ -128,7 +134,7 @@ export function DebugSidePanel({
           <EvaluateBox
             inspection={inspected}
             language={language}
-            // Evaluating Rust only reads memory, so what Variables shows still holds.
+            // Evaluating Rust only reads memory, so what Variables and Watch show still holds.
             onEvaluated={language === "rust" ? undefined : () => setEvaluations((count) => count + 1)}
           />
         </section>

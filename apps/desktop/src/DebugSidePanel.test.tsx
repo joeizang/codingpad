@@ -653,3 +653,54 @@ test("a pause on an exception says what was thrown, until the script resumes", (
   view.rerender(exceptionPanel({ ...paused, state: "running" }));
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+test.each<[DebugLanguage, number]>([
+  ["csharp", 2],
+  ["python", 2],
+  // Evaluating Rust can't have changed anything.
+  ["rust", 1],
+])("evaluates watches in the selected %s frame, and again if Evaluate may have changed them", async (language, times) => {
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "debug_scopes") return [];
+    return { kind: "dump", node: { kind: "primitive", v: `${args.expression}@${args.frameId}` } };
+  });
+  const panel = (frameId: number) => (
+    <DebugSidePanel
+      state="paused"
+      pausedLine={9}
+      frames={SCRIPT_FRAMES}
+      allFrames={ALL_FRAMES}
+      selectedFrameId={frameId}
+      inspection={{ scriptId: SCRIPT_ID, generation: INITIAL_GENERATION }}
+      language={language}
+      watches={[{ id: 1, expression: "total" }]}
+      onSelectFrame={vi.fn()}
+    />
+  );
+  const view = render(panel(10));
+  const watch = within(screen.getByRole("region", { name: "Watch" }));
+  expect(await watch.findByText("total@10")).toBeInTheDocument();
+  view.rerender(panel(11));
+  expect(await watch.findByText("total@11")).toBeInTheDocument();
+
+  const input = screen.getByRole("textbox", { name: "Expression to evaluate" });
+  fireEvent.change(input, { target: { value: "change()" } });
+  await act(async () => { fireEvent.submit(input.closest("form")!); });
+  const evaluate = within(screen.getByRole("region", { name: "Evaluate" }));
+  expect(await evaluate.findByText("change()@11")).toBeInTheDocument();
+  await act(async () => {});
+  expect(invoke.mock.calls.filter(([command, args]) =>
+    command === "debug_evaluate" && args.expression === "total" && args.frameId === 11)).toHaveLength(times);
+  expect(watch.getByText("total@11")).toBeInTheDocument();
+});
+
+test("keeps the watch list on screen while the script runs, and reports changes to it", () => {
+  const onWatches = vi.fn();
+  render(exceptionPanel({ watches: [{ id: 1, expression: "total" }], onWatches }));
+  const watch = within(screen.getByRole("region", { name: "Watch" }));
+  expect(watch.getByText("total")).toBeInTheDocument();
+  expect(watch.getByText("Available while paused.")).toBeInTheDocument();
+  expect(invoke).not.toHaveBeenCalled();
+  fireEvent.click(watch.getByRole("button", { name: "Remove watch total" }));
+  expect(onWatches).toHaveBeenCalledWith([]);
+});

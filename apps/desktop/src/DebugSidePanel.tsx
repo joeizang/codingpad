@@ -66,8 +66,12 @@ export function DebugSidePanel({
   onSelectFrame,
 }: DebugSidePanelProps) {
   const [showExternal, setShowExternal] = useState(false);
-  // An evaluation can change what Variables and Watch show, and dncdbg pages a
-  // large list by its path, so reload instead of paging a replaced object.
+  // An evaluation can change what Variables shows, and dncdbg pages a large list
+  // by its path, so reload instead of paging a replaced object. That includes one
+  // asked in another frame, as Variables can be read here before it finishes.
+  const [reloads, setReloads] = useState(0);
+  // Watch counts only those asked in the frame on screen. The host runs
+  // evaluations in order, so a new frame's watches already follow an older one.
   const [evaluations, setEvaluations] = useState(0);
 
   const externalCount = Math.max(0, allFrames.length - frames.length);
@@ -115,7 +119,7 @@ export function DebugSidePanel({
           <div className="debug-section-body">
             {inspected ? (
               <DebugVariables
-                key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId, evaluations])}
+                key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId, reloads])}
                 {...inspected}
               />
             ) : (
@@ -135,6 +139,7 @@ export function DebugSidePanel({
             inspection={inspected}
             language={language}
             // Evaluating Rust only reads memory, so what Variables and Watch show still holds.
+            onFinished={language === "rust" ? undefined : () => setReloads((count) => count + 1)}
             onEvaluated={language === "rust" ? undefined : () => setEvaluations((count) => count + 1)}
           />
         </section>

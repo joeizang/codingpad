@@ -203,3 +203,26 @@ test("says why nothing can be evaluated while the script is running", () => {
   expect(screen.getByRole("button", { name: "Evaluate" })).toBeDisabled();
   expect(screen.getByText("Evaluate is available while paused.")).toBeInTheDocument();
 });
+
+test("reports an evaluation only to the pause and frame it was asked in", async () => {
+  const finish: ((value: unknown) => void)[] = [];
+  invoke.mockImplementation(() => new Promise((resolve) => { finish.push(resolve); }));
+  const onEvaluated = vi.fn();
+  const box = (inspection: typeof PAUSE) => <EvaluateBox inspection={inspection} onEvaluated={onEvaluated} />;
+  const done = (index: number) => act(async () => finish[index]({ kind: "message", message: "Done." }));
+
+  const view = render(box(PAUSE));
+  await evaluate("first()");
+  view.rerender(box({ ...PAUSE, frameId: 11 }));
+  await done(0);
+  expect(onEvaluated).not.toHaveBeenCalled();
+
+  await evaluate("second()");
+  view.rerender(box({ ...PAUSE, frameId: 11, generation: 2 }));
+  await done(1);
+  expect(onEvaluated).not.toHaveBeenCalled();
+
+  await evaluate("third()");
+  await done(2);
+  expect(onEvaluated).toHaveBeenCalledTimes(1);
+});

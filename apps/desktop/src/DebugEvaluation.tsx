@@ -109,11 +109,14 @@ export function EvaluationResult({
 export function EvaluateBox({
   inspection,
   language = "csharp",
+  onFinished,
   onEvaluated,
 }: {
   inspection?: VariableInspection;
   language?: DebugLanguage;
-  /** Called once an evaluation has run, which may have changed the script's state. */
+  /** Called once any evaluation has run, which may have changed the script's state. */
+  onFinished?: () => void;
+  /** Called as well if the pause and frame it was asked in are still shown. */
   onEvaluated?: () => void;
 }) {
   const [text, setText] = useState("");
@@ -124,6 +127,10 @@ export function EvaluateBox({
     : undefined;
   const current = entry && entry.key === key ? entry : undefined;
   const pending = current !== undefined && current.result === undefined;
+  const latestKey = useRef(key);
+  useLayoutEffect(() => {
+    latestKey.current = key;
+  }, [key]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -137,7 +144,8 @@ export function EvaluateBox({
       hover: false,
     }).catch((reason): DebugEvaluation => ({ kind: "error", message: String(reason) }));
     setEntry((latest) => (latest?.serial === id ? { ...latest, result } : latest));
-    onEvaluated?.();
+    onFinished?.();
+    if (latestKey.current === key && serial.current === id) onEvaluated?.();
   }
 
   return (

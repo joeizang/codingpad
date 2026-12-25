@@ -8,7 +8,7 @@ import "monaco-editor/languages/definitions/csharp/register.js";
 import "monaco-editor/languages/definitions/sql/register.js";
 import "monaco-editor/languages/definitions/typescript/register.js";
 import "monaco-editor/languages/definitions/rust/register.js";
-import { scriptLanguageDetails } from "./scriptLanguages";
+import { scriptLanguageDetails, supportsDebugging, supportsDebugInspection } from "./scriptLanguages";
 import { createSqlCompletions } from "./sqlCompletions";
 import { editorOptionsForLanguage } from "./editorOptions";
 import type { ConnectionSchema } from "./schema";
@@ -243,7 +243,7 @@ export default function CodeEditor({
   pausedLineRef.current = pausedLine;
   const inspectedLineRef = useRef(inspectedLine);
   inspectedLineRef.current = inspectedLine;
-  const inspectionKey = inspection && language === "csharp"
+  const inspectionKey = inspection && supportsDebugInspection(language)
     ? JSON.stringify([inspection.scriptId, inspection.generation, inspection.frameId])
     : null;
   const debugLookup = useMemo(
@@ -410,10 +410,10 @@ export default function CodeEditor({
     const currentEditor = editorRef.current;
     if (!currentEditor) return;
     const decorations: monaco.editor.IModelDeltaDecoration[] = [];
-    const breakpoints = language === "csharp" ? breakpointsRef.current : EMPTY_BREAKPOINTS;
+    const breakpoints = supportsDebugging(language) ? breakpointsRef.current : EMPTY_BREAKPOINTS;
     const byLine = new Map(breakpoints.map((breakpoint) => [breakpoint.line, breakpoint]));
-    const paused = language === "csharp" ? pausedLineRef.current : null;
-    const inspected = language === "csharp" ? inspectedLineRef.current : null;
+    const paused = supportsDebugging(language) ? pausedLineRef.current : null;
+    const inspected = supportsDebugging(language) ? inspectedLineRef.current : null;
     const lines = new Set([...byLine.keys(), paused, inspected]);
     for (const line of lines) {
       if (line == null || line < 1) continue;
@@ -433,7 +433,9 @@ export default function CodeEditor({
       if (breakpoint) {
         tooltip.push(breakpoint.condition ? `Condition: ${breakpoint.condition}` : "Breakpoint");
         if (breakpoint.error) tooltip.push(`Condition error: ${breakpoint.error}`);
-        tooltip.push("Right-click or press Shift+F9 on this line to edit");
+        if (supportsDebugInspection(language)) {
+          tooltip.push("Right-click or press Shift+F9 on this line to edit");
+        }
       }
       decorations.push({
         range: new monaco.Range(line, 1, line, 1),
@@ -458,13 +460,13 @@ export default function CodeEditor({
   }, [language, breakpoints, pausedLine, inspectedLine]);
 
   useEffect(() => {
-    if (language === "csharp" && pausedLine !== null && pausedLine !== undefined && pausedLine >= 1) {
+    if (supportsDebugging(language) && pausedLine !== null && pausedLine !== undefined && pausedLine >= 1) {
       editorRef.current?.revealLineInCenter?.(pausedLine);
     }
   }, [language, pausedLine]);
 
   useEffect(() => {
-    if (language === "csharp" && inspectedLine !== null && inspectedLine !== undefined && inspectedLine >= 1) {
+    if (supportsDebugging(language) && inspectedLine !== null && inspectedLine !== undefined && inspectedLine >= 1) {
       editorRef.current?.revealLineInCenter?.(inspectedLine);
     }
   }, [language, inspectedLine]);
@@ -638,7 +640,7 @@ export default function CodeEditor({
         const position = editor.getPosition?.();
         if (position) onCursorRef.current?.(position.lineNumber, position.column);
         const breakpointContextKey = "codingpadBreakpointAtCursor";
-        const breakpointAtCursor = language === "csharp"
+        const breakpointAtCursor = supportsDebugInspection(language)
           ? editor.createContextKey<boolean>(breakpointContextKey, false)
           : undefined;
         const hasBreakpoint = (line: number | undefined) =>
@@ -677,7 +679,7 @@ export default function CodeEditor({
         const glyphTarget = monaco.editor.MouseTargetType?.GUTTER_GLYPH_MARGIN;
         const mouseDown = editor.onMouseDown?.((event) => {
           const line = event.target.position?.lineNumber;
-          if (language === "csharp" && event.target.type === glyphTarget && line && event.event.leftButton) {
+          if (supportsDebugging(language) && event.target.type === glyphTarget && line && event.event.leftButton) {
             onToggleBreakpointRef.current?.(line);
           }
         });
@@ -687,12 +689,12 @@ export default function CodeEditor({
         };
         const contextMenu = editor.onContextMenu?.((event) => {
           const line = event.target.position?.lineNumber;
-          if (language === "csharp" && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
+          if (supportsDebugInspection(language) && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
             event.event.preventDefault();
             onEditBreakpointRef.current?.(line);
           }
         });
-        const breakpointActions = language === "csharp" ? [
+        const breakpointActions = supportsDebugging(language) ? [
           editor.addAction({
             id: "codingpad.toggleBreakpoint",
             label: "Toggle Breakpoint",
@@ -702,6 +704,8 @@ export default function CodeEditor({
               if (position) onToggleBreakpointRef.current?.(position.lineNumber);
             },
           }),
+        ] : [];
+        if (supportsDebugInspection(language)) breakpointActions.push(
           editor.addAction({
             id: "codingpad.editBreakpointCondition",
             label: "Edit Breakpoint Condition…",
@@ -718,7 +722,7 @@ export default function CodeEditor({
             contextMenuGroupId: "debug",
             run: editBreakpoint,
           }),
-        ] : [];
+        );
         const suggest = editor.addAction({
           id: "codingpad.triggerSuggest",
           label: "Trigger Suggestions",

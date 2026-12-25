@@ -86,6 +86,8 @@ import {
 import type { Sample } from "./samples";
 import {
   SCRIPT_LANGUAGES, languageLabel, scriptLanguage, scriptLanguageDetails, type ScriptLanguage,
+  supportsDebugging,
+  supportsDebugInspection,
 } from "./scriptLanguages";
 import {
   formatResultsText,
@@ -760,7 +762,7 @@ export default function App() {
     change: (breakpoints: EditorBreakpoint[]) => EditorBreakpoint[],
   ) {
     const target = scriptsRef.current.find((item) => item.id === scriptId);
-    if (!target || scriptLanguage(target) !== "csharp") return;
+    if (!target || !supportsDebugging(scriptLanguage(target))) return;
     const breakpoints = change(target.breakpoints);
     if (breakpoints === target.breakpoints) return;
     const apply = (item: Script) => ({ ...item, breakpoints });
@@ -803,7 +805,8 @@ export default function App() {
       closing
     )
       return;
-    if (scriptLanguage(script) !== "csharp") return;
+    const language = scriptLanguage(script);
+    if (!supportsDebugging(language)) return;
     running.current.add(script.id);
     const version = (generation.current.get(script.id) ?? 0) + 1;
     generation.current.set(script.id, version);
@@ -946,7 +949,7 @@ export default function App() {
       }>("debug_script", {
         scriptId: script.id,
         source: script.source,
-        language: "csharp",
+        language,
         path: script.path ?? null,
         breakpoints: script.breakpoints,
         onEvent,
@@ -1668,7 +1671,7 @@ export default function App() {
     if (active.debug?.state === "paused") {
       void continueDebug(active);
     } else if (
-      scriptLanguage(active) === "csharp" &&
+      supportsDebugging(scriptLanguage(active)) &&
       !active.running &&
       !active.controlling &&
       installProgress === null
@@ -1817,7 +1820,8 @@ export default function App() {
         ? "Could not copy results to the clipboard"
         : "Copy results";
   const diagnostics = intelligenceLabel(intelligence);
-  const debuggable = language === "csharp";
+  const debuggable = supportsDebugging(language);
+  const debugInspectable = supportsDebugInspection(language);
   const debugStepDisabled =
     !active.debug ||
     active.debug.state !== "paused" ||
@@ -2004,7 +2008,7 @@ export default function App() {
               title={
                 debuggable
                   ? "Debug script (F5)"
-                  : "Debugging is currently available for C# scripts"
+                  : "Debugging is currently available for Python and C# scripts"
               }
               onClick={() => void debugScript(active)}
             >
@@ -2234,7 +2238,7 @@ export default function App() {
                   breakpoints={active.breakpoints}
                   pausedLine={active.debug?.pausedLine ?? null}
                   inspectedLine={inspectedLine}
-                  inspection={active.debug ? frameInspection(active.debug, debugPause) : undefined}
+                  inspection={active.debug && debugInspectable ? frameInspection(active.debug, debugPause) : undefined}
                   toolchainVersion={toolchainVersion}
                   sqlSchema={schemaState.schema}
                   dataRevision={schemaRevision}
@@ -2268,6 +2272,7 @@ export default function App() {
                   frames={active.debug.frames}
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}
+                  inspectable={debugInspectable}
                   inspection={debugPause}
                   onSelectFrame={(frame) => selectDebugFrame(active, frame)}
                 />

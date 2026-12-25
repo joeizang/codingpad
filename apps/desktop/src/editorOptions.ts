@@ -1,4 +1,5 @@
 import type * as monaco from "monaco-editor/editor/editor.api.js";
+import { supportsDebugging } from "./scriptLanguages";
 
 /** Options for every script editor. */
 export const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
@@ -25,12 +26,12 @@ export const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions 
   suggestOnTriggerCharacters: true,
 };
 
-/** Per-language editor options (enables the breakpoint glyph margin for C#). */
+/** Per-language editor options (enables the breakpoint glyph margin where Debug is available). */
 export function editorOptionsForLanguage(
   language: string,
 ): monaco.editor.IStandaloneEditorConstructionOptions {
   return {
     ...EDITOR_OPTIONS,
-    glyphMargin: language === "csharp",
+    glyphMargin: supportsDebugging(language),
   };
 }

@@ -17,6 +17,15 @@ export function scriptLanguage({ path, name }: { path?: string; name: string }) 
   return SCRIPT_LANGUAGES.find((language) => language.extension === extension)?.id ?? "plaintext";
 }
 
+export function supportsDebugging(id: string) {
+  return id === "python" || id === "csharp";
+}
+
+/** Whether a pause also has Variables, hover and Evaluate, and breakpoints can have conditions. */
+export function supportsDebugInspection(id: string) {
+  return id === "csharp";
+}
+
 export function languageLabel(id: string) {
   return scriptLanguageDetails(id)?.name ?? "Text";
 }

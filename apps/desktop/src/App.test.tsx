@@ -2260,7 +2260,10 @@ test("opening Find at <=640px, resizing to wide, and pressing Escape keeps wide 
   expect(sidebar).toHaveAttribute("hidden");
 });
 
-test("Debug button is disabled for Python, enables for C#, pauses at breakpoints, continues with F5/button, and Run ignores breakpoints", async () => {
+test.each([
+  ["Python", "python"],
+  ["C#", "csharp"],
+] as const)("%s scripts pause at breakpoints, continue with F5/button, and Run ignores breakpoints", async (name, language) => {
   let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
   let resolveDebug: ((value: { ok: boolean }) => void) | undefined;
 
@@ -2283,16 +2286,16 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
 
   render(<App />);
 
-  // Initial Python tab: Debug button is disabled with a tooltip.
-  const initialDebug = screen.getByRole("button", { name: /^Debug/ });
-  expect(initialDebug).toBeDisabled();
-  expect(initialDebug).toHaveAttribute(
+  // Debug is disabled with a tooltip for a language that has no debugger yet.
+  createScript("TypeScript");
+  const unsupportedDebug = screen.getByRole("button", { name: /^Debug/ });
+  expect(unsupportedDebug).toBeDisabled();
+  expect(unsupportedDebug).toHaveAttribute(
     "title",
-    "Debugging is currently available for C# scripts",
+    "Debugging is currently available for Python and C# scripts",
   );
 
-  // Create a C# script: Debug button becomes enabled.
-  createScript("C#");
+  createScript(name);
   const debugButton = screen.getByRole("button", { name: /^Debug/ });
   expect(debugButton).toBeEnabled();
   expect(debugButton).toHaveAttribute("title", "Debug script (F5)");
@@ -2308,7 +2311,7 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
   await waitFor(() =>
     expect(invoke).toHaveBeenCalledWith(
       "run_script",
-      expect.objectContaining({ language: "csharp" }),
+      expect.objectContaining({ language }),
     ),
   );
   expect(invoke).not.toHaveBeenCalledWith("debug_script", expect.anything());
@@ -2319,7 +2322,7 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
     expect(invoke).toHaveBeenCalledWith(
       "debug_script",
       expect.objectContaining({
-        language: "csharp",
+        language,
         breakpoints: [{ line: 2 }, { line: 4 }],
       }),
     ),
@@ -2342,7 +2345,7 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
   });
   expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("2");
   expect(continueButton).toBeEnabled();
-  const editorPane = screen.getByRole("region", { name: "C# editor" });
+  const editorPane = screen.getByRole("region", { name: `${name} editor` });
   expect(within(editorPane).getByText("Paused on line 2")).toBeInTheDocument();
 
   // Click Continue -> invokes debug_continue with the paused threadId.
@@ -2391,6 +2394,52 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
   expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("");
   expect(screen.getByRole("button", { name: /^Debug/ })).toBeEnabled();
   expect(within(screen.getByRole("region", { name: "Results" })).getByRole("status")).toHaveTextContent("Finished");
+});
+
+test("a paused Python script shows its call stack, without inspection", async () => {
+  let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_script") {
+      debugChannel = args?.onEvent as typeof debugChannel;
+      return await new Promise(() => {});
+    }
+    return undefined;
+  });
+
+  render(<App />);
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  await waitFor(() => expect(debugChannel).toBeDefined());
+  const frame = { column: 1, source: "/work/script.py", script: true };
+  const frames = [
+    { ...frame, id: 2, name: "add", line: 3 },
+    { ...frame, id: 3, name: "<module>", line: 7 },
+  ];
+  act(() =>
+    debugChannel!.onmessage({
+      kind: "paused",
+      generation: 1,
+      threadId: 1,
+      line: 3,
+      source: "/work/script.py",
+      reason: "breakpoint",
+      frames,
+      allFrames: frames,
+    }),
+  );
+
+  const panel = screen.getByRole("complementary", { name: "Debugger" });
+  expect(within(panel).getByRole("region", { name: "Call stack" })).toBeInTheDocument();
+  expect(within(panel).queryByRole("region", { name: "Variables" })).not.toBeInTheDocument();
+  expect(within(panel).queryByRole("region", { name: "Evaluate" })).not.toBeInTheDocument();
+  expect(screen.getByTestId("editor-inspection")).toBeEmptyDOMElement();
+  expect(invoke).not.toHaveBeenCalledWith("debug_scopes", expect.anything());
+
+  fireEvent.click(within(panel).getByRole("button", { name: /<module>/ }));
+  expect(screen.getByTestId("editor-inspected-line")).toHaveTextContent("7");
+  fireEvent.keyDown(window, { key: "F10" });
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("debug_step_over", expect.objectContaining({ threadId: 1 })),
+  );
 });
 
 test.each(["paused", "running"])("Stop clears %s debug state and ignores a late pause", async (state) => {

@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -895,6 +896,105 @@ os.getpid()
             json.loads(self.process.stdout.readline())["error"]["code"], -32600
         )
         self.assertTrue(self.run_script("42")[-1]["result"]["ok"])
+
+
+class DebugChannelTests(unittest.TestCase):
+    """The kernel under a debugger, which owns its standard streams."""
+
+    def start(self, **environment):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        folder = Path(directory.name)
+        shutil.copy(ROOT / "kernels/python/kernel.py", folder / "kernel.py")
+        shutil.copytree(
+            ROOT / "runtimes/python/codingpad", folder / "runtime/codingpad"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-u", "-X", "utf8", str(folder / "kernel.py")],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, **environment},
+        )
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_speaks_the_protocol_over_an_authenticated_socket(self):
+        token = os.urandom(32)
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        listener.settimeout(10)
+        process = self.start(
+            CODINGPAD_KERNEL_PORT=str(listener.getsockname()[1]),
+            CODINGPAD_KERNEL_TOKEN=token.hex(),
+            DEBUGPY_RUNNING="true",
+        )
+        channel, _ = listener.accept()
+        self.addCleanup(channel.close)
+        channel.settimeout(10)
+        received = b""
+        while len(received) < 32:
+            received += channel.recv(32 - len(received))
+        self.assertEqual(received, token)
+
+        path = "/scripts/näme [1].py"
+        source = (
+            "import os\n"
+            "print('héllo')\n"
+            "os.write(1, b'native\\n')\n"
+            "dump([k for k in os.environ if k.startswith(('CODINGPAD_KERNEL', 'DEBUGPY'))])\n"
+            "dump(__file__)\n"
+            "raise ValueError('no')\n"
+        )
+        lines = channel.makefile("r", encoding="utf-8", newline="\n")
+        self.addCleanup(lines.close)
+        request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "run",
+            "params": {"source": source, "source_path": path},
+        }
+        channel.sendall((json.dumps(request) + "\n").encode())
+        messages = []
+        while not messages or "id" not in messages[-1]:
+            messages.append(json.loads(lines.readline()))
+        self.assertEqual(messages[-1]["result"], {"ok": False})
+        text = "".join(
+            message["params"]["text"]
+            for message in messages
+            if message.get("method") == "stream"
+        )
+        self.assertEqual(text, "héllo\nnative\n")
+        environment, file, error = (
+            message["params"]["node"]
+            for message in messages
+            if message.get("method") == "dump"
+        )
+        # The token stays out of the script's reach, and of its child processes.
+        self.assertEqual(environment["items"], [])
+        self.assertEqual(file["v"], "<codingpad>")
+        self.assertEqual(
+            [(frame["file"], frame["line"], frame["script"]) for frame in error["traceback"]],
+            [(path, 6, True)],
+        )
+
+        # Closing the channel ends the kernel, with nothing on the real stdout.
+        channel.shutdown(socket.SHUT_RDWR)
+        output, _ = process.communicate(timeout=10)
+        self.assertEqual(output, "")
+
+    def test_refuses_an_incomplete_channel(self):
+        for environment in (
+            {"CODINGPAD_KERNEL_PORT": "1"},
+            {"CODINGPAD_KERNEL_TOKEN": "00" * 32},
+            {"CODINGPAD_KERNEL_PORT": "1", "CODINGPAD_KERNEL_TOKEN": "00"},
+        ):
+            with self.subTest(environment):
+                _, errors = self.start(**environment).communicate(timeout=10)
+                self.assertIn("Invalid CodingPad kernel channel environment", errors)
 
 
 if __name__ == "__main__":

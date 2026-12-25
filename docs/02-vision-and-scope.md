@@ -26,9 +26,8 @@ Decision numbers (D#) refer to [04-open-questions.md](04-open-questions.md). Ter
 - **Secrets:** OS vault, with `secret("name")` (D23).
 - **CLI:** `cpad run <script>` (D28), and `cpad mcp`, a local MCP server for the user's own agents, from 0.8 (D64, D76).
 - **Learners:** built-in samples plus a bundled SQLite sample database (D14).
-- **Platforms:** Development and milestone acceptance target Linux and Windows
-  (D13, D62). macOS release installers and Homebrew distribution resume in M5.8
-  (D71).
+- **Platforms:** Development, milestone acceptance, and releases target Linux and
+  Windows only. macOS is shelved, and the Homebrew cask stays at 0.4.0 (D85).
 - **Distribution:** GitHub Releases, unsigned at first, with an update notice instead of an auto-updater (D29, D30).
 
 ## Milestones (D33, D34, D64, D74, D76)
@@ -43,7 +42,7 @@ Builds and tests run with `just`, locally and in GitHub Actions on Linux and Win
 | M5 | TypeScript (Bun) kernel | 0.2 |
 | M6 | Rust kernel, shared build cache | 0.3 |
 | M9 | C# debugger: Debug button, breakpoints, stepping, variables, call stack, conditional breakpoints, hover values, evaluate box, bundled dncdbg (D78–D84) | 0.4 |
-| M10 | Python debugger, same feature set | 0.5 |
+| M10 | Python debugger, same feature set | 0.6 |
 | M11 | Rust debugger, same feature set | 0.6 |
 | M12 | TypeScript debugger, same feature set | 0.7 |
 | M7 | MCP server: `cpad mcp` over stdio for the user's own agents, dump previews with paging, agent-gated connections, `Agent` library folder (D64–D70) | 0.8 |
@@ -52,7 +51,9 @@ Builds and tests run with `just`, locally and in GitHub Actions on Linux and Win
 1.0 is not assigned to a milestone yet; it is reserved for a weighty milestone (D76).
 
 ## Debugger (D76–D82)
-Every language except SQL gets a debugger, one per release: C#, then Python, Rust and TypeScript.
+C# debugging shipped in 0.4. Python and Rust debugging ship together in 0.6,
+and TypeScript debugging is planned for 0.7. SQL scripts run through the
+database connection without a kernel, so they have no debugger (D35, D76).
 - A separate **Debug** button (F5); Run ignores breakpoints. Desktop app only.
 - Margin breakpoints (conditional too), step over/into/out, continue, hover values, an evaluate box.
 - Variables (built from the dump tree) and the call stack in a side panel on the right, shown only while debugging.

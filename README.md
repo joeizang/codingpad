@@ -90,10 +90,11 @@ can pin other folders to keep frequently used scripts on hand.
 
 **Stop** discards the debug kernel and preserves the warm Run kernel's cached
 values. Debugging is available in the desktop app only. The Linux and Windows
-installers bundle the debug adapters: debugpy for Python and dncdbg for C#.
+installers bundle debugpy for Python, dncdbg for C#, and CodeLLDB for Rust.
 Python and Rust debugging ship in 0.6. TypeScript debugging is planned for 0.7.
-See the reference for [Python](TECHNICAL_REFERENCE.md#python-debugging-m10) and
-[C#](TECHNICAL_REFERENCE.md#c-debugging-m9) for Evaluate limits and adapter setup.
+See the debugger references for [Python](TECHNICAL_REFERENCE.md#python-debugging-m10),
+[C#](TECHNICAL_REFERENCE.md#c-debugging-m9), and
+[Rust](TECHNICAL_REFERENCE.md#rust-debugging-m11) for Evaluate limits and adapter setup.
 
 ## Debug a Rust script
 

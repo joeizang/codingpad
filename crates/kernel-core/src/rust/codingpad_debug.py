@@ -15,6 +15,7 @@ Rust writes them.
 
 import functools
 import itertools
+import json
 import math
 import re
 import struct
@@ -23,7 +24,11 @@ import time
 
 import lldb
 
+# Windows debug information doesn't give the types of a map's entries.
+TYPED_ENTRIES = sys.platform != "win32"
 MAX_STRING = 1 << 20
+# LLDB cuts off a string after 1,024 characters.
+MAX_SHOWN = 1_000
 MAX_NODES_DEEP = 40
 # Well within the time CodingPad waits for an evaluation.
 SEARCH_SECONDS = 5
@@ -491,17 +496,17 @@ def index(value, key, positional):
 
 
 def map_entry(value, key):
+    if not TYPED_ENTRIES:
+        raise DebugError("Maps can't be searched on Windows.")
     if "BTreeMap<" in type_name(value).split("HashMap<")[0]:
         key_type, value_type = btree_types(value)
         entries = btree_entries(value)
-    elif HASHES:
+    else:
         table = HashTable(value)
         (key_type, key_offset), (value_type, value_offset) = table.fields()
         entries = (
             (address + key_offset, address + value_offset) for address in table.entries()
         )
-    else:
-        raise DebugError("Maps can't be searched on Windows.")
     deadline = time.monotonic() + SEARCH_SECONDS
     matches = None
     for key_address, value_address in entries:
@@ -572,7 +577,25 @@ def string_layout(value):
     return pointer.GetLoadAddress() - start, length.GetLoadAddress() - start
 
 
+def variant_method(variant, name):
+    """A method of a variant that isn't in a variable. Only `None` has enough in
+    its name to answer."""
+    if variant.path.split("::")[-2:] not in (["None"], ["Option", "None"]):
+        if variant.name.isupper():
+            raise unknown(variant.path)
+        raise DebugError(
+            f"Can't call `{name}` on `{variant.path}`: the debugger has no value for it."
+        )
+    if name in ("is_none", "is_some"):
+        return Scalar("bool", name == "is_none")
+    if name == "unwrap":
+        raise DebugError("unwrap() would panic: the value is `None`.")
+    raise DebugError(NO_CALLS.format(name))
+
+
 def method(value, name):
+    if isinstance(value, Variant):
+        return variant_method(value, name)
     if name in ("len", "is_empty"):
         text = scalar(value)
         found = collection(value)
@@ -616,17 +639,26 @@ def mismatched(left, right):
     return DebugError(f"Mismatched types: {described(left)} and {described(right)}.")
 
 
+def same_type(left, right):
+    """Whether two settled types can be one. LLDB shows a usize variable as the
+    unsigned integer of its size, and an isize as the signed one."""
+    bits = Context.target.GetAddressByteSize() * 8
+    fixed = {"usize": f"u{bits}", "isize": f"i{bits}"}
+    return fixed.get(left, left) == fixed.get(right, right)
+
+
 def numbers(left, right):
-    """Give two numbers one kind. LLDB can't tell usize from u64, so integers of
-    different types are allowed together and the result has the left one's."""
+    """Give two numbers one kind. Only a literal takes the other one's."""
+    settled = [value.kind for value in (left, right) if value.kind not in ("int", "float")]
+    if len(settled) == 2 and not same_type(*settled):
+        raise mismatched(left, right)
     if is_integer(left) and is_integer(right):
-        kind = right.kind if left.kind == "int" else left.kind
-        return kind, left.value, right.value
+        return settled[0] if settled else "int", left.value, right.value
     if any(value.kind in INTEGERS for value in (left, right)):
         raise mismatched(left, right)
     if not all(is_integer(value) or is_float(value) for value in (left, right)):
         raise mismatched(left, right)
-    typed = next((value.kind for value in (left, right) if value.kind in FLOATS), "float")
+    typed = settled[0] if settled else "float"
     return typed, Scalar(typed, float(left.value)).value, Scalar(typed, float(right.value)).value
 
 
@@ -698,8 +730,9 @@ def arithmetic(operator, left, right):
         if not 0 <= second.value < INTEGERS[kind][1]:
             raise DebugError(f"attempt to {ACTIONS[operator]} with overflow")
         if operator == ">>":
-            return Scalar(kind, first.value >> second.value)
-        return wrapped(kind, first.value << second.value)
+            return Scalar(first.kind, first.value >> second.value)
+        # Still a literal if it was one, so that it can take another type.
+        return Scalar(first.kind, wrapped(kind, first.value << second.value).value)
     kind, a, b = numbers(first, second)
     if kind in FLOATS or kind == "float":
         if operator in "&|^":
@@ -754,9 +787,10 @@ def unary(operator, value):
     if operator == "!":
         if found and found.kind == "bool":
             return Scalar("bool", not found.value)
+        if found and found.kind == "int":
+            return Scalar("int", ~found.value)
         if found and is_integer(found):
-            kind = "i32" if found.kind == "int" else found.kind
-            return wrapped(kind, ~found.value)
+            return wrapped(found.kind, ~found.value)
         raise DebugError("`!` needs a `bool` or an integer.")
     if found and is_float(found):
         return Scalar(found.kind, -found.value)
@@ -813,7 +847,7 @@ def compute(node, positional=False):
             return Scalar("bool", left)
         return Scalar("bool", truth(compute(node[3], positional)))
     first = compute(node[2] if operation in ("binary", "unary") else node[1], positional)
-    if isinstance(first, Variant) and operation != "binary":
+    if isinstance(first, Variant) and operation not in ("binary", "method"):
         raise unknown(first.path)
     if operation == "field":
         return field(first, node[2])
@@ -839,7 +873,13 @@ def shown(value):
         return checked(value)
     kind = value.kind
     if kind == "str":
-        return value.value.decode(errors="replace")
+        # LLDB ends a string at a NUL, and escapes some characters in its own way.
+        text = value.value.decode(errors="replace")
+        literal = json.dumps(text)
+        while len(literal) > MAX_SHOWN:
+            text = text[: len(text) * 9 // 10]
+            literal = json.dumps(text + "…")
+        return literal
     if kind == "int":
         fits = (name for name in ("i32", "i64", "i128", "u128") if in_range(name, value.value))
         kind = next(fits, None)
@@ -1040,10 +1080,8 @@ def btree_summary(value, _):
     return f"size={raw.GetChildMemberWithName('length').GetValueAsUnsigned()}"
 
 
-# HashMap and HashSet. Windows debug information doesn't give the type of their
-# entries, so there the toolchain's formatters stay in place.
-
-HASHES = sys.platform != "win32"
+# HashMap and HashSet. Without the types of their entries, the toolchain's
+# formatters stay in place.
 
 
 class HashTable:
@@ -1177,7 +1215,7 @@ def __lldb_init_module(debugger, _):
         f"type summary add -F {module}.char_summary -w CodingPad char32_t",
         f"type summary add -F {module}.float_summary -w CodingPad float double",
     ]
-    if HASHES:
+    if TYPED_ENTRIES:
         commands += [
             f"type synthetic add -l {module}.HashEntries -x {hashes} -w CodingPad",
             f"type summary add -e -F {module}.hash_summary -x {hashes} -w CodingPad",

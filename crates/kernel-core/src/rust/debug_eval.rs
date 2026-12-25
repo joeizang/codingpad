@@ -251,7 +251,13 @@ fn format_rust_variable(row: &mut Value, top_level: bool) {
     }
     let array = array_length(&raw_type);
     if raw_type.starts_with("char[") && value.starts_with('"') {
-        // A string literal given to Evaluate. LLDB has escaped it already.
+        // A string literal given to Evaluate, which the helper returned as JSON.
+        // It is ASCII, so LLDB has only escaped its quotes and backslashes.
+        let text = serde_json::from_str::<String>(&value)
+            .and_then(|literal| serde_json::from_str::<String>(&literal));
+        if let Ok(text) = text {
+            row["value"] = json!(json!(text).to_string());
+        }
         row["type"] = json!("&str");
         row["variablesReference"] = json!(0);
     } else if let Some(length) = array {
@@ -335,7 +341,10 @@ fn rust_type_name(name: &str, top_level: bool) -> String {
             name = name.replace(full, short);
         }
     }
-    name = name.replace("> >", ">>");
+    // Each pass leaves every other space.
+    while name.contains("> >") {
+        name = name.replace("> >", ">>");
+    }
 
     let mut result = String::with_capacity(name.len());
     let mut rest = name.as_str();
@@ -454,6 +463,14 @@ mod tests {
                 "RefCell<Vec<i32>>",
             ),
             (
+                "core::cell::RefCell<core::cell::RefCell<alloc::vec::Vec<int, alloc::alloc::Global> > >",
+                "RefCell<RefCell<Vec<i32>>>",
+            ),
+            (
+                "core::cell::Cell<core::cell::Cell<core::cell::Cell<core::cell::Cell<int> > > >",
+                "Cell<Cell<Cell<Cell<i32>>>>",
+            ),
+            (
                 "core::result::Result<i32, alloc::string::String>",
                 "Result<i32, String>",
             ),
@@ -484,9 +501,9 @@ mod tests {
         assert_eq!(formatted("&str", "\"\"")["value"], "\"\"");
         // It stops at a NUL, without the closing quote.
         assert_eq!(formatted("&str", "\"a")["value"], "\"a…\"");
-        // A literal in Evaluate is escaped already.
-        let literal = formatted("char[3]", r#""a\"b""#);
-        assert_eq!(literal["value"], r#""a\"b""#);
+        // A literal in Evaluate arrives as JSON that LLDB has escaped.
+        let literal = formatted("char[17]", r#""\"a\\\"\\u0000\\u00e9\"""#);
+        assert_eq!(literal["value"], r#""a\"\u0000é""#);
         assert_eq!(literal["type"], "&str");
     }
 

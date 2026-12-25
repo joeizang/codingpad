@@ -13,6 +13,10 @@ use tokio::{process::Command, sync::mpsc, task::JoinHandle, time::timeout};
 const SCRIPT_ID: &str = "rust-debug";
 /// Enough for a first build of the runtime crate on a busy machine.
 const WAIT: Duration = Duration::from_secs(120);
+/// Windows debug information doesn't give the types of a map's entries, so there
+/// maps can't be searched, and their sizes and entries aren't tested.
+#[cfg(windows)]
+const NO_MAP_SEARCH: &str = "Maps can't be searched on Windows.";
 /// How soon Stop has to have ended everything (D81).
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -577,9 +581,13 @@ async fn variables_show_rust_values_and_nothing_internal() {
         ("bytes", "[u8; 2]", "size=2"),
         ("points", "Vec<Point>", "size=2"),
         ("slice", "&[Point]", "size=1"),
+        #[cfg(not(windows))]
         ("hash", "HashMap<&str, i32>", "size=1"),
+        #[cfg(not(windows))]
         ("ages", "BTreeMap<String, u8>", "size=40"),
+        #[cfg(not(windows))]
         ("set", "BTreeSet<char>", "size=2"),
+        #[cfg(not(windows))]
         ("empty", "BTreeMap<i32, i32>", "size=0"),
     ] {
         let row = row(&locals, name);
@@ -603,19 +611,25 @@ async fn variables_show_rust_values_and_nothing_internal() {
                 ("[2]", "Rect{w:4}"),
             ]),
         ),
+        #[cfg(not(windows))]
         ("hash", pairs([("[0]", "(\"k\", 1)")])),
+        #[cfg(not(windows))]
         ("set", pairs([("[0]", "'a'"), ("[1]", "'b'")])),
+        #[cfg(not(windows))]
         ("empty", pairs([])),
     ] {
         let found = script.children(&pause, row(&locals, name)).await;
         assert_eq!(found, children, "{name}");
     }
     // Entries of a map in order, across its nodes.
-    let ages = script.children(&pause, row(&locals, "ages")).await;
-    let expected: Vec<_> = (0..40)
-        .map(|n| (format!("\"{n:02}\""), n.to_string()))
-        .collect();
-    assert_eq!(ages, expected);
+    #[cfg(not(windows))]
+    {
+        let ages = script.children(&pause, row(&locals, "ages")).await;
+        let expected: Vec<_> = (0..40)
+            .map(|n| (format!("\"{n:02}\""), n.to_string()))
+            .collect();
+        assert_eq!(ages, expected);
+    }
     let points = script
         .variables(&pause, row(&locals, "points"), 0, 100)
         .await
@@ -660,6 +674,9 @@ async fn collections_come_in_bounded_pages() {
         "println!(\"{} {} {} {}\", some.len(), holder.many.len(), tree.len(), hash.len());\n", // 9
         "println!(\"{} {}\", named.len(), set.len());\n",
     );
+    // The toolchain's formatter, which stays in place on Windows, is too slow for that.
+    #[cfg(windows)]
+    let source = &source.replace("200_000", "200");
     let mut script = Debugged::start(&supervisor, source, &[9]);
     let pause = script.pause().await;
     let locals = script.locals(&pause).await;
@@ -692,22 +709,37 @@ async fn collections_come_in_bounded_pages() {
         }
     }
 
+    #[cfg(not(windows))]
+    large_maps_can_be_paged_and_searched(&script, &pause, &locals).await;
+    #[cfg(windows)]
+    for expression in ["hash[&777]", "named[\"k9999\"]", "tree[&9998]"] {
+        let result = script.evaluate(&pause, expression).await;
+        assert_eq!(result["message"], NO_MAP_SEARCH, "{expression}: {result}");
+    }
+
+    script.resume().await;
+    assert!(script.finish().await.unwrap().ok);
+    supervisor.shutdown().await;
+}
+
+#[cfg(not(windows))]
+async fn large_maps_can_be_paged_and_searched(script: &Debugged, pause: &Pause, locals: &[Value]) {
     let tree = script
-        .variables(&pause, row(&locals, "tree"), 4_990, 100)
+        .variables(pause, row(locals, "tree"), 4_990, 100)
         .await
         .unwrap();
     assert_eq!(tree.len(), 10);
     assert_eq!(tree[9]["name"], "9998");
     assert_eq!(tree[9]["value"], "\"v4999\"");
     let hash = script
-        .variables(&pause, row(&locals, "hash"), 199_900, 100)
+        .variables(pause, row(locals, "hash"), 199_900, 100)
         .await
         .unwrap();
     assert_eq!(hash.len(), 100);
-    let entry = script.children(&pause, &hash[0]).await;
+    let entry = script.children(pause, &hash[0]).await;
     let number = |(_, value): &(String, String)| value.parse::<u32>().unwrap();
     assert_eq!(number(&entry[0]) + 1, number(&entry[1]));
-    let mut set = script.children(&pause, row(&locals, "set")).await;
+    let mut set = script.children(pause, row(locals, "set")).await;
     set.sort_by_key(|(_, value)| value.len());
     let set: Vec<_> = set.iter().map(|(_, value)| value.as_str()).collect();
     assert!(matches!(set[..], ["7", "107" | "207", "107" | "207"]));
@@ -718,15 +750,11 @@ async fn collections_come_in_bounded_pages() {
         ("named[\"k9999\"]", "9999"),
         ("tree[&9998]", "\"v4999\""),
     ] {
-        let result = script.evaluate(&pause, expression).await;
+        let result = script.evaluate(pause, expression).await;
         assert_eq!(result["value"], value, "{expression}: {result}");
     }
-    let missing = script.evaluate(&pause, "named[\"nope\"]").await;
+    let missing = script.evaluate(pause, "named[\"nope\"]").await;
     assert_eq!(missing["message"], "There is no entry with that key.");
-
-    script.resume().await;
-    assert!(script.finish().await.unwrap().ok);
-    supervisor.shutdown().await;
 }
 
 #[tokio::test]
@@ -982,17 +1010,33 @@ async fn evaluate_follows_the_rules_of_rust() {
         ("some.unwrap() + 1", "i32", "5"),
         ("some.is_some()", "bool", "true"),
         ("none == None", "bool", "true"),
+        ("None.is_none()", "bool", "true"),
+        ("None.is_some()", "bool", "false"),
+        ("Option::None.is_none()", "bool", "true"),
         ("color == Color::Green", "bool", "true"),
         ("color as i32", "i32", "1"),
         ("shape == Shape::Unit", "bool", "false"),
         ("unit == Shape::Unit", "bool", "true"),
+        #[cfg(not(windows))]
         ("hash[\"k\"][1]", "i32", "2"),
+        #[cfg(not(windows))]
         ("tree[&5]", "char", "'z'"),
         ("point.tags[0] == r#\"a\"#", "bool", "true"),
         ("LEVEL", "i32", "7"),
         ("inner::LEVEL + 1", "i32", "9"),
         ("'\\u{e9}'", "char", "'é'"),
         ("\"a\\\"b\"", "&str", "\"a\\\"b\""),
+        ("\"a\\0b\"", "&str", "\"a\\u0000b\""),
+        ("\"a\\0b\".len()", "u64", "3"),
+        ("\"é\\\\0\\u{1}\\n\"", "&str", "\"é\\\\0\\u0001\\n\""),
+        // Literals take the other side's type. A usize looks like a u64.
+        ("1i64 + 2", "i64", "3"),
+        ("byte & !1", "u8", "250"),
+        ("byte == 1 << 3", "bool", "false"),
+        ("1 << small + 9", "i32", "4"),
+        ("index + numbers.len()", "u64", "4"),
+        ("numbers.len() + index as u64", "u64", "4"),
+        ("small as isize + 1i64", "i64", "-6"),
         // The right side isn't reached.
         ("yes || nope", "bool", "true"),
     ] {
@@ -1003,6 +1047,16 @@ async fn evaluate_follows_the_rules_of_rust() {
             "{expression}: {result}"
         );
         assert_eq!(result["variablesReference"], 0, "{expression}");
+    }
+
+    // LLDB cuts off a long string, so the helper does it first.
+    for (character, most) in [("a", 1_000), ("é", 170)] {
+        let literal = format!("\"{}\"", character.repeat(1_900));
+        let result = script.evaluate(&pause, &literal).await;
+        let text: String = serde_json::from_str(result["value"].as_str().unwrap()).unwrap();
+        let shown = text.strip_suffix('…').unwrap();
+        assert!(shown.chars().all(|found| character.contains(found)));
+        assert!((most / 2..most).contains(&shown.chars().count()), "{text}");
     }
 
     // Results expand like variables, one level at a time.
@@ -1024,10 +1078,37 @@ async fn evaluate_follows_the_rules_of_rust() {
             "numbers[3]",
             "index out of bounds: the len is 3 but the index is 3",
         ),
+        #[cfg(not(windows))]
         ("hash[\"z\"]", "There is no entry with that key."),
+        #[cfg(windows)]
+        ("hash[\"k\"]", NO_MAP_SEARCH),
+        #[cfg(windows)]
+        ("tree[&5]", NO_MAP_SEARCH),
         ("byte + 10", "attempt to add with overflow"),
         ("index / 0", "attempt to divide by zero"),
         ("index + 1.5", "Mismatched types"),
+        ("small + 1i64", "Mismatched types: `i8` and `i64`."),
+        ("byte + 10i32", "Mismatched types: `u8` and `i32`."),
+        ("byte == small", "Mismatched types: `u8` and `i8`."),
+        (
+            "numbers.len() + 1i64",
+            "Mismatched types: `usize` and `i64`.",
+        ),
+        (
+            "numbers.len() + 1u32",
+            "Mismatched types: `usize` and `u32`.",
+        ),
+        ("third + pair.1.0", "Mismatched types: `f32` and `f64`."),
+        (
+            "None.unwrap()",
+            "unwrap() would panic: the value is `None`.",
+        ),
+        ("None.len()", "Can't call `len`."),
+        (
+            "Color::Red.is_some()",
+            "Can't call `is_some` on `Color::Red`: the debugger has no value for it.",
+        ),
+        ("inner::LIMIT.len()", "can't see constants"),
         ("point.x == \"3\"", "Mismatched types"),
         ("point == point", "can be compared"),
         ("color == Color::Blue", "There is no variant `Color::Blue`."),

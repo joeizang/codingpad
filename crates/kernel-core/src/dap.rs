@@ -1206,14 +1206,26 @@ impl BreakpointState {
     }
 
     /// Record that a breakpoint's condition failed, which turns it off for this
-    /// run. False if it is already off or no longer set. `apply_latest` then
-    /// removes it from the adapter.
-    pub(crate) async fn disable(&self, breakpoint: &DebugBreakpoint) -> bool {
+    /// run. `version` is the one `line_condition` got with it. False if it is
+    /// already off or no longer set.
+    ///
+    /// The debuggee has turned it off too. `apply_latest` therefore sends nothing
+    /// while others are set: debugpy clears a file's breakpoints before it sets
+    /// the new ones, and the running script would pass the others meanwhile.
+    pub(crate) async fn disable(&self, breakpoint: &DebugBreakpoint, version: u64) -> bool {
         let mut inner = self.inner.lock().await;
         if !inner.latest.contains(breakpoint) || !inner.disabled.insert(breakpoint.clone()) {
             return false;
         }
-        inner.version = inner.version.wrapping_add(1);
+        // Only a set sent since then can still have it turned on.
+        let resent = inner.version != version;
+        let others = inner
+            .latest
+            .iter()
+            .any(|other| !inner.disabled.contains(other));
+        if resent || !others {
+            inner.version = inner.version.wrapping_add(1);
+        }
         true
     }
 
@@ -3309,6 +3321,40 @@ mod tests {
         } });
         assert!(state.breakpoint_changed(&moved).await.is_none());
         assert_eq!(bound().await, [(1, Some(2)), (2, Some(3))]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_condition_is_resent_only_when_no_other_breakpoint_can_be_missed() {
+        let failing = |line| DebugBreakpoint {
+            line,
+            condition: Some("missing".into()),
+            revision: Some(line.into()),
+        };
+        let state = BreakpointState::new(&[failing(3), failing(4), 5.into()]);
+        let version = || async { state.inner.lock().await.version };
+
+        // The debuggee has turned it off, and line 5 must stay set throughout.
+        assert!(state.disable(&failing(3), 0).await);
+        assert!(!state.disable(&failing(3), 0).await);
+        assert!(!state.disable(&failing(9), 0).await);
+        assert_eq!(version().await, 0);
+
+        // An edit sent before the failure was known has the breakpoint turned on.
+        let edited = [failing(3), failing(4), 6.into()];
+        state.update(&edited).await.unwrap();
+        assert_eq!(version().await, 1);
+        assert!(state.disable(&failing(4), 0).await);
+        assert_eq!(version().await, 2);
+
+        // With no other left, the debuggee need not check the line any more.
+        state.update(&[failing(7)]).await.unwrap();
+        assert!(state.disable(&failing(7), 3).await);
+        assert_eq!(version().await, 4);
+
+        // Set again, it is tried again.
+        state.update(&[]).await.unwrap();
+        state.update(&[failing(7)]).await.unwrap();
+        assert!(state.disable(&failing(7), 6).await);
     }
 
     #[test]

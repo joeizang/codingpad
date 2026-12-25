@@ -440,11 +440,12 @@ class Inspector:
         """Whether to stop at a line, given its breakpoints. debugpy calls this
         as the condition, and would itself stop at a condition that fails."""
         caller = sys._getframe(1)
-        breakpoints = self._conditions.get(payload)
-        if breakpoints is None:
+        checked = self._conditions.get(payload)
+        if checked is None:
             decoded = json.loads(base64.b64decode(payload))
             breakpoints = [[item, None] for item in decoded["breakpoints"]]
-            self._conditions[payload] = breakpoints
+            checked = self._conditions[payload] = decoded["version"], breakpoints
+        version, breakpoints = checked
         stop = False
         for entry in list(breakpoints):
             breakpoint, code = entry
@@ -460,10 +461,11 @@ class Inspector:
                 if eval(code, _visible_names(caller)):
                     stop = True
             except BaseException as error:
-                # Report it once. The supervisor then removes the breakpoint.
+                # Report it once. It stays off, as the supervisor doesn't send
+                # the line again while other breakpoints are set.
                 if entry in breakpoints:
                     breakpoints.remove(entry)
-                self._report(breakpoint, _message(error))
+                self._report(breakpoint, version, _message(error))
         return stop
 
 

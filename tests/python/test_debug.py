@@ -63,7 +63,8 @@ class ConditionTests(unittest.TestCase):
                 self.reports.clear()
                 self.assertFalse(stops(payload(condition)))
                 self.assertFalse(stops(payload(condition)))
-                [(breakpoint, reported)] = self.reports
+                [(breakpoint, version, reported)] = self.reports
+                self.assertEqual(version, 1)
                 self.assertEqual(breakpoint, {"line": 1, "condition": condition})
                 self.assertTrue(reported.startswith(message), reported)
 
@@ -75,7 +76,7 @@ class ConditionTests(unittest.TestCase):
 
     def test_a_local_without_a_value_hides_the_global_of_that_name(self):
         self.assertFalse(self.inspector.stops(payload("shadowed == 7")))
-        [(_, message)] = self.reports
+        [(_, _, message)] = self.reports
         self.assertEqual(message, "NameError: name 'shadowed' is not defined")
         shadowed = 1
         self.assertTrue(self.inspector.stops(payload("shadowed == 1")))

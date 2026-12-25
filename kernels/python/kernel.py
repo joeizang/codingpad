@@ -642,7 +642,7 @@ def run(request):
                     {"runId": run_id, "nodeId": node_id, "node": node},
                 )
 
-            def report_condition(breakpoint, message):
+            def report_condition(breakpoint, version, message):
                 with _write_lock:
                     if debugging:
                         notify(
@@ -650,6 +650,7 @@ def run(request):
                             {
                                 "runId": run_id,
                                 "breakpoint": breakpoint,
+                                "version": version,
                                 "message": message,
                             },
                         )

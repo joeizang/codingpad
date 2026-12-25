@@ -45,7 +45,8 @@ pub(crate) fn watch_reply(
 
 /// The condition debugpy checks for a line, given all of its breakpoints. The
 /// helper reports a condition that fails, where debugpy would stop at it.
-/// `version` tells apart a breakpoint that was removed and then set again.
+/// `version` tells apart a breakpoint that was removed and then set again, and
+/// comes back in the report.
 pub(crate) fn line_condition(breakpoints: &[&DebugBreakpoint], version: u64) -> String {
     let payload = json!({ "version": version, "breakpoints": breakpoints });
     format!("{HELPER}.stops('{}')", STANDARD.encode(payload.to_string()))

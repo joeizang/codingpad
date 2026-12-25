@@ -1920,9 +1920,11 @@ impl Supervisor {
                             let breakpoint: DebugBreakpoint =
                                 serde_json::from_value(params["breakpoint"].clone())
                                     .map_err(|error| format!("Invalid kernel notification: {error}"))?;
+                            let version = params["version"].as_u64()
+                                .ok_or("Invalid kernel notification: no breakpoint version")?;
                             let text = params["message"].as_str().unwrap_or_default().to_owned();
                             // It may have been edited since, or reported by two threads.
-                            if !active.breakpoints.disable(&breakpoint).await {
+                            if !active.breakpoints.disable(&breakpoint, version).await {
                                 continue;
                             }
                             emit_dap_note(emit, format!(

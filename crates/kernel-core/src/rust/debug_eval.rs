@@ -383,7 +383,14 @@ pub(super) fn without_msvc_names(name: &str) -> String {
             format!("({})", arguments.join(", ").trim_end())
         }
     };
-    let rest = without_msvc_names(&inside[end + 1..]);
+    let rest = &inside[end + 1..];
+    // rustc's space between two closing brackets, of which this was the first.
+    let rest = if rest.starts_with(" >") {
+        &rest[1..]
+    } else {
+        rest
+    };
+    let rest = without_msvc_names(rest);
     format!("{}{written}{rest}", &name[..start])
 }
 
@@ -636,6 +643,7 @@ mod tests {
                 "&dyn Fn<(i32, u8), Output = bool>",
             ),
             ("unsafe$<ref$<u8> >", "unsafe &u8"),
+            ("core::cell::Cell<ref$<u8> >", "Cell<&u8>"),
             ("enum2$<core::result::Result<u8,never$> >", "Result<u8, !>"),
             // Neither cut short nor a name that rustc gives.
             ("ref$<str$", "ref$<str"),

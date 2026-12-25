@@ -823,6 +823,40 @@ async fn panics_and_exit_codes_are_reported_as_they_are_by_run() {
     supervisor.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_broken_runtime_channel_still_reports_earlier_output() {
+    if skip_without_debug_adapter("a_broken_runtime_channel_still_reports_earlier_output") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "use std::io::Write;\n",
+        "println!(\"before\");\n",
+        // Only the end of a run reports a line without its end.
+        "print!(\"unfinished line\");\n",
+        "std::io::stdout().flush().unwrap();\n",
+        "let variable = |name| std::env::var(name).unwrap();\n",
+        "let address = variable(\"CODINGPAD_RUST_OUTPUT\");\n",
+        "let mut channel = std::net::TcpStream::connect(address).unwrap();\n",
+        "channel.write_all(variable(\"CODINGPAD_RUST_TOKEN\").as_bytes()).unwrap();\n",
+        "channel.write_all(b\"not a frame\\n\").unwrap();\n",
+        "loop { std::thread::sleep(std::time::Duration::from_millis(10)); }\n",
+    );
+    let mut script = Debugged::start(&supervisor, source, &[]);
+    let error = script.finish().await.unwrap_err();
+    assert!(
+        error.contains("Could not read from the Rust script"),
+        "{error}"
+    );
+    assert_eq!(script.output("stdout"), "before\nunfinished line");
+
+    // The failed run is over, so the script can be debugged again.
+    let mut script = Debugged::start(&supervisor, "40 + 2\n", &[]);
+    assert!(script.finish().await.unwrap().ok, "{:#?}", script.events);
+    assert_eq!(script.dumps()[0]["v"], 42);
+    supervisor.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_signal_pauses_at_the_script_line_that_caused_it() {

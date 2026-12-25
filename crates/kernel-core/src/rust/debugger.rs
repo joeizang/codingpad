@@ -301,13 +301,15 @@ pub(crate) async fn debug(
         }
         ended => {
             session.terminate().await;
-            // Whatever noticed Stop first may not have been watching for Close.
-            if matches!(ended?, End::Closed) || *closed.borrow() {
-                return Err(CLOSED.into());
-            }
+            // However the run ended, keep what the script printed and cancel
+            // the query it may have been waiting for.
             output.read_all(&mut events);
             if let Err(error) = services.close_database().await {
                 events.stream("stderr", &format!("{error}\n"));
+            }
+            // Whatever noticed Stop first may not have been watching for Close.
+            if matches!(ended?, End::Closed) || *closed.borrow() {
+                return Err(CLOSED.into());
             }
             events.send("run_finished", json!({"ok": false}));
             return Ok((stopped(), events.dumps));

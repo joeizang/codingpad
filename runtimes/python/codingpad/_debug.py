@@ -11,7 +11,10 @@ import ast
 import base64
 import collections
 import ctypes
+import datetime
+import dis
 import enum
+import functools
 import inspect
 import json
 import signal
@@ -171,6 +174,99 @@ class _Pause:
             codingpad._registry = run
 
 
+class _Bindings:
+    """The names that code binds at a script's top level, by how it binds them."""
+
+    _DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+    def __init__(self):
+        self._defined = set()
+        self._imported = {}  # Each name's possible (module, attribute) origins.
+        self._starred = set()  # The modules of `from … import *`.
+        self._assigned = set()
+
+    def add(self, tree, names=None):
+        """Record what `tree` binds, or only `names` if other names are local."""
+        # Not a recursive visitor: a long expression is deeper than Python allows.
+        pending = [(tree, names)]
+        while pending:
+            node, names = pending.pop()
+            self._record(node, names)
+            body = names
+            if isinstance(node, (*self._DEFINITIONS, ast.Lambda)):
+                body = set()  # A `global` statement adds to it.
+            elif isinstance(node, ast.Global) and names is not None:
+                names.update(node.names)
+            children = []
+            for field, value in ast.iter_fields(node):
+                if isinstance(node, ast.comprehension) and field == "target":
+                    continue  # Local to the comprehension.
+                for child in value if isinstance(value, list) else [value]:
+                    if isinstance(child, ast.AST):
+                        children.append((child, body if field == "body" else names))
+            pending.extend(reversed(children))
+
+    def _record(self, node, names):
+        def is_ours(name):
+            return name is not None and (names is None or name in names)
+
+        if isinstance(node, self._DEFINITIONS):
+            if is_ours(node.name):
+                self._defined.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            module = getattr(node, "module", None)
+            for alias in node.names:
+                name = alias.asname or alias.name.partition(".")[0]
+                if name == "*":
+                    self._starred.add(module)
+                elif is_ours(name):
+                    self._imported.setdefault(name, []).append((module, alias.name))
+        else:
+            if isinstance(node, ast.Name):
+                name = node.id if isinstance(node.ctx, ast.Store) else None
+            elif isinstance(node, ast.MatchMapping):
+                name = node.rest
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+                name = node.name
+            else:
+                return
+            if is_ours(name):
+                self._assigned.add(name)
+
+    def defines(self, name, value, namespace):
+        """Whether `value` is there because of a definition or an import."""
+        kind = type(value)
+        if kind is types.ModuleType:
+            return True
+        if name not in self._assigned:
+            return (
+                name in self._defined
+                or name in self._imported
+                or self._is_import(name, value)
+            )
+        # The script does both, so look at which of them it did last.
+        if issubclass(kind, type):
+            origin = (_class_text(value, "__qualname__"), _class_module(value))
+            is_definition = origin == (name, "__main__")
+        elif kind is types.FunctionType:
+            is_definition = (
+                str.__str__(value.__qualname__) == name
+                and value.__globals__ is namespace
+            )
+        elif kind is types.BuiltinFunctionType:
+            is_definition = False
+        else:
+            return False
+        return (is_definition and name in self._defined) or self._is_import(name, value)
+
+    def _is_import(self, name, value):
+        origins = [(module, name) for module in self._starred]
+        return any(
+            _module_names(module).get(attribute) is value
+            for module, attribute in origins + self._imported.get(name, [])
+        )
+
+
 class _Scope:
     """The names of one of a frame's scopes, as they were when it was read."""
 
@@ -180,13 +276,18 @@ class _Scope:
 
 class Inspector:
     """Answers the supervisor about the paused script. `scope` holds the
-    script's globals before it runs, `labelled` marks output as Evaluate's, and
-    `report` sends the supervisor a failed breakpoint condition."""
+    script's globals before it runs, `tree` is its syntax tree, `labelled` marks
+    output as Evaluate's, and `report` sends the supervisor a failed breakpoint
+    condition."""
 
-    __slots__ = ("_initial", "_deadline", "_labelled", "_report", "_pause", "_conditions")
+    __slots__ = (
+        "_initial", "_bindings", "_deadline", "_labelled", "_report", "_pause", "_conditions"
+    )
 
-    def __init__(self, scope, deadline, labelled, report):
+    def __init__(self, scope, tree, deadline, labelled, report):
         self._initial = dict(scope)
+        self._bindings = _Bindings()
+        self._bindings.add(tree)
         self._deadline = deadline
         self._labelled = labelled
         self._report = report
@@ -262,7 +363,7 @@ class Inspector:
     def _is_shown(self, name, value, namespace, frame):
         # Python and debugpy also store values under names no script can use.
         if (
-            not isinstance(name, str)
+            type(name) is not str
             or not name.isidentifier()
             or name in _PYTHON_NAMES
             or name.startswith(_DEBUGGER_PREFIXES)
@@ -273,12 +374,7 @@ class Inspector:
         if self._initial.get(name, _MISSING) is value:
             return False  # `dump`, `db` and so on, unless the script replaced it.
         # The script's imports, functions and classes aren't its data.
-        kind = type(value)
-        if issubclass(kind, type):
-            return type.__getattribute__(value, "__name__") != name
-        if kind in _FUNCTIONS:
-            return value.__name__ != name
-        return kind is not types.ModuleType and kind.__module__ != "__future__"
+        return not self._bindings.defines(name, value, namespace)
 
     # Evaluate.
 
@@ -287,11 +383,20 @@ class Inspector:
 
         def work():
             try:
-                code = compile(text, "<evaluate>", "eval", dont_inherit=True)
+                tree = ast.parse(text, "<evaluate>", "eval")
+                code = compile(tree, "<evaluate>", "eval", dont_inherit=True)
             except SyntaxError:
-                _run(_compile_statement(text, frame), frame)
+                tree = ast.parse(text, "<evaluate>")
+                code = _compile_statement(tree, frame)
+            # What it assigns to the script's globals is data from now on.
+            is_top_level = frame.f_locals is frame.f_globals
+            self._bindings.add(
+                tree, None if is_top_level else set(frame.f_globals) - _local_names(frame)
+            )
+            value = _run(code, frame)
+            if isinstance(tree, ast.Module):
                 return {"message": _NO_VALUE}
-            return {"node": pause.dump(codingpad._tree, _run(code, frame))}
+            return {"node": pause.dump(codingpad._tree, value)}
 
         return self._limited(work)
 
@@ -352,10 +457,7 @@ class Inspector:
                     code = entry[1] = compile(
                         condition, "<condition>", "eval", dont_inherit=True
                     )
-                names = caller.f_globals
-                if caller.f_locals is not names:
-                    names = {**names, **caller.f_locals}
-                if eval(code, names):
+                if eval(code, _visible_names(caller)):
                     stop = True
             except BaseException as error:
                 # Report it once. The supervisor then removes the breakpoint.
@@ -390,12 +492,37 @@ def _find_frame(frame_id):
 
 
 def _local_names(frame):
-    code = frame.f_code
-    return {*code.co_varnames, *code.co_cellvars, *code.co_freevars}
+    return _code_local_names(frame.f_code)
 
 
-def _compile_statement(text, frame):
-    tree = ast.parse(text, "<evaluate>")
+@functools.lru_cache
+def _code_local_names(code):
+    names = frozenset((*code.co_varnames, *code.co_cellvars, *code.co_freevars))
+    if names.isdisjoint(code.co_names):
+        return names
+    # Since Python 3.12 they include the variables of comprehensions, while the
+    # rest of the function may use a global of the same name.
+    return names - {
+        instruction.argval
+        for instruction in dis.get_instructions(code)
+        if instruction.opname in ("LOAD_GLOBAL", "STORE_GLOBAL", "DELETE_GLOBAL")
+    }
+
+
+def _visible_names(frame):
+    """One namespace with the globals and locals that code in `frame` sees. At the
+    top level it is the script's own. Elsewhere it is a copy."""
+    if frame.f_locals is frame.f_globals:
+        return frame.f_globals
+    local = dict(frame.f_locals)
+    names = {**frame.f_globals, **local}
+    # A local without a value yet still hides a global of that name.
+    for name in _local_names(frame) - local.keys():
+        names.pop(name, None)
+    return names
+
+
+def _compile_statement(tree, frame):
     if frame.f_locals is not frame.f_globals and any(
         isinstance(target, ast.Name)
         for node in ast.walk(tree)
@@ -412,7 +539,7 @@ def _run(code, frame):
         return eval(code, frame.f_globals)
     # Nested functions and comprehensions only see globals, so one namespace has
     # to hold the frame's locals too. Copy what the code assigned back from it.
-    before = {**frame.f_globals, **frame.f_locals}
+    before = _visible_names(frame)
     names = dict(before)
     try:
         return eval(code, names)
@@ -442,7 +569,48 @@ def _assign(frame, assigned):
 
 # Reading values without running the script's code. `len(value)`, `vars(value)`
 # or `isinstance(value, …)` could each call something the script defines, so use
-# the built-in type's own methods, on the value's real type.
+# the built-in type's own methods, on the value's real type. A metaclass can do the
+# same to a class: `kind.__name__`, `type.__getattribute__(kind, "__name__")`, `==`
+# and `in` could all call it, so read a class through `type`'s own descriptors and
+# compare classes with `is`.
+
+
+def _class_attribute(kind, name):
+    return type.__dict__[name].__get__(kind)
+
+
+def _class_text(kind, name="__name__"):
+    # A plain copy, as a class can be named by a subclass of `str`.
+    return str.__str__(_class_attribute(kind, name))
+
+
+def _class_module(kind):
+    try:
+        module = _class_attribute(kind, "__module__")
+    except AttributeError:  # The script deleted it.
+        return ""
+    return module if type(module) is str else ""
+
+
+def _is_any(kind, kinds):
+    return any(kind is other for other in kinds)
+
+
+def _module_names(name):
+    """What an imported module contains, without calling its `__getattr__`."""
+    module = sys.modules.get(name)
+    if not issubclass(type(module), types.ModuleType):
+        return {}
+    return types.ModuleType.__dict__["__dict__"].__get__(module) or {}
+
+
+def _package(kind):
+    """The top-level package that `kind` comes from. Empty for a class that isn't
+    where it says it is, as a script can set any `__module__`."""
+    module = _class_module(kind)
+    if _module_names(module).get(_class_text(kind)) is not kind:
+        return ""
+    return module.partition(".")[0]
 
 
 def _builtin_base(kind, bases):
@@ -453,7 +621,8 @@ def _describe(pause, value):
     """A value's type, text and children, as a DAP variable. A string's text is
     a JSON string, with its `length` if it had to be cut."""
     kind = type(value)
-    row = {"type": kind.__name__, "variablesReference": 0}
+    type_name = _class_text(kind)
+    row = {"type": type_name, "variablesReference": 0}
     if issubclass(kind, str):
         text = str.__str__(value)
         if len(text) > codingpad._MAX_STRING:
@@ -463,12 +632,12 @@ def _describe(pause, value):
     try:
         row["value"] = _plain_text(value, kind)
     except Exception:
-        row["value"] = f"{kind.__name__} object"
+        row["value"] = f"{type_name} object"
     if row["value"] is not None:
         return row
     size = _size(value, kind)
     noun = "items" if _builtin_base(kind, _SEQUENCES) else "fields"
-    row["value"] = f"{kind.__name__} ({size} {noun})"
+    row["value"] = f"{type_name} ({size} {noun})"
     if size:
         row["variablesReference"] = pause.refer(value)
         row["indexedVariables" if noun == "items" else "namedVariables"] = size
@@ -482,7 +651,7 @@ def _plain_text(value, kind):
     if issubclass(type(kind), enum.EnumMeta):
         name = _attributes(value, kind).get("_name_")
         if type(name) is str:
-            return f"{kind.__name__}.{name}"
+            return f"{_class_text(kind)}.{name}"
     if kind is bool:
         return bool.__repr__(value)
     if issubclass(kind, int):
@@ -496,19 +665,25 @@ def _plain_text(value, kind):
     if base is not None:
         shown = base.__repr__(base.__getitem__(value, slice(_MAX_TEXT)))
         return _cut(shown) if base.__len__(value) <= _MAX_TEXT else f"{shown[:_MAX_TEXT]}…"
-    package = kind.__module__.partition(".")[0]
-    if kind in _PLAIN_TYPES or package in _PLAIN_MODULES:
+    package = _package(kind)
+    if kind is datetime.datetime or kind is datetime.time:
+        zone = value.tzinfo
+        if zone is not None and _package(type(zone)) not in _PLAIN_MODULES:
+            # The script's own time zone, whose repr is the script's too.
+            text = repr(value.replace(tzinfo=None))
+            return f"{text[:-1]}, tzinfo={_class_text(type(zone))} object)"
+    if _is_any(kind, _PLAIN_TYPES) or package in _PLAIN_MODULES:
         return _cut(repr(value))
     if package == "numpy" and not value.dtype.hasobject:
         return _cut(repr(value))
-    if kind in _FUNCTIONS:
-        return f"function {value.__name__}"
+    if _is_any(kind, _FUNCTIONS):
+        return f"function {str.__str__(value.__name__)}"
     if issubclass(kind, type):
-        return f"class {type.__getattribute__(value, '__name__')}"
+        return f"class {_class_text(value)}"
     if kind is types.ModuleType:
         return "module"
     if _size(value, kind) == 0 and _builtin_base(kind, (*_SEQUENCES, dict)) is None:
-        return f"{kind.__name__} object"
+        return f"{_class_text(kind)} object"
     return None
 
 
@@ -532,10 +707,14 @@ def _items(container, start, stop):
     base = _builtin_base(kind, _SEQUENCES)
     if base is None:
         return list(_attributes(container, kind).items())[start:stop]
-    fields = kind.__dict__.get("_fields") if base is tuple else None
-    named = type(fields) is tuple and len(fields) == tuple.__len__(container)
+    fields = _class_attribute(kind, "__dict__").get("_fields") if base is tuple else None
+    named = (
+        type(fields) is tuple
+        and len(fields) == tuple.__len__(container)
+        and all(type(field) is str for field in fields)
+    )
     return [
-        (str(fields[index]) if named else f"[{index}]", value)
+        (fields[index] if named else f"[{index}]", value)
         for index, value in enumerate(
             islice(base.__iter__(container), start, stop), start
         )
@@ -553,7 +732,7 @@ def _key_text(key):
         text = _plain_text(key, kind)
     except Exception:
         text = None
-    return text or f"{kind.__name__} object"
+    return text or f"{_class_text(kind)} object"
 
 
 def _attributes(value, kind):
@@ -562,8 +741,8 @@ def _attributes(value, kind):
     if issubclass(kind, BaseException):
         found["args"] = BaseException.args.__get__(value)
     dictionary = _MISSING
-    for owner in kind.__mro__:
-        own = owner.__dict__
+    for owner in _class_attribute(kind, "__mro__"):
+        own = _class_attribute(owner, "__dict__")
         if "__slots__" in own:
             for name, member in own.items():
                 if type(member) is types.MemberDescriptorType:
@@ -573,13 +752,11 @@ def _attributes(value, kind):
                         pass  # Not assigned yet.
         if dictionary is _MISSING and "__dict__" in own:
             dictionary = own["__dict__"]
-    if type(dictionary) in (types.GetSetDescriptorType, types.MemberDescriptorType):
+    if _is_any(type(dictionary), (types.GetSetDescriptorType, types.MemberDescriptorType)):
         dictionary = dictionary.__get__(value)
         if isinstance(dictionary, dict):
-            found.update(dict.items(dictionary))
+            for name, item in dict.items(dictionary):
+                if type(name) is str:  # Any other key's `__hash__` could be the script's.
+                    found[name] = item
     # SQLAlchemy's bookkeeping is hidden in dumps too.
-    return {
-        name: item
-        for name, item in found.items()
-        if type(name) is str and not name.startswith("_sa_")
-    }
+    return {name: item for name, item in found.items() if not name.startswith("_sa_")}

@@ -720,6 +720,7 @@ def run(request):
                 else:
                     scope[_debug.NAME] = _debug.Inspector(
                         scope,
+                        tree,
                         _evaluation_deadline,
                         lambda: evaluation_output(drain),
                         report_condition,

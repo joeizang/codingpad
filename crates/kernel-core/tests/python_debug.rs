@@ -1400,6 +1400,18 @@ from __future__ import annotations
 import json, collections, enum, datetime, pathlib
 from dataclasses import dataclass
 from typing import NamedTuple
+from math import sqrt as root
+
+def plain(function):
+    def wrapper(): return function()
+    return wrapper
+
+@plain
+def decorated(): return 1
+
+def make():
+    def work(): return 1
+    return work
 
 @dataclass
 class Person:
@@ -1462,6 +1474,7 @@ big = list(range(25_000))
 big_dict = {f"key {n}": n for n in range(1_250)}
 error = ValueError("bad", 3)
 action = helper
+work = make()
 db = "replaced"
 __version__ = "1.0"
 print("end")
@@ -1488,7 +1501,7 @@ async fn python_debug_shows_the_scripts_variables_without_running_its_code() {
         names(&locals).join(" "),
         "db nothing flag number huge ratio text long_text raw when color numbers empty pair \
          named_pair unique mixed person point loud loud_list nested big big_dict error action \
-         __version__"
+         work __version__"
     );
     for (name, kind, value) in [
         ("nothing", "NoneType", "None"),

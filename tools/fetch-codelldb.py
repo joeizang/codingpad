@@ -93,9 +93,28 @@ def safe_extract_zip(archive: Path, destination: Path) -> None:
 
 
 def required_files(os_name: str) -> list[str]:
+    """The programs and the libraries that they and LLDB's Python load."""
     if os_name == "windows":
-        return ["adapter/codelldb.exe", "lldb/bin/liblldb.dll", "lldb/bin/lldb-server.exe"]
-    return ["adapter/codelldb", "lldb/lib/liblldb.so", "lldb/bin/lldb-server"]
+        return [
+            "adapter/codelldb.exe",
+            "adapter/msdia140.dll",
+            "lldb/bin/liblldb.dll",
+            "lldb/bin/lldb-server.exe",
+            "lldb/bin/msvcp140.dll",
+            "lldb/bin/python3.dll",
+            "lldb/bin/python312.dll",
+            "lldb/bin/vcruntime140.dll",
+            "lldb/bin/vcruntime140_1.dll",
+            "lldb/DLLs/libcrypto-3-x64.dll",
+            "lldb/DLLs/libffi-8.dll",
+            "lldb/DLLs/libssl-3-x64.dll",
+        ]
+    return [
+        "adapter/codelldb",
+        "lldb/bin/lldb-server",
+        "lldb/lib/liblldb.so",
+        "lldb/lib/libpython312.so",
+    ]
 
 
 def set_executable(payload: Path) -> None:

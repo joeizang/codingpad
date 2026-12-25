@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { CircleAlert } from "lucide-react";
 import type { DebugLanguage } from "./debugExpression";
 import type { ExceptionFilter } from "./protocol";
@@ -70,6 +70,7 @@ export function ExceptionsMenu(props: Props) {
   const open = place !== null;
   const menu = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
+  const popover = useId();
   const active = exceptionFilters(props.language, props.selected).length > 0;
 
   useEffect(() => {
@@ -96,12 +97,19 @@ export function ExceptionsMenu(props: Props) {
         setPlace(null);
         button.current?.focus();
       }}
+      onBlur={(event) => {
+        // Nothing has focus after a click on a label or in another window.
+        const next = event.relatedTarget;
+        if (next && !event.currentTarget.contains(next)) setPlace(null);
+      }}
     >
       <button
         ref={button}
         type="button"
         className={`pane-action ${active ? "is-active" : ""}`}
+        aria-haspopup="dialog"
         aria-expanded={open}
+        aria-controls={popover}
         title={active ? "Debug pauses on exceptions" : "Choose the exceptions that pause Debug"}
         onClick={(event) => {
           const rect = event.currentTarget.getBoundingClientRect();
@@ -115,7 +123,7 @@ export function ExceptionsMenu(props: Props) {
         <span>Exceptions</span>
       </button>
       {place && (
-        <div className="exceptions-popover" style={place}>
+        <div id={popover} role="dialog" aria-label="Exceptions" className="exceptions-popover" style={place}>
           <ExceptionToggles {...props} />
         </div>
       )}

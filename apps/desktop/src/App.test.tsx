@@ -3087,6 +3087,36 @@ test("exceptions chosen before Debug go with it, and changes while debugging go 
   expect(all()).not.toBeChecked();
 });
 
+test("the exceptions popover closes when focus moves past it", () => {
+  invoke.mockResolvedValue(undefined);
+  render(<App />);
+  createScript("C#");
+  const button = screen.getByRole("button", { name: "Exceptions" });
+  expect(button).toHaveAttribute("aria-haspopup", "dialog");
+  expect(button).toHaveAttribute("aria-expanded", "false");
+
+  button.focus();
+  fireEvent.click(button);
+  const popover = screen.getByRole("dialog", { name: "Exceptions" });
+  expect(button).toHaveAttribute("aria-expanded", "true");
+  expect(button).toHaveAttribute("aria-controls", popover.id);
+
+  // Moving between the button and the choices keeps it, as does a click on a
+  // label, which leaves nothing focused for a moment.
+  const [first, last] = within(popover).getAllByRole("checkbox");
+  act(() => first.focus());
+  act(() => last.focus());
+  act(() => last.blur());
+  expect(popover).toBeInTheDocument();
+  act(() => last.focus());
+
+  const next = screen.getByRole("button", { name: "Debug" });
+  act(() => next.focus());
+  expect(popover).not.toBeInTheDocument();
+  expect(button).toHaveAttribute("aria-expanded", "false");
+  expect(next).toHaveFocus();
+});
+
 test("exceptions belong to one tab, and Python offers none", () => {
   invoke.mockResolvedValue(undefined);
   render(<App />);

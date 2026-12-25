@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type * as monaco from "monaco-editor/editor/editor.api.js";
+import type { DebugLanguage } from "./debugExpression";
 import { createDebugLookup, DebugHover } from "./DebugHover";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -18,7 +19,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
-function mount(language = "csharp", source = SOURCE) {
+function mount(source = SOURCE, language?: DebugLanguage) {
   const handlers: Record<string, (event?: unknown) => void> = {};
   const on = (name: string) => (handler: (event?: unknown) => void) => {
     handlers[name] = handler;
@@ -36,12 +37,7 @@ function mount(language = "csharp", source = SOURCE) {
     onDidChangeModelContent: on("edit"),
   } as unknown as monaco.editor.IStandaloneCodeEditor;
   const view = render(
-    <DebugHover
-      editor={{ current: editor }}
-      language={language}
-      inspection={PAUSE}
-      lookup={createDebugLookup(PAUSE)}
-    />,
+    <DebugHover editor={{ current: editor }} language={language} inspection={PAUSE} lookup={createDebugLookup(PAUSE)} />,
   );
   return {
     ...view,
@@ -78,7 +74,7 @@ test("resting on a name shows its value until Escape", async () => {
 
 test("a Python script's names are read by Python's rules", async () => {
   invoke.mockResolvedValue({ kind: "value", type: "str", value: '"Ada"', variablesReference: 0 });
-  const { point } = mount("python", 'print(f"hello {name}")  # greeting');
+  const { point } = mount('print(f"hello {name}")  # greeting', "python");
 
   for (const word of ["print", "hello", "greeting"]) {
     point(word);
@@ -88,6 +84,23 @@ test("a Python script's names are read by Python's rules", async () => {
   point("name");
   await wait();
   expect(screen.getByRole("tooltip")).toHaveTextContent('name"Ada"');
+});
+
+test("reads Rust source by the rules of Rust", async () => {
+  invoke.mockResolvedValue({ kind: "value", type: "&str", value: '"Ada"', variablesReference: 0 });
+  // In C#, the lifetime would start a character that runs to the end of the line.
+  const { point } = mount("let name: &'static str = person.title; name", "rust");
+  for (const word of ["static", "title", "let"]) {
+    point(word);
+    await wait();
+  }
+  expect(invoke).not.toHaveBeenCalled();
+  point("person");
+  await wait();
+  expect(invoke).toHaveBeenCalledWith("debug_evaluate", {
+    ...PAUSE, expression: "person", hover: true,
+  });
+  expect(screen.getByRole("tooltip")).toHaveTextContent('person"Ada"');
 });
 
 test("the pointer can move into the popover, and leaving closes it", async () => {

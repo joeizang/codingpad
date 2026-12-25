@@ -10,15 +10,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import shutil
 import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
 
+from bundle_config import BUNDLE_DIR, set_resources
+
 ROOT = Path(__file__).resolve().parent.parent
-BUNDLE_DIR = ROOT / "target" / "bundle-tools"
 
 VERSION = "1.8.23"
 WHEEL = f"debugpy-{VERSION}-py2.py3-none-any.whl"
@@ -59,24 +59,11 @@ def safe_extract_zip(archive: Path, destination: Path) -> None:
                 zf.extract(info, destination)
 
 
-def add_to_bundle_config() -> None:
+def prepare_bundle_config() -> None:
     dest = BUNDLE_DIR / "debugpy"
     fetch(dest, force=True)
-    BUNDLE_DIR.mkdir(parents=True, exist_ok=True)
-    config_path = BUNDLE_DIR / "tauri.conf.json"
-    config = {"bundle": {"resources": {}}}
-    if config_path.is_file():
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    # Keep the other adapters' entries, and replace any earlier ones for debugpy.
-    resources = {
-        source: target
-        for source, target in config["bundle"]["resources"].items()
-        if not target.startswith("tools/debugpy/")
-    }
     # Only the package: the wheel's metadata beside it isn't needed at runtime.
-    resources[str(dest / "debugpy")] = "tools/debugpy/debugpy"
-    config["bundle"]["resources"] = resources
-    config_path.write_text(json.dumps(config), encoding="utf-8")
+    set_resources("debugpy", {dest / "debugpy": "debugpy"})
 
 
 def fetch(dest: Path, *, force: bool) -> None:
@@ -140,8 +127,7 @@ def main() -> None:
     destination.add_argument(
         "--bundle-config",
         action="store_true",
-        help="Fetch a fresh verified copy and add it to the installer resource "
-        "configuration. Run after fetch-dncdbg.py --bundle-config, which starts a new one",
+        help="Fetch a fresh verified copy and add it to the installer resource configuration",
     )
     parser.add_argument(
         "--force",
@@ -150,7 +136,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     if args.bundle_config:
-        add_to_bundle_config()
+        prepare_bundle_config()
     else:
         fetch(args.dest, force=args.force)
 

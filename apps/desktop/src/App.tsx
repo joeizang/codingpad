@@ -1819,7 +1819,8 @@ export default function App() {
         ? "Could not copy results to the clipboard"
         : "Copy results";
   const diagnostics = intelligenceLabel(intelligence);
-  const debuggable = supportsDebugging(language);
+  const debugLanguage = supportsDebugging(language) ? language : undefined;
+  const debuggable = debugLanguage !== undefined;
   const debugStepDisabled =
     !active.debug ||
     active.debug.state !== "paused" ||
@@ -2006,7 +2007,7 @@ export default function App() {
               title={
                 debuggable
                   ? "Debug script (F5)"
-                  : "Debugging is currently available for Python and C# scripts"
+                  : "Debugging is currently available for Python, C# and Rust scripts"
               }
               onClick={() => void debugScript(active)}
             >
@@ -2270,8 +2271,8 @@ export default function App() {
                   frames={active.debug.frames}
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}
-                  language={language}
                   inspection={debugPause}
+                  language={debugLanguage}
                   onSelectFrame={(frame) => selectDebugFrame(active, frame)}
                 />
               )}
@@ -2444,7 +2445,7 @@ export default function App() {
         <BreakpointConditionEditor
           key={`${active.id}:${editingBreakpoint.line}`}
           breakpoint={editingBreakpoint}
-          language={language}
+          language={debugLanguage}
           onClose={closeConditionEditor}
           onSave={(expression) => {
             const revision = ++breakpointRevision.current;

@@ -2263,6 +2263,7 @@ test("opening Find at <=640px, resizing to wide, and pressing Escape keeps wide 
 test.each([
   ["Python", "python"],
   ["C#", "csharp"],
+  ["Rust", "rust"],
 ] as const)("%s scripts pause at breakpoints, continue with F5/button, and Run ignores breakpoints", async (name, language) => {
   let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
   let resolveDebug: ((value: { ok: boolean }) => void) | undefined;
@@ -2292,7 +2293,7 @@ test.each([
   expect(unsupportedDebug).toBeDisabled();
   expect(unsupportedDebug).toHaveAttribute(
     "title",
-    "Debugging is currently available for Python and C# scripts",
+    "Debugging is currently available for Python, C# and Rust scripts",
   );
 
   createScript(name);
@@ -2543,6 +2544,52 @@ test("Results labels what the Evaluate box wrote", async () => {
     "Evaluate:from-box\n",
     expect.stringMatching(/^Evaluate:.*dumped-by-box/),
   ]);
+});
+
+test("a Rust script debugs with its breakpoints, conditions and Evaluate", async () => {
+  let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_scopes") return [];
+    if (command === "debug_script") {
+      debugChannel = args?.onEvent as typeof debugChannel;
+      return new Promise(() => {});
+    }
+    return undefined;
+  });
+  render(<App />);
+  createScript("Rust");
+  expect(screen.getByRole("button", { name: /^Debug/ })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Add conditional breakpoint line 2" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Rust condition" }), { target: { value: "i == 50" } });
+  fireEvent.submit(screen.getByRole("dialog", { name: "Breakpoint on line 2" }));
+  expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2");
+  fireEvent.keyDown(window, { key: "F5" });
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+    "debug_script",
+    expect.objectContaining({ language: "rust", breakpoints: [{ line: 2, condition: "i == 50", revision: 1 }] }),
+  ));
+
+  // An edit while running goes to the debugger.
+  fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 4" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+    "debug_set_breakpoints",
+    expect.objectContaining({ breakpoints: [{ line: 2, condition: "i == 50", revision: 1 }, { line: 4 }] }),
+  ));
+
+  const frame = {
+    id: 1001, name: "<top-level>", line: 2, column: null, source: "/tmp/shadow/src/main.rs", script: true,
+  };
+  act(() => debugChannel!.onmessage({
+    kind: "paused", generation: 1, threadId: 7, line: 2, source: frame.source,
+    reason: "breakpoint", frames: [frame], allFrames: [frame],
+  }));
+  expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("2");
+  expect(screen.getByRole("button", { name: /^Continue/ })).toBeEnabled();
+  const panel = within(screen.getByRole("complementary", { name: "Debugger" }));
+  expect(panel.getByRole("button", { name: /<top-level>/ })).toBeInTheDocument();
+  expect(panel.getByRole("region", { name: "Variables" })).toBeInTheDocument();
+  const evaluate = within(panel.getByRole("region", { name: "Evaluate" }));
+  expect(evaluate.getByPlaceholderText("Rust expression")).toBeInTheDocument();
 });
 
 test("missing C# debugger shows a clear message without crashing", async () => {

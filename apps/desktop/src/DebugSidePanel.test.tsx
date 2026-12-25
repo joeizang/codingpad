@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { DebugSidePanel } from "./DebugSidePanel";
+import type { DebugLanguage } from "./debugExpression";
 import type { DebugStackFrame } from "./protocol";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -148,16 +149,16 @@ function variableRow(name: string) {
   return within(element);
 }
 
-function pausedPanel(generation = INITIAL_GENERATION, selectedFrameId = 10) {
+function pausedPanel(generation = INITIAL_GENERATION, selectedFrameId = 10, language?: DebugLanguage) {
   return (
     <DebugSidePanel
-      language="csharp"
       state="paused"
       pausedLine={9}
       frames={SCRIPT_FRAMES}
       allFrames={ALL_FRAMES}
       selectedFrameId={selectedFrameId}
       inspection={{ scriptId: SCRIPT_ID, generation }}
+      language={language}
       onSelectFrame={vi.fn()}
     />
   );
@@ -260,7 +261,7 @@ test("shows Python strings, None and objects, and pages a long list", async () =
       return { name: `[${index}]`, value: String(index), type: "int", variablesReference: 0 };
     });
   });
-  render(pausedPanel());
+  render(pausedPanel(INITIAL_GENERATION, 10, "python"));
 
   expect(await variablesPanel().findByText("(truncated, 25000 chars)")).toBeInTheDocument();
   expect(variableRow("nothing").getByText("None")).toHaveClass("value-null");
@@ -486,6 +487,70 @@ test("loads the selected outer frame and sends no variables request for supersed
     }],
   ]);
   expect(variablesPanel().getByText("outerValue")).toBeInTheDocument();
+});
+
+test("shows Rust values, and nothing CodingPad added", async () => {
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "debug_scopes") return [
+      { ...localsScope, name: "Local", namedVariables: 9 },
+      { name: "Static", expensive: true, namedVariables: 1, variablesReference: 9 },
+    ];
+    if (args.reference === 1) return [
+      { name: "__codingpad_panic_guard", value: "{...}", type: "Guard", variablesReference: 8 },
+      { name: "name", value: '"Ada \\"L\\""', type: "String", variablesReference: 0 },
+      { name: "slice", value: '"Ada"', type: "&str", variablesReference: 0 },
+      { name: "letter", value: "'a'", type: "char", variablesReference: 0 },
+      { name: "missing", value: "None", type: "Option<i32>", variablesReference: 0 },
+      { name: "found", value: "Some(5)", type: "Option<i32>", variablesReference: 2, namedVariables: 1 },
+      { name: "numbers", value: "size=2500", type: "Vec<u32>", variablesReference: 3, indexedVariables: 2500 },
+      { name: "ages", value: "size=1", type: "HashMap<&str, i32>", variablesReference: 4, indexedVariables: 1 },
+      { name: "point", value: "{x:7}", type: "Point", variablesReference: 5, namedVariables: 1 },
+    ];
+    if (args.reference === 3) return Array.from({ length: args.count }, (_, offset) => ({
+      name: `[${args.start + offset}]`, value: String(args.start + offset), type: "u32", variablesReference: 0,
+    }));
+    if (args.reference === 5) return [{ name: "x", value: "7", type: "i32", variablesReference: 0 }];
+    throw new Error(`Unexpected variables request ${JSON.stringify(args)}`);
+  });
+  render(pausedPanel(INITIAL_GENERATION, 10, "rust"));
+  await variablesPanel().findByText("numbers");
+  expect(variablesPanel().queryByText("__codingpad_panic_guard")).not.toBeInTheDocument();
+  expect(variableRow("name").getByText('"Ada \\"L\\""')).toHaveClass("value-string");
+  expect(variableRow("slice").getByText('"Ada"')).toHaveClass("value-string");
+  expect(variableRow("letter").getByText("'a'")).toHaveClass("value-primitive");
+  expect(variableRow("missing").getByText("None")).toBeInTheDocument();
+  expect(variableRow("found").getByText("Some(5)")).toBeInTheDocument();
+  expect(variableRow("ages").getByText("size=1")).toBeInTheDocument();
+  // Nothing under a value or in Static is read before it is opened.
+  expect(invoke).toHaveBeenCalledTimes(2);
+
+  fireEvent.click(variableRow("point").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("x")).toBeInTheDocument();
+  fireEvent.click(variableRow("numbers").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("(25 of 2500)")).toBeInTheDocument();
+  fireEvent.click(variableRow("[2400..2499]").getByRole("button", { name: "Expand" }));
+  expect(await variablesPanel().findByText("[2499]")).toBeInTheDocument();
+  expect(invoke).toHaveBeenLastCalledWith("debug_variables", {
+    scriptId: SCRIPT_ID, generation: INITIAL_GENERATION, reference: 3, start: 2400, count: 100,
+  });
+});
+
+test("evaluates Rust without reading Variables again, since nothing can have changed", async () => {
+  invoke.mockImplementation(async (command) => {
+    if (command === "debug_scopes") return [localsScope];
+    if (command === "debug_evaluate") return { kind: "value", type: "i32", value: "42", variablesReference: 0 };
+    return [{ name: "count", value: "1", type: "i32", variablesReference: 0 }];
+  });
+  render(pausedPanel(INITIAL_GENERATION, 10, "rust"));
+  await variablesPanel().findByText("count");
+  const evaluate = within(screen.getByRole("region", { name: "Evaluate" }));
+  fireEvent.change(evaluate.getByPlaceholderText("Rust expression"), { target: { value: "count + 41" } });
+  fireEvent.click(evaluate.getByRole("button", { name: "Evaluate" }));
+  expect(await evaluate.findByText("42")).toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledWith("debug_evaluate", {
+    scriptId: SCRIPT_ID, generation: INITIAL_GENERATION, frameId: 10, expression: "count + 41", hover: false,
+  });
+  expect(invoke.mock.calls.filter(([command]) => command === "debug_scopes")).toHaveLength(1);
 });
 
 test("reloads Variables after an evaluation, which may have changed them", async () => {

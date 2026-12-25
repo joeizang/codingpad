@@ -1,6 +1,8 @@
 //! Builds and runs an editor snapshot in a reusable Cargo shadow project.
 mod build_cache;
 mod debug;
+pub(crate) mod debug_eval;
+mod debugger;
 mod dumps;
 mod editor;
 mod manifest;
@@ -9,6 +11,8 @@ mod services;
 mod source;
 
 pub(crate) use build_cache::BuildCache;
+pub use debugger::resolve_rust_debug_adapter;
+pub(crate) use debugger::{debug, resolve_rust_debug_adapter_with_resources, Debugger};
 pub(crate) use dumps::Dumps;
 pub(crate) use editor::{analyzer_command, RustShadowProject};
 pub(crate) use manifest::{frontmatter, Manifest};
@@ -115,6 +119,7 @@ pub(super) async fn remove_retired_cache(retired: Option<tempfile::TempDir>) -> 
 
 // A 96-bit project fingerprint separates scripts while keeping Windows paths short.
 const SCRIPT_BINARY_HASH_LENGTH: usize = 24;
+const BINARY_PREFIX: &str = "codingpad-";
 
 struct StagedExecutable {
     path: PathBuf,
@@ -143,97 +148,28 @@ pub(super) async fn run(
         values,
         services,
     } = paths;
-    let name = script
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .unwrap_or("script.rs");
-    let mut events = Events {
-        emit,
-        dumps: Dumps::new(eager),
-        views: VecDeque::new(),
-        latest: VecDeque::new(),
-        panic: None,
-        main_unwound: false,
-    };
-    let manifest = match Manifest::parse(source, script) {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            let text = error.to_string();
-            let line = error.line;
-            events.send(
-                "diagnostics",
-                json!({"diagnostics": [
-                    {"message": text, "line": line, "column": 1, "endLine": line, "endColumn": 2}
-                ]}),
-            );
-            events.error("Cargo-script frontmatter error", &text, vec![
-                json!({"file": name, "line": line, "column": 1, "function": "<manifest>", "text": "", "script": true}),
-            ]);
-            return Ok((events.finish(false), events.dumps));
-        }
-    };
-    let source =
-        Source::with_frontmatter(source, manifest.frontmatter.clone(), &manifest.runtime_name);
-    let run_files = tempfile::tempdir_in(project.root())
-        .map_err(|error| format!("Could not prepare the Rust run: {error}"))?;
-    let cancel = run_files.path().join("cancel");
-    let root = project.root();
-    // Separate binaries for scripts sharing a target directory.
-    let project_hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
-    let binary = format!("codingpad-{}", &project_hash[..SCRIPT_BINARY_HASH_LENGTH]);
-    let prepare = async {
-        let toolchain = builds.toolchain().await?;
-        let lease = builds.acquire().await?;
-        build_cache::stage(
-            project,
-            &source.generated,
-            &manifest,
-            &builds.stage_runtime().await?,
-            &binary,
-        )?;
-        if manifest.needs_packages
-            && !prepare_dependencies(&toolchain, root, &manifest, &mut events).await?
-        {
-            return Ok(None);
-        }
-        let executable =
-            compile(&toolchain, root, lease.target(), &source, name, &mut events).await?;
-        let Some(executable) = executable else {
-            return Ok(None);
-        };
-        #[cfg(windows)]
-        {
-            // Run from Cargo's output path so Windows can use its original
-            // debug-symbol layout. The lease protects the executable until exit.
-            Ok::<_, RustToolchainError>(Some(StagedExecutable {
-                path: executable,
-                _lease: lease,
-            }))
-        }
-        #[cfg(not(windows))]
-        {
-            let copy = stage_executable(&executable, run_files.path())?;
-            Ok::<_, RustToolchainError>(Some(StagedExecutable { path: copy }))
-        }
-    };
-    let build = tokio::select! {
+    let name = script_name(script);
+    let mut events = Events::new(emit, eager);
+    let built = tokio::select! {
         biased;
         _ = stop.changed() => {
             events.send("run_finished", json!({"ok": false}));
             return Ok((stopped(), events.dumps));
         },
-        build = prepare => build,
+        built = build(builds, source, project, script, &mut events) => built?,
     };
-    if matches!(build, Err(RustToolchainError::Missing(_))) {
-        builds.invalidate_toolchain().await;
-    }
-    let build = build?;
-    let ok = if let Some(executable) = build {
+    let ok = if let Some(BuiltScript {
+        source,
+        executable,
+        files,
+    }) = built
+    {
+        let cancel = files.path().join("cancel");
         let exit = execute(
             &executable.path,
             script,
             ExecutionPaths {
-                root: run_files.path(),
+                root: files.path(),
                 cancel: &cancel,
                 cache: values,
             },
@@ -264,23 +200,7 @@ pub(super) async fn run(
                 events.dumps,
             ));
         };
-        let panic = events.panic.take();
-        if let Some(panic) = panic.as_ref() {
-            if status.success() || !events.main_unwound {
-                events.stream("stderr", &panic.stderr());
-            }
-        }
-        if !status.success() {
-            if let Some(panic) = panic.filter(|_| events.main_unwound) {
-                events.error("Rust panic", &panic.message, panic.frames(&source, name));
-            } else {
-                events.error(
-                    "Rust script failed",
-                    &format!("The script exited with {status}."),
-                    Vec::new(),
-                );
-            }
-        }
+        events.exited(status.success(), &status, &source, name);
         status.success()
     } else {
         false
@@ -289,6 +209,104 @@ pub(super) async fn run(
         builds.schedule_warmup();
     }
     Ok((events.finish(ok), events.dumps))
+}
+
+fn script_name(script: Option<&Path>) -> &str {
+    script
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or("script.rs")
+}
+
+/// A compiled script, ready to start.
+struct BuiltScript {
+    source: Source,
+    executable: StagedExecutable,
+    /// Files that live only as long as the run.
+    files: tempfile::TempDir,
+}
+
+/// Compile a script, or report why it can't be and return `None`. Dropping the
+/// future stops Cargo.
+async fn build(
+    builds: &BuildCache,
+    source: &str,
+    project: &ShadowProject,
+    script: Option<&Path>,
+    events: &mut Events<'_, impl FnMut(KernelEvent)>,
+) -> Result<Option<BuiltScript>, String> {
+    let name = script_name(script);
+    let manifest = match Manifest::parse(source, script) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            let text = error.to_string();
+            let line = error.line;
+            events.send(
+                "diagnostics",
+                json!({"diagnostics": [
+                    {"message": text, "line": line, "column": 1, "endLine": line, "endColumn": 2}
+                ]}),
+            );
+            events.error("Cargo-script frontmatter error", &text, vec![
+                json!({"file": name, "line": line, "column": 1, "function": "<manifest>", "text": "", "script": true}),
+            ]);
+            return Ok(None);
+        }
+    };
+    let source =
+        Source::with_frontmatter(source, manifest.frontmatter.clone(), &manifest.runtime_name);
+    let files = tempfile::tempdir_in(project.root())
+        .map_err(|error| format!("Could not prepare the Rust run: {error}"))?;
+    let root = project.root();
+    // Separate binaries for scripts sharing a target directory.
+    let project_hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let binary = format!(
+        "{BINARY_PREFIX}{}",
+        &project_hash[..SCRIPT_BINARY_HASH_LENGTH]
+    );
+    let prepared = async {
+        let toolchain = builds.toolchain().await?;
+        let lease = builds.acquire().await?;
+        build_cache::stage(
+            project,
+            &source.generated,
+            &manifest,
+            &builds.stage_runtime().await?,
+            &binary,
+        )?;
+        if manifest.needs_packages
+            && !prepare_dependencies(&toolchain, root, &manifest, events).await?
+        {
+            return Ok(None);
+        }
+        let executable = compile(&toolchain, root, lease.target(), &source, name, events).await?;
+        let Some(executable) = executable else {
+            return Ok(None);
+        };
+        #[cfg(windows)]
+        {
+            // Run from Cargo's output path so Windows can use its original
+            // debug-symbol layout. The lease protects the executable until exit.
+            Ok::<_, RustToolchainError>(Some(StagedExecutable {
+                path: executable,
+                _lease: lease,
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            let copy = stage_executable(&executable, files.path())?;
+            Ok::<_, RustToolchainError>(Some(StagedExecutable { path: copy }))
+        }
+    }
+    .await;
+    if matches!(prepared, Err(RustToolchainError::Missing(_))) {
+        builds.invalidate_toolchain().await;
+    }
+    Ok(prepared?.map(|executable| BuiltScript {
+        source,
+        executable,
+        files,
+    }))
 }
 
 #[cfg(not(windows))]
@@ -916,7 +934,39 @@ struct Events<'a, F> {
     main_unwound: bool,
 }
 
-impl<F: FnMut(KernelEvent)> Events<'_, F> {
+impl<'a, F: FnMut(KernelEvent)> Events<'a, F> {
+    fn new(emit: &'a mut F, eager: bool) -> Self {
+        Self {
+            emit,
+            dumps: Dumps::new(eager),
+            views: VecDeque::new(),
+            latest: VecDeque::new(),
+            panic: None,
+            main_unwound: false,
+        }
+    }
+
+    /// Report how the script ended, unless it ended normally.
+    fn exited(&mut self, ok: bool, status: &dyn std::fmt::Display, source: &Source, name: &str) {
+        let panic = self.panic.take();
+        if let Some(panic) = panic.as_ref() {
+            if ok || !self.main_unwound {
+                self.stream("stderr", &panic.stderr());
+            }
+        }
+        if !ok {
+            if let Some(panic) = panic.filter(|_| self.main_unwound) {
+                self.error("Rust panic", &panic.message, panic.frames(source, name));
+            } else {
+                self.error(
+                    "Rust script failed",
+                    &format!("The script exited with {status}."),
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
     fn finish(&mut self, ok: bool) -> RunResult {
         self.send("run_finished", json!({"ok": ok}));
         RunResult {

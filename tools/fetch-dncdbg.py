@@ -20,9 +20,10 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from bundle_config import BUNDLE_DIR, set_resources
+
 ROOT = Path(__file__).resolve().parent.parent
 TAURI_DIR = ROOT / "apps" / "desktop" / "src-tauri"
-BUNDLE_DIR = ROOT / "target" / "bundle-tools"
 
 VERSION = "1.4.1"
 BASE_URL = f"https://github.com/viewizard/dncdbg/releases/download/v{VERSION}"
@@ -145,12 +146,9 @@ def prepare_bundle_config(os_name: str, arch: str) -> None:
                     check=True,
                 )
 
-        resources = {str(dest / name): f"tools/dncdbg/{name}" for name in (exe_name, shim_name)}
+        resources = {dest / name: name for name in (exe_name, shim_name)}
 
-    BUNDLE_DIR.mkdir(parents=True, exist_ok=True)
-    (BUNDLE_DIR / "tauri.conf.json").write_text(
-        json.dumps({"bundle": {"resources": resources}}), encoding="utf-8"
-    )
+    set_resources("dncdbg", resources)
 
 
 def fetch(os_name: str, arch: str, dest: Path, *, force: bool) -> None:

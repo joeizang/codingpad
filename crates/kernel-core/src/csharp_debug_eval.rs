@@ -12,14 +12,14 @@ const HELPER: &str = "CodingPad.Kernel.DebugEval";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(20);
 const PAGE: u32 = 100;
 const MAX_LOCALS: u32 = 1_000;
-const MAX_EXPRESSION_BYTES: usize = 4_000;
+pub(crate) const MAX_EXPRESSION_BYTES: usize = 4_000;
 /// Both adapters abort function evaluation after 5 seconds. For netcoredbg a
 /// timeout can look like a missing getter, so use the time spent in the request.
 pub(crate) const ABORT_AFTER: Duration = Duration::from_secs(5);
 /// dncdbg allows another five seconds for abort to complete.
 pub(crate) const SECOND_ABORT_DEADLINE: Duration = Duration::from_secs(11);
 const SECOND_ABORT: &str = "A second evaluation took too long, so the debug session was ended.";
-const UNAVAILABLE: &str = "The debugger has moved on. Evaluate the expression again.";
+pub(crate) const UNAVAILABLE: &str = "The debugger has moved on. Evaluate the expression again.";
 const BROKEN: &str = "An evaluation could not be stopped and left the debugger unusable, so the \
      debug session was ended.";
 pub(crate) const ENDED_WHILE_EVALUATING: &str =
@@ -127,7 +127,7 @@ async fn local_value(
     let row = if session.captures_runtime_type() && !session.locals_outdated(frame_id).await {
         session.cached_local(generation, frame_id, name).await?
     } else {
-        locals(session, generation, frame_id)
+        locals(session, generation, frame_id, "Locals")
             .await?
             .into_iter()
             .find(|row| row["name"] == name)
@@ -135,16 +135,18 @@ async fn local_value(
     Ok(row.map_or(Value::Null, |row| Value::Object(presented(&row, "value"))))
 }
 
-/// The rows of a frame's `Locals` scope, shared with Variables under dncdbg.
-async fn locals(
+/// The rows of a frame's scope of locals, shared with Variables under dncdbg and
+/// CodeLLDB.
+pub(crate) async fn locals(
     session: &DapSession,
     generation: u64,
     frame_id: i64,
+    scope_name: &str,
 ) -> Result<Vec<Value>, String> {
     let scopes = session.scopes(generation, frame_id).await?;
     let reference = scopes
         .iter()
-        .find(|scope| scope["name"] == "Locals")
+        .find(|scope| scope["name"] == scope_name)
         .and_then(|scope| scope["variablesReference"].as_i64())
         .unwrap_or(0);
     let mut rows = Vec::new();
@@ -164,7 +166,7 @@ async fn locals(
 }
 
 /// A DAP variable row, which the Variables tree expands.
-fn presented(body: &Value, value_key: &str) -> Map<String, Value> {
+pub(crate) fn presented(body: &Value, value_key: &str) -> Map<String, Value> {
     let mut result = Map::new();
     result.insert("kind".into(), "value".into());
     result.insert("value".into(), body[value_key].clone());
@@ -225,7 +227,7 @@ pub(crate) async fn page(
         return Ok(None);
     }
     // Boxed because reading variables is what leads here.
-    let rows = Box::pin(locals(session, generation, frame_id)).await?;
+    let rows = Box::pin(locals(session, generation, frame_id, "Locals")).await?;
     let Some(row) = rows.iter().find(|row| row["name"] == root) else {
         return Ok(None);
     };
@@ -292,7 +294,7 @@ impl<'a> Evaluator<'a> {
         if let Err(message) = self.run(&format!("{HELPER}.Current.Begin()")).await? {
             return Ok(error(&format!("{CANNOT_RUN}\n{}", describe(&message))));
         }
-        let rows = locals(self.session, self.generation, self.frame_id).await?;
+        let rows = locals(self.session, self.generation, self.frame_id, "Locals").await?;
         // Its class's static members can be written without the class name.
         let frame = self
             .session
@@ -527,7 +529,7 @@ fn qualified(type_name: &str) -> String {
     result
 }
 
-fn error(message: &str) -> Value {
+pub(crate) fn error(message: &str) -> Value {
     json!({ "kind": "error", "message": message })
 }
 

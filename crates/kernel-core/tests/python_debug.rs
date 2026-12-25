@@ -1871,6 +1871,10 @@ async fn python_debug_a_failed_condition_leaves_other_breakpoints_and_can_be_fix
     );
     let pause = session.pause_at(3).await;
     assert_eq!(session.hover(&pause, "i").await["value"], "50");
+    // The kernel reports it, and the adapter the pause, so either can come first.
+    session
+        .wait_for_output(|output| !output.failed.is_empty())
+        .await;
     assert_eq!(session.output.failed.len(), 1);
     assert_eq!(session.output.failed[0].0, invalid);
 
@@ -1894,10 +1898,46 @@ async fn python_debug_a_failed_condition_leaves_other_breakpoints_and_can_be_fix
     session.resume().await;
     let pause = session.pause_at(6).await;
     assert_eq!(session.hover(&pause, "n").await["value"], "5");
+    session
+        .wait_for_output(|output| output.failed.len() > 1)
+        .await;
     assert_eq!(session.output.failed.len(), 2);
     set(vec![]).await;
     session.resume().await;
     session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+/// debugpy clears a file's breakpoints before it sets new ones, so sending them
+/// after a condition fails would let the running script pass the others.
+#[tokio::test]
+async fn python_debug_a_failed_condition_never_leaves_other_breakpoints_unset() {
+    if skip_without_debug_adapter(
+        "python_debug_a_failed_condition_never_leaves_other_breakpoints_unset",
+    ) {
+        return;
+    }
+    const SLOW_LOOP: &str = concat!(
+        "import time\n",
+        "same, other = [], []\n",
+        "for i in range(300):\n",
+        "    time.sleep(0.001)\n", // 4
+        "    pass\n",              // 5
+        "dump(len(same))\n",
+        "dump(len(other))\n",
+    );
+    let supervisor = Arc::new(Supervisor::default());
+    // `append` returns None, so these count the passes without stopping.
+    let breakpoints = [
+        conditional(4, "missing", 1),
+        conditional(4, "same.append(i)", 2),
+        conditional(5, "other.append(i)", 3),
+    ];
+    let session = Session::start_with(&supervisor, "unset", SLOW_LOOP, None, &breakpoints, None);
+    let output = session.finish_ok().await;
+    assert_eq!(output.failed.len(), 1);
+    assert_eq!(output.values(), [json!(300), json!(300)]);
+    assert_eq!(output.stops, 0);
     supervisor.shutdown().await;
 }
 

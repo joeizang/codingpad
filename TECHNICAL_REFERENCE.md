@@ -26,8 +26,9 @@ just bundle
 ```
 
 The installers land in `target/release/bundle/` (`appimage/`, `deb/`, `rpm/`,
-`nsis/`). The app embeds its Python and C# kernels, so an installer is
-self-contained; it does not include Python, the .NET SDK, Bun or `uv`. A first
+`nsis/`). The app embeds its Python and C# kernels and bundles the C# and Rust
+debug adapters, so an installer is self-contained; it does not include Python for
+scripts, the .NET SDK, Rust, Bun or `uv`. A first
 run offers **Install uv and run**, **Install .NET and run** or **Install Bun and
 run** when a toolchain is missing, or uses one you already have.
 
@@ -675,11 +676,92 @@ under `target/tools/dncdbg`. To override adapter discovery, set
 netcoredbg executable. The netcoredbg fallback takes precedence if both are set.
 
 Break on exceptions, a watch list, logpoints, hit counts, and set next statement
-are unavailable. Python, Rust, and TypeScript debugging are planned for 0.5,
-0.6, and 0.7 respectively (D76). SQL scripts run through a connection and have
+are unavailable. [Rust scripts](#rust-debugging-m11) can be debugged too. Python
+and TypeScript debugging are planned for 0.5 and 0.7 respectively (D76). SQL scripts run through a connection and have
 no debugger. See the [C# kernel protocol](docs/kernel-protocol.md#c-kernel-m20m23)
 for adapter and stepping details and [Hover and Evaluate](docs/kernel-protocol.md#hover-and-evaluate-m94)
 for expression and inspection details.
+
+## Rust debugging (M11)
+
+Open a Rust script in the desktop app and click **Debug** beside **Run**, or
+press **F5**. The controls, shortcuts and side panel are those of
+[C# debugging](#c-debugging-m9). Debug compiles the script as Run does, so the
+first run of a script takes as long as with Run, and compile errors look the same.
+**Run** ignores breakpoints, and debugging is unavailable in `cpad run` and agent
+runs (D78).
+
+### Breakpoints, stepping and the call stack
+
+Toggle a breakpoint in the editor margin or with **F9**. **Shift+F9** or a
+right-click adds a condition, such as `i == 50` or `name.len() > 3`. A condition
+takes the same expressions as Evaluate (below) and must give a `bool`. If it
+can't be evaluated, CodingPad marks the breakpoint, shows the error, disables that
+breakpoint for the run and lets the script go on. Breakpoints in `---cargo`
+frontmatter are ignored.
+
+**Continue** (**F5**), **Step over** (**F10**), **Step into** (**F11**) and **Step
+out** (**Shift+F11**) stay inside the script: Just My Code steps over the standard
+library, crates and CodingPad's helpers. The **Call stack** lists script frames,
+and **External** shows the others greyed out. Code outside any function appears as
+`<top-level>`.
+
+Panics don't pause; they are reported as with Run. A signal such as SIGSEGV or
+SIGABRT pauses at the script line that led to it. **Stop** ends the script and
+every process it started at once (D81). Each debug run starts with an empty
+`codingpad::cache` and leaves the cache of Run alone.
+
+### Inspect values and evaluate expressions
+
+**Variables** shows the locals and statics of the selected frame with Rust types.
+Strings, options, results, structs, enums, vectors, slices and maps expand into
+their contents, and **Show more** loads further pages of a large collection. A
+`usize` shows as `u64` and an `isize` as `i64`, because the debugger can't tell
+them apart. References other than `&str` and slices, boxes and raw pointers show
+in pointer syntax, such as `i32 *`.
+
+Hover over a local while paused to look up its value. Hover evaluates nothing.
+
+**Evaluate** and conditions read values by Rust's rules and never run code in the
+script. They support:
+
+- locals, statics, fields, indexes and map keys, such as `scores["ada"]`
+- comparisons, `&&`, `||`, `!`, arithmetic with Rust's overflow checks, and `as`
+- `&`, `*`, and the methods `len`, `is_empty`, `is_some`, `is_none`, `is_ok`,
+  `is_err` and `unwrap`
+
+Other calls, macros and assignments are refused with a message, and constants
+can't be read. Numbers of different types need `as`, as in Rust.
+
+**On Windows**, debug information doesn't give the types of a map's entries.
+Evaluate and conditions can't look up a key in any map and answer "Maps can't be
+searched on Windows." `HashMap` and `HashSet` load slowly when they are large,
+which can cost the variables listed after them, and entries of a `BTreeMap` or
+`BTreeSet` may be missing.
+
+### Adapter and availability
+
+The Linux and Windows installers bundle CodeLLDB 1.12.3 (D86) in
+`tools/codelldb/`, with LLDB and the Python it needs, so debugging works offline.
+CodeLLDB has no build for Windows on ARM, so an installer built there leaves Rust
+debugging out.
+
+For a development build, run `just fetch-codelldb` to install the pinned release
+under `target/tools/codelldb`. To use another copy, set `CODINGPAD_CODELLDB` to
+its `adapter/codelldb` executable (`adapter\codelldb.exe` on Windows), which must
+stay beside the `lldb` and `lang_support` folders of that release.
+
+The Rust debugger tests skip themselves when there is no adapter. Set
+`CODINGPAD_REQUIRE_RUST_DEBUGGER=1` to make them fail instead, as CI does:
+
+```sh
+just fetch-codelldb
+CODINGPAD_REQUIRE_RUST_DEBUGGER=1 cargo test -p codingpad-kernel-core --test rust_debug --locked
+```
+
+See [Debugging Rust](docs/kernel-protocol.md#debugging-rust-m111) and
+[Inspecting a paused script](docs/kernel-protocol.md#inspecting-a-paused-script-m112)
+for how it works.
 
 ## Connection schema
 

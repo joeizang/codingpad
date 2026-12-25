@@ -84,10 +84,26 @@ can pin other folders to keep frequently used scripts on hand.
 **Stop** discards the debug kernel and preserves the warm Run kernel's
 `Cache()` values. Debugging is available in the desktop app only. The Linux
 and Windows installers bundle dncdbg.
-Breaking on exceptions and a watch list are planned for later. Python, Rust,
-and TypeScript debugging are planned for 0.5, 0.6, and 0.7 respectively.
+Breaking on exceptions and a watch list are planned for later. Python and
+TypeScript debugging are planned for 0.5 and 0.7 respectively.
 See the [debugger reference](TECHNICAL_REFERENCE.md#c-debugging-m9) for
 collection views, Evaluate limits, and adapter setup.
+
+## Debug a Rust script
+
+Breakpoints, **Debug** (**F5**), stepping, the **Call stack**, **Variables**,
+hover and **Evaluate** work as they do for C#, with these differences:
+
+- Conditions and **Evaluate** accept a subset of Rust that reads values, such as
+  `i == 50`, `items[3].name`, `scores["ada"]` or `names.len() > 2`. They never
+  run your code, so calls to your own functions, macros and assignments are
+  refused.
+- On Windows, a map can't be searched by key, and `BTreeMap` entries may be
+  missing from **Variables**.
+
+The Linux and Windows installers bundle CodeLLDB, so debugging works offline once
+you have Rust. See the
+[Rust debugger reference](TECHNICAL_REFERENCE.md#rust-debugging-m11) for details.
 
 ## Learn more
 

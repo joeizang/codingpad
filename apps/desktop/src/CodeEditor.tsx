@@ -243,7 +243,9 @@ export default function CodeEditor({
   pausedLineRef.current = pausedLine;
   const inspectedLineRef = useRef(inspectedLine);
   inspectedLineRef.current = inspectedLine;
-  const inspectionKey = inspection && supportsDebugging(language)
+  const debugLanguage = supportsDebugging(language) ? language : undefined;
+  const debuggable = debugLanguage !== undefined;
+  const inspectionKey = inspection && debuggable
     ? JSON.stringify([inspection.scriptId, inspection.generation, inspection.frameId])
     : null;
   const debugLookup = useMemo(
@@ -410,10 +412,10 @@ export default function CodeEditor({
     const currentEditor = editorRef.current;
     if (!currentEditor) return;
     const decorations: monaco.editor.IModelDeltaDecoration[] = [];
-    const breakpoints = supportsDebugging(language) ? breakpointsRef.current : EMPTY_BREAKPOINTS;
+    const breakpoints = debuggable ? breakpointsRef.current : EMPTY_BREAKPOINTS;
     const byLine = new Map(breakpoints.map((breakpoint) => [breakpoint.line, breakpoint]));
-    const paused = supportsDebugging(language) ? pausedLineRef.current : null;
-    const inspected = supportsDebugging(language) ? inspectedLineRef.current : null;
+    const paused = debuggable ? pausedLineRef.current : null;
+    const inspected = debuggable ? inspectedLineRef.current : null;
     const lines = new Set([...byLine.keys(), paused, inspected]);
     for (const line of lines) {
       if (line == null || line < 1) continue;
@@ -458,13 +460,13 @@ export default function CodeEditor({
   }, [language, breakpoints, pausedLine, inspectedLine]);
 
   useEffect(() => {
-    if (supportsDebugging(language) && pausedLine !== null && pausedLine !== undefined && pausedLine >= 1) {
+    if (debuggable && pausedLine !== null && pausedLine !== undefined && pausedLine >= 1) {
       editorRef.current?.revealLineInCenter?.(pausedLine);
     }
   }, [language, pausedLine]);
 
   useEffect(() => {
-    if (supportsDebugging(language) && inspectedLine !== null && inspectedLine !== undefined && inspectedLine >= 1) {
+    if (debuggable && inspectedLine !== null && inspectedLine !== undefined && inspectedLine >= 1) {
       editorRef.current?.revealLineInCenter?.(inspectedLine);
     }
   }, [language, inspectedLine]);
@@ -638,7 +640,7 @@ export default function CodeEditor({
         const position = editor.getPosition?.();
         if (position) onCursorRef.current?.(position.lineNumber, position.column);
         const breakpointContextKey = "codingpadBreakpointAtCursor";
-        const breakpointAtCursor = supportsDebugging(language)
+        const breakpointAtCursor = debuggable
           ? editor.createContextKey<boolean>(breakpointContextKey, false)
           : undefined;
         const hasBreakpoint = (line: number | undefined) =>
@@ -677,7 +679,7 @@ export default function CodeEditor({
         const glyphTarget = monaco.editor.MouseTargetType?.GUTTER_GLYPH_MARGIN;
         const mouseDown = editor.onMouseDown?.((event) => {
           const line = event.target.position?.lineNumber;
-          if (supportsDebugging(language) && event.target.type === glyphTarget && line && event.event.leftButton) {
+          if (debuggable && event.target.type === glyphTarget && line && event.event.leftButton) {
             onToggleBreakpointRef.current?.(line);
           }
         });
@@ -687,12 +689,12 @@ export default function CodeEditor({
         };
         const contextMenu = editor.onContextMenu?.((event) => {
           const line = event.target.position?.lineNumber;
-          if (supportsDebugging(language) && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
+          if (debuggable && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
             event.event.preventDefault();
             onEditBreakpointRef.current?.(line);
           }
         });
-        const breakpointActions = supportsDebugging(language) ? [
+        const breakpointActions = debuggable ? [
           editor.addAction({
             id: "codingpad.toggleBreakpoint",
             label: "Toggle Breakpoint",
@@ -886,8 +888,9 @@ export default function CodeEditor({
             if (model !== editor.getModel()) return null;
             // While paused, a name with a value shows the value hover instead.
             const lookup = debugLookupRef.current;
-            const expression = lookup &&
-              debugExpressionAt(model.getValue(), model.getOffsetAt(position), language);
+            const expression = lookup && debugExpressionAt(
+              model.getValue(), model.getOffsetAt(position), debugLanguage,
+            );
             if (lookup && expression && !expression.member && await lookup(expression.text)) return null;
             const hovered = (docs?: string) => {
               const texts = [docs, expression?.member ? MEMBER_HINT : undefined];
@@ -933,7 +936,7 @@ export default function CodeEditor({
       <DebugHover
         key={inspectionKey}
         editor={editorRef}
-        language={language}
+        language={debugLanguage}
         inspection={inspection}
         lookup={debugLookup}
       />

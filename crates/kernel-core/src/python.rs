@@ -133,11 +133,15 @@ pub(super) fn debug_launch(
         continuation_paging: false,
         evaluate_conditions_on_stop: false,
         line_condition: Some(python_debug_eval::line_condition),
+        condition_calls: None,
         capture_runtime_type: false,
         format_variable: None,
+        filter_rows: None,
         thread_exit_drain: None,
         format_script_frame_name: None,
         watch_reply: Some(python_debug_eval::watch_reply),
+        line_map: None,
+        native_code: false,
     }
 }
 

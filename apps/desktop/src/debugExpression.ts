@@ -1,3 +1,6 @@
+/** A language whose scripts can be debugged. */
+export type DebugLanguage = "csharp" | "rust" | "python";
+
 /** The name under the pointer in a script. */
 export type HoverExpression = {
   text: string;
@@ -6,9 +9,12 @@ export type HoverExpression = {
   member: boolean;
 };
 
+/** A character of a name. */
+const IDENTIFIER = /[\p{L}\p{N}\p{M}\p{Pc}]/u;
+const CSHARP_IDENTIFIER = /[\p{L}\p{N}\p{M}\p{Pc}@]/u;
+
+/** How to read a language. Rust has its own reader, for raw identifiers and macros. */
 type Syntax = {
-  /** A character of a name. */
-  identifier: RegExp;
   /** Reserved words that can't name a variable. */
   keywords: Set<string>;
   /** Whether `name<` begins type arguments. */
@@ -30,6 +36,13 @@ const CSHARP_KEYWORDS = new Set(
     "override params private protected public readonly ref return sbyte sealed short sizeof " +
     "stackalloc static string struct switch throw true try typeof uint ulong unchecked unsafe " +
     "ushort using virtual void volatile while").split(" "),
+);
+// Without `self`, which has a value.
+const RUST_KEYWORDS = new Set(
+  ("Self _ abstract as async await become box break const continue crate do dyn else enum extern " +
+    "false final fn for gen if impl in let loop macro match mod move mut override priv pub ref " +
+    "return static struct super trait true try type typeof unsafe unsized use virtual where while " +
+    "yield").split(" "),
 );
 
 /** Also blanks the braces of interpolation holes. */
@@ -112,6 +125,67 @@ function csharpCodeBefore(source: string, offset: number): string | null {
     index = next;
   }
   return code.join("");
+}
+
+const RUST_TOKENS = {
+  lineComment: /\/\/[^\n]*/uy,
+  rawString: /[bc]?r(#*)"/uy,
+  string: /[bc]?"[^"\\]*(?:\\.[^"\\]*)*(?:"|$)/suy,
+  char: /b?'(?:\\(?:u\{[^}'\n]*\}|x[^'\n]{2}|.)|[^\\'\n])'/uy,
+  // `'a`, which nothing closes.
+  lifetime: /'(?:r#)?[\p{L}_][\p{L}\p{N}\p{M}_]*/uy,
+  word: /[\p{L}\p{N}\p{M}\p{Pc}]+/uy,
+};
+
+/** Where the Rust block comment at `start` ends. They nest. */
+function rustCommentEnd(source: string, start: number): number {
+  const edge = /\/\*|\*\//g;
+  edge.lastIndex = start;
+  let depth = 0;
+  for (let match = edge.exec(source); match; match = edge.exec(source)) {
+    depth += match[0] === "/*" ? 1 : -1;
+    if (depth === 0) return edge.lastIndex;
+  }
+  return source.length;
+}
+
+/**
+ * Rust `source` before `offset` with comments, literals and lifetimes blanked,
+ * or null when `offset` is in one.
+ */
+function rustCodeBefore(source: string, offset: number): string | null {
+  let code = "";
+  let index = 0;
+  while (index <= offset && index < source.length) {
+    const match = (token: keyof typeof RUST_TOKENS) => {
+      const pattern = RUST_TOKENS[token];
+      pattern.lastIndex = index;
+      return pattern.exec(source);
+    };
+    let next: number | undefined;
+    const raw = match("rawString");
+    if (raw) {
+      const close = `"${raw[1]}`;
+      const end = source.indexOf(close, index + raw[0].length);
+      next = end < 0 ? source.length : end + close.length;
+    } else if (source.startsWith("/*", index)) {
+      next = rustCommentEnd(source, index);
+    } else {
+      const token = match("lineComment") ?? match("string") ?? match("char") ?? match("lifetime");
+      if (token) next = index + token[0].length;
+    }
+    if (next !== undefined) {
+      if (offset < next) return null;
+      code += " ".repeat(next - index);
+    } else {
+      // A whole word at a time, so that the end of one can't start a literal.
+      const text = match("word")?.[0] ?? source[index];
+      code += text;
+      next = index + text.length;
+    }
+    index = next;
+  }
+  return code.slice(0, offset);
 }
 
 /** The `{` still open at the end of `code`, or -1. */
@@ -237,22 +311,61 @@ function isPythonMember(before: string, after: string): boolean {
   return false;
 }
 
-const SYNTAX: Record<string, Syntax | undefined> = {
+const SYNTAX: Record<Exclude<DebugLanguage, "rust">, Syntax> = {
   csharp: {
-    identifier: /[\p{L}\p{N}\p{M}\p{Pc}@]/u,
     keywords: CSHARP_KEYWORDS,
     typeArguments: true,
     codeBefore: csharpCodeBefore,
     isMember: isCsharpMember,
   },
   python: {
-    identifier: /[\p{L}\p{N}\p{M}\p{Pc}]/u,
     keywords: PYTHON_KEYWORDS,
     typeArguments: false,
     codeBefore: pythonCodeBefore,
     isMember: isPythonMember,
   },
 };
+/** The bracket still open at the end of Rust `code`. */
+function openRustBracket(code: string): string | undefined {
+  let depth = 0;
+  for (let index = code.length - 1; index >= 0; index -= 1) {
+    if (")]}".includes(code[index])) depth += 1;
+    else if ("([{".includes(code[index]) && depth-- === 0) return code[index];
+  }
+  return undefined;
+}
+
+/** `|a: i32,`: the parameters of a closure, still open. */
+const CLOSURE_PARAMETERS = /(?:^|[=(,{;:[]|=>|\b(?:move|return))\s*\|[^|{};]*,$/u;
+
+/** `isMember` for Rust. */
+function isRustMember(before: string, after: string): boolean {
+  const code = before.trimEnd();
+  // `a.b` and `a::b`, but not the range `a..b`.
+  if (/(^|[^.])\.$|::$/.test(code)) return true;
+  // A field of `Point { x: 1 }`, but not the parameter of `fn f(x: i32)`.
+  return /^\s*:(?!:)/.test(after) && /[{,]$/.test(code) &&
+    openRustBracket(code) === "{" && !CLOSURE_PARAMETERS.test(code);
+}
+
+function rustExpressionAt(source: string, offset: number, start: number, end: number): HoverExpression | null {
+  // `r#type` names a variable called `type`.
+  if (source.slice(start, end) === "r" && source[end] === "#") {
+    end += 1;
+    start = end;
+    while (IDENTIFIER.test(source[end] ?? "")) end += 1;
+  }
+  const raw = /(?:^|[^\p{L}\p{N}\p{M}\p{Pc}])r#$/u.test(source.slice(Math.max(0, start - 3), start));
+  const word = source.slice(start, end);
+  if (raw) start -= 2;
+  const code = rustCodeBefore(source, offset);
+  if (code === null) return null;
+  if (!word || /^\p{N}/u.test(word) || (RUST_KEYWORDS.has(word) && !raw)) return null;
+  const after = source.slice(end, end + 100);
+  // Type arguments, calls, macros, and the `a` of the path `a::b`.
+  if (/^<|^\s*(?:\(|::)|^!\s*[([{]/.test(after)) return null;
+  return { text: source.slice(start, end), start, member: isRustMember(code.slice(0, start), after) };
+}
 
 /**
  * The name at `offset`. Null for keywords, calls, type arguments, literals and
@@ -261,16 +374,18 @@ const SYNTAX: Record<string, Syntax | undefined> = {
 export function debugExpressionAt(
   source: string,
   offset: number,
-  language: string,
+  language: DebugLanguage = "csharp",
 ): HoverExpression | null {
+  const identifier = language === "csharp" ? CSHARP_IDENTIFIER : IDENTIFIER;
+  if (!identifier.test(source[offset] ?? "")) return null;
+  let start = offset;
+  while (start > 0 && identifier.test(source[start - 1])) start -= 1;
+  let end = offset;
+  while (end < source.length && identifier.test(source[end])) end += 1;
+  if (language === "rust") return rustExpressionAt(source, offset, start, end);
   const syntax = SYNTAX[language];
-  if (!syntax?.identifier.test(source[offset] ?? "")) return null;
   const code = syntax.codeBefore(source, offset);
   if (code === null) return null;
-  let start = offset;
-  while (start > 0 && syntax.identifier.test(source[start - 1])) start -= 1;
-  let end = offset;
-  while (end < source.length && syntax.identifier.test(source[end])) end += 1;
   const word = source.slice(start, end);
   if (/^\p{N}/u.test(word) || syntax.keywords.has(word)) return null;
   if (syntax.typeArguments && source[end] === "<") return null;

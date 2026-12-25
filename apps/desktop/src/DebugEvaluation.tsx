@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
+import type { DebugLanguage } from "./debugExpression";
 import { variableTree, type DapVariable, type VariableInspection } from "./DebugVariables";
 import { DumpTree, type Expand } from "./DumpTree";
 import type { DumpNode } from "./protocol";
@@ -7,7 +8,7 @@ import { languageLabel } from "./scriptLanguages";
 
 /** The host's answer to `debug_evaluate` and `debug_evaluate_expand`. */
 export type DebugEvaluation =
-  /** A hovered local, read by the debug adapter; expands through DAP variables. */
+  /** A hovered local or a Rust Evaluate result, read by the debug adapter; expands through DAP variables. */
   | (Omit<DapVariable, "name" | "variablesReference"> & {
       kind: "value";
       variablesReference?: number;
@@ -19,12 +20,13 @@ export type DebugEvaluation =
 
 type ValueEvaluation = Extract<DebugEvaluation, { kind: "value" }>;
 
-const PYTHON_COLLECTIONS = new Set(["list", "tuple", "set", "frozenset", "deque", "dict"]);
-
-function isCollection(type: string): boolean {
-  return type.startsWith("System.Collections.Generic.List<") || type.endsWith("]") ||
-    PYTHON_COLLECTIONS.has(type);
-}
+const COLLECTION = new RegExp(
+  [
+    /^System\.Collections\.Generic\.List<|\]$/,
+    /^(Vec|VecDeque|BinaryHeap|HashMap|HashSet|BTreeMap|BTreeSet)</,
+    /^(list|tuple|set|frozenset|deque|dict)$/,
+  ].map((pattern) => pattern.source).join("|"),
+);
 
 function Value({ inspection, result }: { inspection: VariableInspection; result: ValueEvaluation }) {
   const { scriptId, generation, frameId } = inspection;
@@ -43,7 +45,7 @@ function Value({ inspection, result }: { inspection: VariableInspection; result:
     });
     // Show a list's items at once. Objects wait for a click: reading the
     // members of a C# object runs property getters.
-    const shown = node.kind === "lazy" && isCollection(type)
+    const shown = node.kind === "lazy" && COLLECTION.test(type)
       ? source.expand(node.handle, null)
       : Promise.resolve(node);
     void shown.then(
@@ -106,11 +108,11 @@ export function EvaluationResult({
 /** The side panel's Evaluate box. A result belongs to the pause and frame it was asked in. */
 export function EvaluateBox({
   inspection,
-  language,
+  language = "csharp",
   onEvaluated,
 }: {
   inspection?: VariableInspection;
-  language: string;
+  language?: DebugLanguage;
   /** Called once an evaluation has run, which may have changed the script's state. */
   onEvaluated?: () => void;
 }) {

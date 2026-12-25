@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Bug, Braces, Eye, EyeOff, Layers, SquareTerminal } from "lucide-react";
 import { EvaluateBox } from "./DebugEvaluation";
+import type { DebugLanguage } from "./debugExpression";
 import { DebugVariables, type VariableInspection } from "./DebugVariables";
 import type { DebugStackFrame } from "./protocol";
 
@@ -10,8 +11,8 @@ export type DebugSidePanelProps = {
   frames: DebugStackFrame[];
   allFrames: DebugStackFrame[];
   selectedFrameId: number | null;
-  language: string;
   inspection?: Omit<VariableInspection, "frameId">;
+  language?: DebugLanguage;
   onSelectFrame: (frame: DebugStackFrame) => void;
 };
 
@@ -46,8 +47,8 @@ export function DebugSidePanel({
   frames,
   allFrames,
   selectedFrameId,
-  language,
   inspection,
+  language = "csharp",
   onSelectFrame,
 }: DebugSidePanelProps) {
   const [showExternal, setShowExternal] = useState(false);
@@ -111,7 +112,8 @@ export function DebugSidePanel({
           <EvaluateBox
             inspection={inspected}
             language={language}
-            onEvaluated={() => setEvaluations((count) => count + 1)}
+            // Evaluating Rust only reads memory, so what Variables shows still holds.
+            onEvaluated={language === "rust" ? undefined : () => setEvaluations((count) => count + 1)}
           />
         </section>
         <section className="debug-section debug-call-stack" aria-label="Call stack">

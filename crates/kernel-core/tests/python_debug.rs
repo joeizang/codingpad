@@ -5,7 +5,7 @@ use codingpad_kernel_core::{
     databases::{Connection, ConnectionStore, DatabaseKind, TlsMode},
     resolve_python_debug_adapter,
     secrets::{SecretStore, Vault},
-    DebugEvent, DebugStackFrame, KernelEvent, Language, RunResult, Supervisor,
+    DebugBreakpoint, DebugEvent, DebugStackFrame, KernelEvent, Language, RunResult, Supervisor,
 };
 use serde_json::{json, Value};
 use std::{
@@ -37,6 +37,12 @@ struct Output {
     stdout: String,
     stderr: String,
     dumps: Vec<Value>,
+    /// The part of `stdout` that came from the Evaluate box.
+    evaluated: String,
+    /// The breakpoints whose condition failed, and why.
+    failed: Vec<(DebugBreakpoint, String)>,
+    /// How often the adapter paused, including any pause that wasn't shown.
+    stops: usize,
 }
 
 impl Output {
@@ -44,12 +50,28 @@ impl Output {
         match event.method.as_str() {
             "stream" => {
                 let text = event.params["text"].as_str().unwrap();
+                if event.params["origin"] == "evaluate" {
+                    self.evaluated.push_str(text);
+                }
                 match event.params["stream"].as_str() {
                     Some("stdout") => self.stdout.push_str(text),
                     _ => self.stderr.push_str(text),
                 }
             }
             "dump" => self.dumps.push(event.params["node"].clone()),
+            _ => {}
+        }
+    }
+
+    /// Take in an event that isn't a pause.
+    fn note(&mut self, event: DebugEvent) {
+        match event {
+            DebugEvent::Kernel { event } => self.add(&event),
+            DebugEvent::BreakpointError {
+                breakpoint,
+                message,
+            } => self.failed.push((breakpoint, message)),
+            DebugEvent::Dap { event, .. } if event == "stopped" => self.stops += 1,
             _ => {}
         }
     }
@@ -96,20 +118,39 @@ impl Session {
         path: Option<&Path>,
         breakpoints: &[u32],
     ) -> Self {
+        let breakpoints: Vec<_> = breakpoints.iter().copied().map(Into::into).collect();
+        Self::start_with(supervisor, id, source, path, &breakpoints, None)
+    }
+
+    /// Start with conditional breakpoints. `queued` replaces them as soon as the
+    /// session is reserved, before the debugger starts.
+    fn start_with(
+        supervisor: &Arc<Supervisor>,
+        id: &'static str,
+        source: &str,
+        path: Option<&Path>,
+        breakpoints: &[DebugBreakpoint],
+        queued: Option<&[DebugBreakpoint]>,
+    ) -> Self {
         let (tx, events) = mpsc::unbounded_channel();
         let run = tokio::spawn({
             let supervisor = Arc::clone(supervisor);
             let source = source.to_owned();
             let path = path.map(|path| path.to_string_lossy().into_owned());
             let breakpoints = breakpoints.to_vec();
+            let queued = queued.map(<[_]>::to_vec);
             async move {
+                let reservation = supervisor
+                    .reserve_debug_session_with_breakpoints(id, Language::Python, &breakpoints)
+                    .await?;
+                if let Some(queued) = queued {
+                    supervisor.debug_set_breakpoints(id, &queued).await?;
+                }
                 let result = supervisor
-                    .debug_language_at_with_data(
-                        id,
+                    .debug_reserved_language_at_with_data(
+                        reservation,
                         &source,
-                        Language::Python,
                         path.as_deref(),
-                        &breakpoints,
                         None,
                         move |event| {
                             let _ = tx.send(event);
@@ -135,7 +176,6 @@ impl Session {
         timeout(WAIT, async {
             while let Some(event) = self.events.recv().await {
                 match event {
-                    DebugEvent::Kernel { event } => self.output.add(&event),
                     DebugEvent::Paused {
                         thread_id,
                         generation,
@@ -155,7 +195,7 @@ impl Session {
                             all_frames,
                         })
                     }
-                    _ => {}
+                    event => self.output.note(event),
                 }
             }
             None
@@ -186,8 +226,7 @@ impl Session {
         timeout(WAIT, async {
             while !ready(&self.output) {
                 match self.events.recv().await {
-                    Some(DebugEvent::Kernel { event }) => self.output.add(&event),
-                    Some(_) => {}
+                    Some(event) => self.output.note(event),
                     None => panic!("The debug run ended before the expected output"),
                 }
             }
@@ -222,6 +261,87 @@ impl Session {
             .debug_step_out(self.id, Some(from.thread_id))
             .await
             .expect("step out failed");
+    }
+
+    /// A page of a scope or variable.
+    async fn page(&self, pause: &Pause, row: &Value, start: u32, count: u32) -> Vec<Value> {
+        let reference = row["variablesReference"].as_i64().unwrap();
+        self.supervisor
+            .debug_variables(self.id, pause.generation, reference, start, count)
+            .await
+            .unwrap_or_else(|error| panic!("{row}: {error}"))
+    }
+
+    async fn children(&self, pause: &Pause, row: &Value) -> Vec<Value> {
+        self.page(pause, row, 0, 100).await
+    }
+
+    async fn scopes(&self, pause: &Pause, frame: usize) -> Vec<Value> {
+        self.supervisor
+            .debug_scopes(self.id, pause.generation, pause.frames[frame].id)
+            .await
+            .unwrap()
+    }
+
+    /// The local variables of the script frame at `frame`, where 0 is the top,
+    /// by name: the order Python keeps them in differs between versions.
+    async fn locals(&self, pause: &Pause, frame: usize) -> Vec<Value> {
+        let scopes = self.scopes(pause, frame).await;
+        assert_eq!(scopes[0]["name"], "Locals");
+        let mut rows = self.children(pause, &scopes[0]).await;
+        rows.sort_by_key(|row| row["name"].to_string());
+        rows
+    }
+
+    async fn ask(&self, pause: &Pause, frame: usize, expression: &str, hover: bool) -> Value {
+        let result = self
+            .supervisor
+            .debug_evaluate(
+                self.id,
+                pause.generation,
+                pause.frames[frame].id,
+                expression,
+                hover,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{expression}: {error}"));
+        println!("{expression:?} (hover {hover}) -> {result:.300}");
+        result
+    }
+
+    async fn hover(&self, pause: &Pause, name: &str) -> Value {
+        self.ask(pause, 0, name, true).await
+    }
+
+    async fn evaluate(&self, pause: &Pause, expression: &str) -> Value {
+        self.ask(pause, 0, expression, false).await
+    }
+
+    /// The value of an expression that evaluates to a scalar.
+    async fn value(&self, pause: &Pause, expression: &str) -> Value {
+        let result = self.evaluate(pause, expression).await;
+        assert_eq!(result["kind"], "dump", "{expression}: {result}");
+        result["node"]["v"].clone()
+    }
+
+    async fn error(&self, pause: &Pause, expression: &str) -> String {
+        let result = self.evaluate(pause, expression).await;
+        assert_eq!(result["kind"], "error", "{expression}: {result}");
+        result["message"].as_str().unwrap().to_owned()
+    }
+
+    async fn expand(&self, pause: &Pause, handle: &Value, cursor: Option<&str>) -> Value {
+        self.supervisor
+            .debug_evaluate_expand(
+                self.id,
+                pause.generation,
+                pause.frames[0].id,
+                handle.as_str().unwrap(),
+                cursor,
+                100,
+            )
+            .await
+            .unwrap()
     }
 
     /// The run must end by itself, without another pause.
@@ -966,17 +1086,17 @@ async fn python_debug_retains_its_kernel_for_expand_paging_and_export_until_the_
 }
 
 /// The processes of a debug run: debugpy's adapter and launcher, the kernel,
-/// and a process the script started.
-struct Processes(Vec<(&'static str, u32)>);
+/// and a process the script started. Each has its PID and its parent's.
+struct Processes(Vec<(&'static str, u32, u32)>);
 
 impl Processes {
     async fn assert_exited(self) {
-        for (name, pid) in self.0 {
-            assert_eq!(
-                parent_process_id(pid).await,
-                None,
-                "{name} (PID {pid}) survived the debug session"
-            );
+        for (name, pid, parent) in self.0 {
+            let found = parent_process_id(pid).await;
+            // Windows soon gives a PID to another process, such as one of
+            // another test. One that survived would still have the same parent.
+            let exited = found.is_none() || (cfg!(windows) && found != Some(parent));
+            assert!(exited, "{name} (PID {pid}) survived the debug session");
         }
     }
 }
@@ -1037,17 +1157,20 @@ async fn start_waiting(
 
     // A virtual environment's python.exe on Windows is itself a launcher, so
     // allow for more processes between the kernel and this test.
-    let mut processes = vec![("script's child", child), ("kernel", kernel)];
+    let mut processes = vec![("script's child", child, kernel)];
     let mut process = kernel;
-    loop {
-        process = parent_process_id(process)
+    while process != std::process::id() {
+        let name = if process == kernel {
+            "kernel"
+        } else {
+            "debugpy process"
+        };
+        let parent = parent_process_id(process)
             .await
             .expect("The debug session's processes must be alive");
-        if process == std::process::id() {
-            break;
-        }
-        processes.push(("debugpy process", process));
+        processes.push((name, process, parent));
         assert!(processes.len() < 10, "{processes:?}");
+        process = parent;
     }
     assert!(processes.len() >= 4, "{processes:?}");
     (session, Processes(processes))
@@ -1136,7 +1259,7 @@ async fn python_debug_shutdown_ends_active_and_retained_processes() {
     .finish_ok()
     .await;
     let retained = retained.dumps[0]["v"].as_u64().unwrap() as u32;
-    assert!(parent_process_id(retained).await.is_some());
+    let retained_parent = parent_process_id(retained).await.unwrap();
 
     let (paused, paused_processes) = start_waiting(&supervisor, "paused", true).await;
     let (running, running_processes) = start_waiting(&supervisor, "running", false).await;
@@ -1149,7 +1272,7 @@ async fn python_debug_shutdown_ends_active_and_retained_processes() {
     .expect("Shutting down with active debug sessions hung");
     paused_processes.assert_exited().await;
     running_processes.assert_exited().await;
-    Processes(vec![("retained kernel", retained)])
+    Processes(vec![("retained kernel", retained, retained_parent)])
         .assert_exited()
         .await;
 }
@@ -1254,20 +1377,822 @@ async fn python_debug_stop_while_starting_leaves_no_processes() {
     supervisor.shutdown().await;
 }
 
+/// The 1-based line of `source` that trims to `text`.
+fn line_of(source: &str, text: &str) -> u32 {
+    let index = source.lines().position(|line| line.trim() == text);
+    index.unwrap_or_else(|| panic!("no line {text:?}")) as u32 + 1
+}
+
+fn names(rows: &[Value]) -> Vec<&str> {
+    rows.iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect()
+}
+
+fn named<'a>(rows: &'a [Value], name: &str) -> &'a Value {
+    rows.iter()
+        .find(|row| row["name"] == name)
+        .unwrap_or_else(|| panic!("no {name:?} in {:?}", names(rows)))
+}
+
+const VARIABLES: &str = r#""""Docstring."""
+from __future__ import annotations
+import json, collections, enum, datetime, pathlib
+from dataclasses import dataclass
+from typing import NamedTuple
+
+@dataclass
+class Person:
+    name: str
+    age: int
+    friends: list
+
+@dataclass(slots=True)
+class Point:
+    x: int
+    y: int
+
+class Pair(NamedTuple):
+    left: int
+    right: str
+
+class Color(enum.Enum):
+    RED = 1
+
+class Loud:
+    """Everything that a careless debugger would run."""
+    def __init__(self): self.quiet = 1
+    def __repr__(self): print("ran repr"); return "Loud"
+    def __len__(self): print("ran len"); return 1
+    def __getattr__(self, name): print("ran getattr", name); raise AttributeError(name)
+    def __eq__(self, other): print("ran eq"); return True
+    def __hash__(self): return 1
+    @property
+    def prop(self): print("ran property"); return 1
+
+class LoudList(list):
+    def __len__(self): print("ran len"); return 99
+    def __iter__(self): print("ran iter"); return iter(())
+    def __repr__(self): print("ran repr"); return "LoudList"
+
+def helper(): return 1
+
+nothing = None
+flag = True
+number = 42
+huge = 10 ** 5000
+ratio = 1.5
+text = 'say "hi"\n\u00e9 \U0001f600 \ud800'
+long_text = "x" * 20_000
+raw = b"\x00abc"
+when = datetime.date(2026, 12, 25)
+color = Color.RED
+numbers = [1, "two", None]
+empty = []
+pair = (1, 2)
+named_pair = Pair(1, "b")
+unique = {7}
+mixed = {"name": 1, 1: "int", "1": "str", (1, "a"): 3, "<b>": 4}
+person = Person("Ada", 36, [Person("Bob", 40, [])])
+point = Point(3, 4)
+loud = Loud()
+loud_list = LoudList([1, 2])
+nested = {loud: [loud]}
+big = list(range(25_000))
+big_dict = {f"key {n}": n for n in range(1_250)}
+error = ValueError("bad", 3)
+action = helper
+db = "replaced"
+__version__ = "1.0"
+print("end")
+"#;
+
 #[tokio::test]
-async fn python_debug_does_not_offer_evaluate_yet() {
-    if skip_without_debug_adapter("python_debug_does_not_offer_evaluate_yet") {
+async fn python_debug_shows_the_scripts_variables_without_running_its_code() {
+    if skip_without_debug_adapter(
+        "python_debug_shows_the_scripts_variables_without_running_its_code",
+    ) {
         return;
     }
     let supervisor = Arc::new(Supervisor::default());
-    let mut session = Session::start(&supervisor, "evaluate", "a = 1\ndump(a)\n", None, &[2]);
-    let pause = session.pause_at(2).await;
-    let error = supervisor
-        .debug_evaluate("evaluate", pause.generation, pause.frames[0].id, "a", false)
+    let end = line_of(VARIABLES, r#"print("end")"#);
+    let mut session = Session::start(&supervisor, "variables", VARIABLES, None, &[end]);
+    let pause = session.pause_at(end).await;
+
+    // At the top level the locals are the globals. Neither CodingPad's names nor
+    // Python's are listed, and nor are imports and definitions.
+    let scopes = session.scopes(&pause, 0).await;
+    assert_eq!(names(&scopes), ["Locals"]);
+    let locals = session.children(&pause, &scopes[0]).await;
+    assert_eq!(
+        names(&locals).join(" "),
+        "db nothing flag number huge ratio text long_text raw when color numbers empty pair \
+         named_pair unique mixed person point loud loud_list nested big big_dict error action \
+         __version__"
+    );
+    for (name, kind, value) in [
+        ("nothing", "NoneType", "None"),
+        ("flag", "bool", "True"),
+        ("number", "int", "42"),
+        ("huge", "int", "<int with 16610 bits>"),
+        ("ratio", "float", "1.5"),
+        ("text", "str", "\"say \\\"hi\\\"\\n\u{e9} \u{1f600} ?\""),
+        ("raw", "bytes", r"b'\x00abc'"),
+        ("when", "date", "datetime.date(2026, 12, 25)"),
+        ("color", "Color", "Color.RED"),
+        ("empty", "list", "list (0 items)"),
+        ("action", "function", "function helper"),
+        ("db", "str", "\"replaced\""),
+    ] {
+        let row = named(&locals, name);
+        assert_eq!(row["type"], kind, "{row}");
+        assert_eq!(row["value"], value, "{row}");
+        assert_eq!(row["variablesReference"], 0, "{row}");
+    }
+    let long = named(&locals, "long_text");
+    assert_eq!(long["length"], 20_000);
+    assert_eq!(long["value"].as_str().unwrap().len(), 10_002);
+
+    for (name, value, children) in [
+        (
+            "numbers",
+            "list (3 items)",
+            &[("[0]", "1"), ("[1]", "\"two\""), ("[2]", "None")][..],
+        ),
+        ("pair", "tuple (2 items)", &[("[0]", "1"), ("[1]", "2")][..]),
+        (
+            "named_pair",
+            "Pair (2 items)",
+            &[("left", "1"), ("right", "\"b\"")][..],
+        ),
+        ("unique", "set (1 items)", &[("[0]", "7")][..]),
+        (
+            "mixed",
+            "dict (5 fields)",
+            &[
+                ("'name'", "1"),
+                ("1", "\"int\""),
+                ("'1'", "\"str\""),
+                ("(1, 'a')", "3"),
+                ("'<b>'", "4"),
+            ][..],
+        ),
+        (
+            "person",
+            "Person (3 fields)",
+            &[
+                ("name", "\"Ada\""),
+                ("age", "36"),
+                ("friends", "list (1 items)"),
+            ][..],
+        ),
+        ("point", "Point (2 fields)", &[("x", "3"), ("y", "4")][..]),
+        ("loud", "Loud (1 fields)", &[("quiet", "1")][..]),
+        (
+            "loud_list",
+            "LoudList (2 items)",
+            &[("[0]", "1"), ("[1]", "2")][..],
+        ),
+        (
+            "nested",
+            "dict (1 fields)",
+            &[("Loud object", "list (1 items)")][..],
+        ),
+        (
+            "error",
+            "ValueError (1 fields)",
+            &[("args", "tuple (2 items)")][..],
+        ),
+    ] {
+        let row = named(&locals, name);
+        assert_eq!(row["value"], value);
+        let rows = session.children(&pause, row).await;
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["name"].as_str().unwrap(),
+                    row["value"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(shown, children, "{name}");
+    }
+    // Each level loads only when it is opened.
+    let friends = session.children(&pause, named(&locals, "person")).await;
+    let bob = session.children(&pause, &friends[2]).await;
+    let bob = session.children(&pause, &bob[0]).await;
+    assert_eq!(named(&bob, "name")["value"], "\"Bob\"");
+
+    // Any page can be read without the ones before it.
+    let big = named(&locals, "big");
+    assert_eq!(big["indexedVariables"], 25_000);
+    let page = session.page(&pause, big, 24_990, 100).await;
+    assert_eq!(page.len(), 10);
+    assert_eq!(page[0]["name"], "[24990]");
+    assert_eq!(page[9]["value"], "24999");
+    let big_dict = named(&locals, "big_dict");
+    assert_eq!(big_dict["namedVariables"], 1_250);
+    let page = session.page(&pause, big_dict, 1_200, 100).await;
+    assert_eq!(page.len(), 50);
+    assert_eq!(page[0]["name"], "'key 1200'");
+
+    let reference = big["variablesReference"].as_i64().unwrap();
+    for (generation, reference, count) in [
+        (pause.generation, reference, 0),
+        (pause.generation, reference, 101),
+        (pause.generation, 999_999, 100),
+        (pause.generation + 1, reference, 100),
+    ] {
+        supervisor
+            .debug_variables("variables", generation, reference, 0, count)
+            .await
+            .unwrap_err();
+    }
+
+    session.resume().await;
+    let output = session.finish_ok().await;
+    // Nothing the script defines ran.
+    assert_eq!(output.stdout, "end\n");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn python_debug_shows_each_frames_variables_and_forgets_them_on_resume() {
+    if skip_without_debug_adapter(
+        "python_debug_shows_each_frames_variables_and_forgets_them_on_resume",
+    ) {
+        return;
+    }
+    let source = concat!(
+        "import weakref\n",
+        "class Item: pass\n",
+        "kept = Item()\n",
+        "alive = weakref.ref(kept)\n",
+        "total = 1\n",
+        "seen = 'global'\n",
+        "def outer(limit):\n",
+        "    def inner(seen, db):\n",
+        "        count = limit + 1\n",
+        "        return count\n", // 10 <- breakpoint
+        "    inner('local', db)\n",
+        "    square = limit * limit\n", // 12 <- breakpoint
+        "outer(3)\n",
+        "del kept\n",
+        "dump(alive() is None)\n",
+    );
+    let supervisor = Arc::new(Supervisor::default());
+    let mut session = Session::start(&supervisor, "frames", source, None, &[10, 12]);
+    let pause = session.pause_at(10).await;
+    assert_eq!(pause.names(), ["inner", "outer", "<module>"]);
+
+    let scopes = session.scopes(&pause, 0).await;
+    assert_eq!(names(&scopes), ["Locals", "Globals"]);
+    assert_eq!(scopes[1]["expensive"], true);
+    // `db` is an argument here, so it is listed even though it is CodingPad's.
+    assert_eq!(
+        names(&session.locals(&pause, 0).await),
+        ["count", "db", "limit", "seen"]
+    );
+    assert_eq!(
+        names(&session.children(&pause, &scopes[1]).await),
+        ["kept", "alive", "total", "seen"]
+    );
+    assert_eq!(names(&session.locals(&pause, 1).await), ["inner", "limit"]);
+    assert_eq!(
+        names(&session.locals(&pause, 2).await),
+        ["alive", "kept", "seen", "total"]
+    );
+
+    // Hover looks where the script would.
+    assert_eq!(session.hover(&pause, "seen").await["value"], "\"local\"");
+    assert_eq!(session.hover(&pause, "limit").await["value"], "3");
+    assert_eq!(session.hover(&pause, "total").await["value"], "1");
+    assert_eq!(session.ask(&pause, 1, "kept", false).await["kind"], "dump");
+    session.resume().await;
+
+    // Old references stop working, even if this pause reuses their numbers.
+    let next = session.pause_at(12).await;
+    let reference = scopes[0]["variablesReference"].as_i64().unwrap();
+    supervisor
+        .debug_variables("frames", pause.generation, reference, 0, 100)
         .await
         .unwrap_err();
-    assert_eq!(error, "Evaluate is not available for Python scripts yet.");
+    supervisor
+        .debug_scopes("frames", pause.generation, pause.frames[0].id)
+        .await
+        .unwrap_err();
+    // A local without a value yet isn't a global of the same name.
+    assert_eq!(session.hover(&next, "square").await, Value::Null);
+    session.ask(&next, 0, "[kept, kept]", false).await;
+    session.resume().await;
+
+    // Looking at `kept` didn't keep it alive.
+    assert_eq!(session.finish_ok().await.values(), [json!(true)]);
+    supervisor.shutdown().await;
+}
+
+const LOOP: &str = concat!(
+    "count = 0\n",
+    "for i in range(100):\n",
+    "    count += 1\n", // 3
+    "limit = 5\n",
+    "def check(n, wanted):\n",
+    "    return n\n", // 6
+    "for i in range(10):\n",
+    "    check(i, [3, 7])\n",
+    "dump(count)\n",
+);
+
+fn conditional(line: u32, condition: &str, revision: u64) -> DebugBreakpoint {
+    DebugBreakpoint {
+        line,
+        condition: Some(condition.into()),
+        revision: Some(revision),
+    }
+}
+
+#[tokio::test]
+async fn python_debug_conditions_can_be_queued_and_edited_while_paused() {
+    if skip_without_debug_adapter("python_debug_conditions_can_be_queued_and_edited_while_paused") {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = save(folder.path(), "loop.py", LOOP);
+    let supervisor = Arc::new(Supervisor::default());
+    let mut session = Session::start_with(
+        &supervisor,
+        "conditions",
+        LOOP,
+        Some(&path),
+        &[],
+        Some(&[conditional(3, "i == 20", 1)]),
+    );
+    let pause = session.pause_at(3).await;
+    assert_eq!(pause.reason, "breakpoint");
+    assert_eq!(session.hover(&pause, "i").await["value"], "20");
+
+    // Any value counts as in an `if`. Locals work in a nested scope too.
+    supervisor
+        .debug_set_breakpoints(
+            "conditions",
+            &[
+                conditional(3, "i >= 80 and not i % 40", 2),
+                conditional(
+                    6,
+                    "[w for w in wanted if (lambda: w == n and w > limit)()]",
+                    3,
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    session.resume().await;
+    let pause = session.pause_at(3).await;
+    assert_eq!(session.hover(&pause, "i").await["value"], "80");
+    session.resume().await;
+    let pause = session.pause_at(6).await;
+    assert_eq!(session.hover(&pause, "n").await["value"], "7");
+    session.resume().await;
+
+    let output = session.finish_ok().await;
+    assert_eq!(output.values(), [json!(100)]);
+    assert_eq!(output.failed, []);
+    assert_eq!(output.stderr, "");
+    // The conditions that were false never paused the script.
+    assert_eq!(output.stops, 3);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn python_debug_reports_invalid_conditions_once_and_keeps_running() {
+    if skip_without_debug_adapter("python_debug_reports_invalid_conditions_once_and_keeps_running")
+    {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    for (condition, message) in [
+        ("i ==", "SyntaxError: "),
+        ("i = 3", "SyntaxError: "),
+        ("missing > 1", "NameError: name 'missing' is not defined"),
+        ("1 / (i - 2)", "ZeroDivisionError: division by zero"),
+        ("exit()", "SystemExit"),
+        ("i.\"'\\\n", "SyntaxError: "),
+    ] {
+        let breakpoint = conditional(3, condition, 1);
+        let session = Session::start_with(
+            &supervisor,
+            "invalid",
+            LOOP,
+            None,
+            std::slice::from_ref(&breakpoint),
+            None,
+        );
+        // `1 / (i - 2)` is true at first.
+        if condition.starts_with("1 /") {
+            let mut session = session;
+            for expected in ["0", "1"] {
+                let pause = session.pause_at(3).await;
+                assert_eq!(session.hover(&pause, "i").await["value"], expected);
+                session.resume().await;
+            }
+            let output = session.finish_ok().await;
+            assert_eq!(output.failed, [(breakpoint, message.to_owned())]);
+            continue;
+        }
+        let output = session.finish_ok().await;
+        assert_eq!(output.values(), [json!(100)]);
+        assert_eq!(output.stops, 0);
+        let [(failed, text)] = &output.failed[..] else {
+            panic!("{condition}: {:?}", output.failed);
+        };
+        assert_eq!(failed, &breakpoint);
+        assert!(text.starts_with(message), "{condition}: {text}");
+        assert!(
+            output
+                .stderr
+                .starts_with("Disabled the breakpoint on line 3"),
+            "{}",
+            output.stderr
+        );
+    }
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn python_debug_a_failed_condition_leaves_other_breakpoints_and_can_be_fixed() {
+    if skip_without_debug_adapter(
+        "python_debug_a_failed_condition_leaves_other_breakpoints_and_can_be_fixed",
+    ) {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let invalid = conditional(3, "missing", 1);
+    let mut session = Session::start_with(
+        &supervisor,
+        "fixed",
+        LOOP,
+        None,
+        &[invalid.clone(), conditional(3, "i == 50", 2)],
+        None,
+    );
+    let pause = session.pause_at(3).await;
+    assert_eq!(session.hover(&pause, "i").await["value"], "50");
+    assert_eq!(session.output.failed.len(), 1);
+    assert_eq!(session.output.failed[0].0, invalid);
+
+    // Unchanged it stays off. Removed and set again, it is tried again.
+    let set = |breakpoints: Vec<DebugBreakpoint>| {
+        let supervisor = Arc::clone(&supervisor);
+        async move {
+            supervisor
+                .debug_set_breakpoints("fixed", &breakpoints)
+                .await
+                .unwrap()
+        }
+    };
+    set(vec![invalid.clone(), conditional(3, "i == 60", 3)]).await;
+    session.resume().await;
+    let pause = session.pause_at(3).await;
+    assert_eq!(session.hover(&pause, "i").await["value"], "60");
+    assert_eq!(session.output.failed.len(), 1);
+    set(vec![]).await;
+    set(vec![invalid.clone(), conditional(6, "n == limit", 4)]).await;
+    session.resume().await;
+    let pause = session.pause_at(6).await;
+    assert_eq!(session.hover(&pause, "n").await["value"], "5");
+    assert_eq!(session.output.failed.len(), 2);
+    set(vec![]).await;
     session.resume().await;
     session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn python_debug_hovers_names_without_running_code() {
+    if skip_without_debug_adapter("python_debug_hovers_names_without_running_code") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let end = line_of(VARIABLES, r#"print("end")"#);
+    let mut session = Session::start(&supervisor, "hover", VARIABLES, None, &[end]);
+    let pause = session.pause_at(end).await;
+
+    let number = session.hover(&pause, "number").await;
+    assert_eq!(
+        number,
+        json!({ "kind": "value", "type": "int", "value": "42", "variablesReference": 0 })
+    );
+    let person = session.hover(&pause, "person").await;
+    assert_eq!(person["value"], "Person (3 fields)");
+    assert_eq!(
+        names(&session.children(&pause, &person).await),
+        ["name", "age", "friends"]
+    );
+    assert_eq!(
+        session.hover(&pause, "loud").await["value"],
+        "Loud (1 fields)"
+    );
+    // Only a variable's own name is looked up: nothing is evaluated.
+    for name in [
+        "person.name",
+        "loud.prop",
+        "numbers[0]",
+        "helper()",
+        "print('ran')",
+        "for",
+        "None",
+        "'text'",
+        "missing",
+        "",
+        "len",
+        "json",
+        "Person",
+        "dump",
+        "__builtins__",
+        "__codingpad_debug__",
+        "__codingpad_auto_dump__",
+    ] {
+        assert_eq!(session.hover(&pause, name).await, Value::Null, "{name}");
+    }
+
+    session.resume().await;
+    assert_eq!(session.finish_ok().await.stdout, "end\n");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn python_debug_evaluates_expressions_and_expands_results() {
+    if skip_without_debug_adapter("python_debug_evaluates_expressions_and_expands_results") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let end = line_of(VARIABLES, r#"print("end")"#);
+    let mut session = Session::start(&supervisor, "evaluate", VARIABLES, None, &[end]);
+    let pause = session.pause_at(end).await;
+
+    for (expression, expected) in [
+        ("number + 1", json!(43)),
+        ("  person.friends[0].name.upper()  ", json!("BOB")),
+        ("json.dumps(pair)", json!("[1, 2]")),
+        ("[n * number for n in pair][1]", json!(84)),
+        ("'\\\"' + '\u{e9}'", json!("\"\u{e9}")),
+        ("(\n1 +\n2)", json!(3)),
+        ("'y' * 100_000", json!("y".repeat(10_000))),
+    ] {
+        assert_eq!(session.value(&pause, expression).await, expected);
+    }
+    assert_eq!(
+        session.evaluate(&pause, "mixed.get('missing')").await["node"]["kind"],
+        "null"
+    );
+
+    // The same dumps as in Results, including tables, pages and lazy values.
+    let table = session.evaluate(&pause, "[vars(person)] * 150").await;
+    assert_eq!(table["node"]["kind"], "table");
+    assert_eq!(table["node"]["rows"].as_array().unwrap().len(), 100);
+    let page = session
+        .expand(&pause, &table["node"]["handle"], Some("100"))
+        .await;
+    assert_eq!(page["kind"], "dump");
+    assert_eq!(page["node"]["rows"].as_array().unwrap().len(), 50);
+    let deep = session.evaluate(&pause, "[[[[[[[['deep']]]]]]]]").await;
+    let mut node = deep["node"].clone();
+    while node["kind"] == "list" {
+        node = node["items"][0].clone();
+    }
+    assert_eq!(node["kind"], "lazy");
+    let inner = session.expand(&pause, &node["handle"], None).await;
+    assert_eq!(inner["node"]["items"][0]["items"][0]["v"], "deep");
+    for handle in ["nonsense", "1:h1"] {
+        let gone = session.expand(&pause, &json!(handle), None).await;
+        assert_eq!(gone["kind"], "error");
+        assert!(gone["message"]
+            .as_str()
+            .unwrap()
+            .contains("no longer available"));
+    }
+
+    for (expression, expected) in [
+        ("missing", "NameError: name 'missing' is not defined"),
+        ("1 / 0", "ZeroDivisionError: division by zero"),
+        ("mixed['nope']", "KeyError: 'nope'"),
+        ("exit(3)", "SystemExit: 3"),
+        ("return 1", "SyntaxError: 'return' outside function"),
+        ("", "Type an expression to evaluate."),
+    ] {
+        assert_eq!(session.error(&pause, expression).await, expected);
+    }
+    assert!(session
+        .error(&pause, "1 +")
+        .await
+        .starts_with("SyntaxError: "));
+    assert_eq!(
+        session.error(&pause, &"1".repeat(5_000)).await,
+        "That expression is too long to evaluate."
+    );
+
+    // An answer belongs to its pause and frame.
+    for (generation, frame) in [
+        (pause.generation + 1, pause.frames[0].id),
+        (pause.generation, 1),
+    ] {
+        supervisor
+            .debug_evaluate("evaluate", generation, frame, "number", false)
+            .await
+            .unwrap_err();
+    }
+
+    session.resume().await;
+    session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn python_debug_evaluation_can_change_the_script() {
+    if skip_without_debug_adapter("python_debug_evaluation_can_change_the_script") {
+        return;
+    }
+    let source = concat!(
+        "hits = 0\n",
+        "def bump():\n",
+        "    global hits\n",
+        "    hits += 1\n", // 4 <- breakpoint
+        "    print('bumped')\n",
+        "    return hits\n",
+        "def work(items, factor):\n",
+        "    total = 0\n",
+        "    def add(n):\n",
+        "        nonlocal total\n",
+        "        total += n\n",
+        "    add(1)\n",
+        "    return [items, factor, total]\n", // 13 <- breakpoint
+        "dump(work([1], 2))\n",
+        "dump(hits)\n", // 15 <- breakpoint
+    );
+    let supervisor = Arc::new(Supervisor::default());
+    let mut session = Session::start(&supervisor, "change", source, None, &[4, 13, 15]);
+    let pause = session.pause_at(13).await;
+
+    session.evaluate(&pause, "items.append(2)").await;
+    let locals = session.locals(&pause, 0).await;
+    assert_eq!(named(&locals, "items")["value"], "list (2 items)");
+
+    // Assignments reach the frame's own variables, and names nested scopes use.
+    let done = json!({ "kind": "message", "message": "(no value)" });
+    assert_eq!(session.evaluate(&pause, "factor = 10").await, done);
+    assert_eq!(session.value(&pause, "(factor := factor + 1)").await, 11);
+    assert_eq!(session.hover(&pause, "factor").await["value"], "11");
+    assert_eq!(
+        session
+            .value(&pause, "sum(n * factor for n in items)")
+            .await,
+        33
+    );
+    // A closure's change survives an assignment made by the same evaluation.
+    session.evaluate(&pause, "add(5); factor = 12").await;
+    assert_eq!(session.hover(&pause, "total").await["value"], "6");
+    assert_eq!(session.hover(&pause, "factor").await["value"], "12");
+    assert_eq!(
+        session.error(&pause, "del factor").await,
+        "Deleting a variable isn't supported in this frame."
+    );
+
+    // Breakpoints don't stop an evaluation, and its output is labelled.
+    assert_eq!(session.value(&pause, "bump()").await, 1);
+    session.evaluate(&pause, "hits = hits + 1").await;
+    session
+        .wait_for_output(|output| output.evaluated == "bumped\n")
+        .await;
+    session.resume().await;
+
+    let pause = session.pause_at(15).await;
+    assert_eq!(session.hover(&pause, "hits").await["value"], "2");
+    session.evaluate(&pause, "hits += 5").await;
+    session.evaluate(&pause, "extra = 1").await;
+    session.evaluate(&pause, "del extra").await;
+    assert_eq!(session.hover(&pause, "extra").await, Value::Null);
+    session.resume().await;
+
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "bumped\n");
+    assert_eq!(output.values().last(), Some(&json!(7)));
+    let items = &output.dumps[0]["items"];
+    assert_eq!(items[0]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(items[1]["v"], 12);
+    assert_eq!(items[2]["v"], 6);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn python_debug_inspects_background_threads_and_coroutines() {
+    if skip_without_debug_adapter("python_debug_inspects_background_threads_and_coroutines") {
+        return;
+    }
+    let source = concat!(
+        "import asyncio, threading\n",
+        "def work(n):\n",
+        "    result = n * 2\n",
+        "    print(result)\n", // 4 <- breakpoint
+        "thread = threading.Thread(target=work, args=(21,))\n",
+        "thread.start()\n",
+        "thread.join()\n",
+        "async def child(m):\n",
+        "    await asyncio.sleep(0)\n",
+        "    print(m)\n", // 10 <- breakpoint
+        "async def main(label):\n",
+        "    await child(1)\n",
+        "asyncio.run(main('x'))\n",
+    );
+    let supervisor = Arc::new(Supervisor::default());
+    let mut session = Session::start(&supervisor, "threads", source, None, &[4, 10]);
+    let pause = session.pause_at(4).await;
+    assert_eq!(names(&session.locals(&pause, 0).await), ["n", "result"]);
+    session.evaluate(&pause, "result = result + n").await;
+    // A loop in a thread can be stopped as well as one on the main thread.
+    assert!(session
+        .error(&pause, "[None for _ in iter(int, 1)]")
+        .await
+        .contains("took too long"));
+    session.resume().await;
+    let pause = session.pause_at(10).await;
+    assert_eq!(session.hover(&pause, "m").await["value"], "1");
+    assert_eq!(session.value(&pause, "m + 1").await, 2);
+    assert_eq!(
+        session.ask(&pause, 1, "label", false).await["node"]["v"],
+        "x"
+    );
+    session.resume().await;
+    assert_eq!(session.finish_ok().await.stdout, "63\n1\n");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn python_debug_slow_evaluations_are_stopped_and_the_script_goes_on() {
+    if skip_without_debug_adapter(
+        "python_debug_slow_evaluations_are_stopped_and_the_script_goes_on",
+    ) {
+        return;
+    }
+    let source = concat!(
+        "import time\n",
+        "def stubborn():\n",
+        "    tries = 0\n",
+        "    while tries < 2:\n",
+        "        try:\n",
+        "            time.sleep(60)\n",
+        "        except BaseException:\n",
+        "            tries += 1\n",
+        "    return tries\n",
+        "a = 1\n", // 10 <- breakpoint
+        "print('done')\n",
+    );
+    let supervisor = Arc::new(Supervisor::default());
+    let mut session = Session::start(&supervisor, "slow", source, None, &[10]);
+    let pause = session.pause_at(10).await;
+    for expression in ["time.sleep(60)", "while True: pass"] {
+        let started = std::time::Instant::now();
+        let error = session.error(&pause, expression).await;
+        assert!(error.contains("took too long"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(12));
+    }
+    // Script code that catches the interruption is interrupted again.
+    assert_eq!(session.value(&pause, "stubborn()").await, 2);
+    assert_eq!(session.value(&pause, "1 + 1").await, 2);
+    session.resume().await;
+    assert_eq!(session.finish_ok().await.stdout, "done\n");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn python_debug_an_evaluation_that_ends_the_process_ends_the_session_cleanly() {
+    if skip_without_debug_adapter(
+        "python_debug_an_evaluation_that_ends_the_process_ends_the_session_cleanly",
+    ) {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let mut session = Session::start(&supervisor, "exit", "import os\na = 1\n", None, &[2]);
+    let pause = session.pause_at(2).await;
+    supervisor
+        .debug_evaluate(
+            "exit",
+            pause.generation,
+            pause.frames[0].id,
+            "os._exit(3)",
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(session.pause_or_end().await.is_none());
+    let result = timeout(WAIT, session.run).await.unwrap().unwrap().unwrap();
+    assert!(result.stopped);
+    assert!(
+        session.output.stderr.contains("ended while evaluating"),
+        "{}",
+        session.output.stderr
+    );
+    let output = run(&supervisor, "exit", "dump(1)", None).await;
+    assert_eq!(output.values(), [json!(1)]);
     supervisor.shutdown().await;
 }

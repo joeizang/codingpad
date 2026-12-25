@@ -202,6 +202,7 @@ pub(super) fn debug_launch(
         launch_arguments,
         continuation_paging: adapter.kind == AdapterKind::Dncdbg,
         evaluate_conditions_on_stop: adapter.kind == AdapterKind::Dncdbg,
+        line_condition: None,
         capture_runtime_type: adapter.kind == AdapterKind::Dncdbg,
         format_variable: Some(format_csharp_variable),
         // Creating a string takes a func-eval, which a number would not.

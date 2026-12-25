@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{dap::DapAdapterLaunch, toolchains, PythonLaunch};
+use crate::{dap::DapAdapterLaunch, python_debug_eval, toolchains, PythonLaunch};
 
 const DEBUGPY_ENV: &str = "CODINGPAD_DEBUGPY";
 
@@ -132,11 +132,12 @@ pub(super) fn debug_launch(
         launch_arguments,
         continuation_paging: false,
         evaluate_conditions_on_stop: false,
+        line_condition: Some(python_debug_eval::line_condition),
         capture_runtime_type: false,
         format_variable: None,
         thread_exit_drain: None,
         format_script_frame_name: None,
-        watch_reply: None,
+        watch_reply: Some(python_debug_eval::watch_reply),
     }
 }
 

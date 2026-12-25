@@ -38,7 +38,7 @@ const DAP_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(800);
 const DAP_KILL_TIMEOUT: Duration = Duration::from_millis(500);
 const STACK_TRACE_MAX_LEVELS: u32 = 64;
 pub(crate) const MAX_VARIABLE_PAGE: u32 = 100;
-const VARIABLES_UNAVAILABLE: &str = "Variables are not available for this pause.";
+pub(crate) const VARIABLES_UNAVAILABLE: &str = "Variables are not available for this pause.";
 // A delayed request can reach a replacement session for the same script.
 static NEXT_PAUSE_GENERATION: AtomicU64 = AtomicU64::new(1);
 const MAX_JMC_AUTO_STEPS: u32 = 64;
@@ -59,6 +59,9 @@ pub struct DapAdapterLaunch {
     pub format_script_frame_name: Option<fn(&str) -> String>,
     pub(crate) continuation_paging: bool,
     pub(crate) evaluate_conditions_on_stop: bool,
+    /// For an adapter whose debuggee checks conditions itself: the condition to
+    /// send for a line, given all of its breakpoints and their set's version.
+    pub(crate) line_condition: Option<LineCondition>,
     pub(crate) capture_runtime_type: bool,
     pub(crate) format_variable: Option<fn(&mut Value)>,
     /// For an adapter that can't resume while a thread's exit is still
@@ -73,6 +76,8 @@ pub struct DapAdapterLaunch {
 /// request, returns the reply the caller should get.
 pub(crate) type ReplyWatcher =
     fn(&DapSession, &str, Result<Value, String>, Duration) -> Result<Value, String>;
+
+pub(crate) type LineCondition = fn(&[&DebugBreakpoint], u64) -> String;
 
 /// One frame from a paused debug thread's call stack.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +315,7 @@ pub(crate) struct DapClient {
     tx: mpsc::UnboundedSender<Value>,
     writer_task: tokio::task::AbortHandle,
     evaluate_conditions_on_stop: bool,
+    line_condition: Option<LineCondition>,
     thread_exit_drain: Option<&'static str>,
     next_seq: AtomicU64,
     pending: PendingRequests,
@@ -482,6 +488,7 @@ impl DapClient {
             tx: write_tx,
             writer_task: writer_task.abort_handle(),
             evaluate_conditions_on_stop: false,
+            line_condition: None,
             thread_exit_drain: None,
             next_seq: AtomicU64::new(1),
             pending,
@@ -958,6 +965,26 @@ impl BreakpointState {
         Ok(())
     }
 
+    /// Record that a breakpoint's condition failed, which turns it off for this
+    /// run. False if it is already off or no longer set. `apply_latest` then
+    /// removes it from the adapter.
+    pub(crate) async fn disable(&self, breakpoint: &DebugBreakpoint) -> bool {
+        let mut inner = self.inner.lock().await;
+        if !inner.latest.contains(breakpoint) || !inner.disabled.insert(breakpoint.clone()) {
+            return false;
+        }
+        inner.version = inner.version.wrapping_add(1);
+        true
+    }
+
+    /// Send the adapter any breakpoint changes it doesn't have yet.
+    pub(crate) async fn apply_latest(&self) -> Result<(), String> {
+        match self.session().await {
+            Some(session) => self.apply(&session.client, &session.source_path).await,
+            None => Ok(()),
+        }
+    }
+
     /// Mark the session ready and flush edits made during configurationDone.
     pub(crate) async fn attach_session(&self, session: Arc<DapSession>) -> Result<(), String> {
         self.inner.lock().await.session = Some(Arc::clone(&session));
@@ -970,8 +997,10 @@ impl BreakpointState {
 
     async fn apply(&self, client: &DapClient, source_path: &str) -> Result<(), String> {
         let _apply = self.apply_lock.lock().await;
+        // Whether the adapter gets one breakpoint for all of those on a line.
+        let per_line = client.evaluate_conditions_on_stop || client.line_condition.is_some();
         loop {
-            let (breakpoints, version) = {
+            let (breakpoints, latest, version) = {
                 let inner = self.inner.lock().await;
                 if inner.applied_version == Some(inner.version) {
                     return Ok(());
@@ -993,7 +1022,7 @@ impl BreakpointState {
                             .iter()
                             .filter(|applied| applied.requested.line == breakpoint.line)
                     };
-                    let reset = !client.evaluate_conditions_on_stop
+                    let reset = !per_line
                         && bindings().nth(1).is_some()
                         && bindings().any(|applied| {
                             inner.disabled.contains(&applied.requested)
@@ -1002,14 +1031,28 @@ impl BreakpointState {
                     removed_line |= reset;
                     !reset
                 });
-                (enabled, (!removed_line).then_some(inner.version))
+                (
+                    enabled,
+                    inner.version,
+                    (!removed_line).then_some(inner.version),
+                )
             };
             let mut wire = breakpoints.clone();
-            if client.evaluate_conditions_on_stop {
+            if per_line {
                 let mut lines = HashSet::new();
                 wire.retain(|breakpoint| lines.insert(breakpoint.line));
-                for breakpoint in &mut wire {
-                    breakpoint.condition = None;
+                for on_wire in &mut wire {
+                    let on_line: Vec<_> = breakpoints
+                        .iter()
+                        .filter(|breakpoint| breakpoint.line == on_wire.line)
+                        .collect();
+                    let conditional = on_line
+                        .iter()
+                        .any(|breakpoint| breakpoint.condition.is_some());
+                    on_wire.condition = client
+                        .line_condition
+                        .filter(|_| conditional)
+                        .map(|condition| condition(&on_line, latest));
                 }
             }
             let response = client.set_breakpoints(source_path, &wire).await?;
@@ -1026,7 +1069,7 @@ impl BreakpointState {
                 .into_iter()
                 .enumerate()
                 .map(|(index, requested)| {
-                    let index = if client.evaluate_conditions_on_stop {
+                    let index = if per_line {
                         positions[&requested.line]
                     } else {
                         index
@@ -1420,6 +1463,7 @@ impl DapSession {
     ) -> Result<(Self, Vec<Value>, mpsc::UnboundedReceiver<Value>), String> {
         let (mut client, events) = DapClient::spawn(&launch.program, &launch.args)?;
         client.evaluate_conditions_on_stop = launch.evaluate_conditions_on_stop;
+        client.line_condition = launch.line_condition;
         client.thread_exit_drain = launch.thread_exit_drain;
         let (mut session, buffered_events, events) = Self::handshake(
             client,
@@ -2318,6 +2362,43 @@ impl DapSession {
             state.script_frames.contains_key(&frame_id)
         })
         .await
+    }
+
+    /// Let `rows` be expanded during this pause, where the debuggee answers for
+    /// variables itself instead of the adapter.
+    pub(crate) async fn allow_references(
+        &self,
+        generation: u64,
+        frame_id: i64,
+        rows: &[Value],
+    ) -> Result<(), String> {
+        let mut state = self.pause_state.lock().await;
+        if !state.is_current(generation) {
+            return Err(VARIABLES_UNAVAILABLE.into());
+        }
+        let references = rows
+            .iter()
+            .filter_map(|row| row["variablesReference"].as_i64())
+            .filter(|reference| *reference > 0);
+        state
+            .variable_references
+            .extend(references.map(|reference| (reference, frame_id)));
+        Ok(())
+    }
+
+    /// The frame that a variables reference of this pause was read from.
+    pub(crate) async fn reference_frame(
+        &self,
+        generation: u64,
+        reference: i64,
+    ) -> Result<i64, String> {
+        let state = self.pause_state.lock().await;
+        state
+            .variable_references
+            .get(&reference)
+            .filter(|_| state.is_current(generation))
+            .copied()
+            .ok_or_else(|| VARIABLES_UNAVAILABLE.into())
     }
 
     /// The displayed name of a script frame of the current pause.

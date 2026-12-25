@@ -13,6 +13,7 @@ pub mod installer;
 pub mod lsp;
 mod packages;
 mod python;
+mod python_debug_eval;
 mod roslyn;
 mod rust;
 pub mod samples;
@@ -1787,7 +1788,10 @@ impl Supervisor {
                                 }
                                 // Code run by an evaluation can end the process.
                                 if session.is_evaluating() {
-                                    break csharp_debug_eval::ENDED_WHILE_EVALUATING;
+                                    break match language {
+                                        Language::Python => python_debug_eval::ENDED_WHILE_EVALUATING,
+                                        _ => csharp_debug_eval::ENDED_WHILE_EVALUATING,
+                                    };
                                 }
                                 return Err(error);
                             }
@@ -1830,6 +1834,39 @@ impl Supervisor {
                         }
                         if message["params"]["runId"] != 1 {
                             return Err("Unexpected kernel notification run id".into());
+                        }
+                        if message["method"] == "breakpoint_error" {
+                            let params = &message["params"];
+                            let breakpoint: DebugBreakpoint =
+                                serde_json::from_value(params["breakpoint"].clone())
+                                    .map_err(|error| format!("Invalid kernel notification: {error}"))?;
+                            let text = params["message"].as_str().unwrap_or_default().to_owned();
+                            // It may have been edited since, or reported by two threads.
+                            if !active.breakpoints.disable(&breakpoint).await {
+                                continue;
+                            }
+                            emit_dap_note(emit, format!(
+                                "Disabled the breakpoint on line {}: its condition failed ({text})",
+                                breakpoint.line
+                            ));
+                            emit(DebugEvent::BreakpointError { breakpoint, message: text });
+                            tokio::select! {
+                                biased;
+                                _ = stop_rx.changed() => {
+                                    stopped = true;
+                                    return Ok(RunResult {
+                                        ok: false,
+                                        stopped: true,
+                                        cache_cleared: false,
+                                    });
+                                }
+                                applied = active.breakpoints.apply_latest() => if let Err(error) = applied {
+                                    emit_dap_note(emit, format!(
+                                        "Could not update breakpoints after a condition error: {error}"
+                                    ));
+                                }
+                            }
+                            continue;
                         }
                         let event: KernelEvent = serde_json::from_value(message)
                             .map_err(|error| format!("Invalid kernel notification: {error}"))?;
@@ -1943,10 +1980,11 @@ impl Supervisor {
         generation: u64,
         frame_id: i64,
     ) -> Result<Vec<Value>, String> {
-        self.active_debug_session(script_id)
-            .await?
-            .scopes(generation, frame_id)
-            .await
+        let (session, language) = self.inspected_session(script_id).await?;
+        match language {
+            Language::Python => python_debug_eval::scopes(&session, generation, frame_id).await,
+            _ => session.scopes(generation, frame_id).await,
+        }
     }
 
     /// Read one bounded page from a scope or variable in the current pause.
@@ -1958,31 +1996,19 @@ impl Supervisor {
         start: u32,
         count: u32,
     ) -> Result<Vec<Value>, String> {
-        self.active_debug_session(script_id)
-            .await?
-            .variables(generation, reference, start, count)
-            .await
-    }
-
-    /// The active session, if its scripts can be evaluated: the helper behind
-    /// Evaluate and hover only reads C#.
-    async fn evaluation_session(&self, script_id: &str) -> Result<Arc<dap::DapSession>, String> {
-        let language = self
-            .lock_debug_sessions()
-            .get(script_id)
-            .map(|active| active.language);
+        let (session, language) = self.inspected_session(script_id).await?;
         match language {
-            Some(language) if language != Language::Csharp => Err(format!(
-                "Evaluate is not available for {} scripts yet.",
-                language.name()
-            )),
-            _ => self.active_debug_session(script_id).await,
+            Language::Python => {
+                python_debug_eval::variables(&session, generation, reference, start, count).await
+            }
+            _ => session.variables(generation, reference, start, count).await,
         }
     }
 
-    /// Evaluate a C# expression in a script frame of the current pause.
-    /// Expression errors are results. A hover returns the local, parameter or
-    /// `this` of that name, or null. With dncdbg it reads the Variables snapshot.
+    /// Evaluate an expression in the script's language, in a script frame of the
+    /// current pause. Expression errors are results. A hover returns the variable
+    /// of that name (in C#, a local, parameter or `this`), or null, and runs none
+    /// of the script's code. With dncdbg it reads the Variables snapshot.
     pub async fn debug_evaluate(
         &self,
         script_id: &str,
@@ -1991,8 +2017,15 @@ impl Supervisor {
         expression: &str,
         hover: bool,
     ) -> Result<Value, String> {
-        let session = self.evaluation_session(script_id).await?;
-        csharp_debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
+        let (session, language) = self.inspected_session(script_id).await?;
+        match language {
+            Language::Python => {
+                python_debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
+            }
+            _ => {
+                csharp_debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
+            }
+        }
     }
 
     /// Expand part of a dump returned by `debug_evaluate` in the same pause.
@@ -2005,8 +2038,17 @@ impl Supervisor {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<Value, String> {
-        let session = self.evaluation_session(script_id).await?;
-        csharp_debug_eval::expand(&session, generation, frame_id, handle, cursor, limit).await
+        let (session, language) = self.inspected_session(script_id).await?;
+        match language {
+            Language::Python => {
+                python_debug_eval::expand(&session, generation, frame_id, handle, cursor, limit)
+                    .await
+            }
+            _ => {
+                csharp_debug_eval::expand(&session, generation, frame_id, handle, cursor, limit)
+                    .await
+            }
+        }
     }
 
     /// Forward an arbitrary DAP request to the active debug adapter for `script_id`.
@@ -2024,16 +2066,25 @@ impl Supervisor {
     }
 
     async fn active_debug_session(&self, script_id: &str) -> Result<Arc<dap::DapSession>, String> {
+        Ok(self.inspected_session(script_id).await?.0)
+    }
+
+    /// The active session and the language its frames are inspected in.
+    async fn inspected_session(
+        &self,
+        script_id: &str,
+    ) -> Result<(Arc<dap::DapSession>, Language), String> {
         let active = self
             .lock_debug_sessions()
             .get(script_id)
             .cloned()
             .ok_or_else(|| "No active debug session for this script.".to_owned())?;
-        active
+        let session = active
             .breakpoints
             .session()
             .await
-            .ok_or_else(|| "The debug session is still starting.".to_owned())
+            .ok_or_else(|| "The debug session is still starting.".to_owned())?;
+        Ok((session, active.language))
     }
 
     pub async fn stop(&self, script_id: &str) {

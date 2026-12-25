@@ -97,18 +97,25 @@ SOFTWARE.
 
 `adapter/codelldb` includes the Rust standard library and the crates below, at
 the versions in [CodeLLDB's Cargo.lock](https://github.com/vadimcn/codelldb/blob/v1.12.3/Cargo.lock).
+They are its normal dependencies on Linux and Windows, without the procedural macros
+and what only those use, such as typify.
 
 Used under the Apache License 2.0, whose text is in the LLVM license below: the
-Rust standard library, addr2line, adler2, allocator-api2, anstyle, backtrace,
-base64, bitflags, cfg-if, clap, clap_builder, clap_lex, cpp, dyn-clone,
-env_filter, env_logger, equivalent, futures, futures-channel, futures-core,
-futures-executor, futures-io, futures-sink, futures-task, futures-util, gimli,
-hashbrown, heck, itoa, lazy_static, libc, lock_api, log, miniz_oxide, num-traits,
-num_enum, object, parking_lot, parking_lot_core, parse_int, pin-project-lite,
-pin-utils, proc-macro2, quote, ref-cast, regex-lite, regress, rustc-demangle, ryu,
-scopeguard, semver, serde, serde_core, serde_json, signal-hook-registry, smallvec,
-socket2, syn, thiserror, thread_local, typify, typify-impl, unicode-ident, winapi,
-windows-link, windows-sys, windows-targets and windows_x86_64_msvc.
+Rust standard library, addr2line, adler2, anstyle, backtrace, base64, bitflags,
+cfg-if, clap, clap_builder, clap_lex, cpp, dyn-clone, env_filter, env_logger,
+futures, futures-channel, futures-core, futures-executor, futures-io,
+futures-sink, futures-task, futures-util, gimli, itoa, lazy_static, libc,
+lock_api, log, miniz_oxide, num-traits, num_enum, object, parking_lot,
+parking_lot_core, parse_int, pin-project-lite, pin-utils, ref-cast, regex-lite,
+rustc-demangle, ryu, scopeguard, serde, serde_core, serde_json,
+signal-hook-registry, smallvec, socket2, thread_local, winapi, windows-link,
+windows-sys, windows-targets and windows_x86_64_msvc.
+
+[weaklink](https://github.com/vadimcn/weaklink/tree/a97ecc2e6467ae6316e14f2d8855275b7983b5a7)
+0.2.1, at commit `a97ecc2e6467ae6316e14f2d8855275b7983b5a7`, is by Vadim
+Chugunov, the author of CodeLLDB, whose release includes it. Its repository has
+no license file and its `Cargo.toml` names no license, so there is no notice of
+its own to reproduce here.
 
 Used under the MIT License: bytes, dotenvy, fuzzy-matcher, memchr, mio, nom,
 nom-language, schemars, slab, termios, tokio and tokio-util.
@@ -142,6 +149,53 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+The code generators in CodeLLDB's build use unicode-ident 1.0.22, under the
+Apache License 2.0 and, for its Unicode data, the license below.
+
+[Upstream license](https://github.com/dtolnay/unicode-ident/blob/1.0.22/LICENSE-UNICODE)
+
+```text
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2023 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
 ```
 
 ## LLVM, Clang, LLDB and libc++ 22.1.8

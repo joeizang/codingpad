@@ -18,7 +18,13 @@ type DapContainer = {
 };
 
 type DapScope = DapContainer & { name: string; expensive: boolean };
-export type DapVariable = DapContainer & { name: string; type?: string; value: string };
+export type DapVariable = DapContainer & {
+  name: string;
+  type?: string;
+  value: string;
+  /** The whole string's length, when `value` holds only its start. */
+  length?: number;
+};
 type Fields = Extract<DumpNode, { kind: "object" }>["fields"];
 
 const PAGE_SIZE = 100;
@@ -45,7 +51,7 @@ const CSHARP_ESCAPES: Record<string, string> = {
   "\\'": "'",
 };
 
-function stringNode(value: string): DumpNode {
+function stringNode(value: string): ReturnType<typeof dumpString> {
   if (value.startsWith('"') && value.endsWith('"')) {
     try {
       return dumpString(JSON.parse(value) as string);
@@ -87,8 +93,11 @@ export function variableTree(inspection: VariableInspection, signal: AbortSignal
   function variableNode(variable: DapVariable): DumpNode {
     const { name, value, variablesReference } = variable;
     const type = variable.type || name;
-    if (value === "null") return { kind: "null" };
-    if (type === "string") return stringNode(value);
+    if (value === "null" || type === "NoneType") return { kind: "null" };
+    if (type === "string" || type === "str" || variable.length) {
+      const node = stringNode(value);
+      return variable.length ? { ...node, truncated: true, total: variable.length } : node;
+    }
     if (variablesReference > 0) {
       return lazy(value, () => loadChildren(
         variable, type, 0, childCount(variable), type.startsWith("System.Collections.Generic.List<"),

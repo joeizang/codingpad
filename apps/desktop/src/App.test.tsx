@@ -2396,9 +2396,16 @@ test.each([
   expect(within(screen.getByRole("region", { name: "Results" })).getByRole("status")).toHaveTextContent("Finished");
 });
 
-test("a paused Python script shows its call stack, without inspection", async () => {
+test("a paused Python script can be inspected like a C# one", async () => {
   let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_scopes") {
+      return [{ name: "Locals", expensive: false, namedVariables: 1, variablesReference: args?.frameId }];
+    }
+    if (command === "debug_variables") {
+      return [{ name: "total", type: "int", value: args?.reference === 2 ? "5" : "8", variablesReference: 0 }];
+    }
+    if (command === "debug_evaluate") return { kind: "dump", node: { kind: "primitive", v: 42 } };
     if (command === "debug_script") {
       debugChannel = args?.onEvent as typeof debugChannel;
       return await new Promise(() => {});
@@ -2429,13 +2436,24 @@ test("a paused Python script shows its call stack, without inspection", async ()
 
   const panel = screen.getByRole("complementary", { name: "Debugger" });
   expect(within(panel).getByRole("region", { name: "Call stack" })).toBeInTheDocument();
-  expect(within(panel).queryByRole("region", { name: "Variables" })).not.toBeInTheDocument();
-  expect(within(panel).queryByRole("region", { name: "Evaluate" })).not.toBeInTheDocument();
-  expect(screen.getByTestId("editor-inspection")).toBeEmptyDOMElement();
-  expect(invoke).not.toHaveBeenCalledWith("debug_scopes", expect.anything());
+  const variables = within(panel).getByRole("region", { name: "Variables" });
+  expect(await within(variables).findByText("5")).toBeInTheDocument();
+  expect(screen.getByTestId("editor-inspection")).toHaveTextContent("1:2");
 
   fireEvent.click(within(panel).getByRole("button", { name: /<module>/ }));
   expect(screen.getByTestId("editor-inspected-line")).toHaveTextContent("7");
+  expect(await within(variables).findByText("8")).toBeInTheDocument();
+  expect(screen.getByTestId("editor-inspection")).toHaveTextContent("1:3");
+
+  const input = within(panel).getByPlaceholderText("Python expression");
+  fireEvent.change(input, { target: { value: "total * 2" } });
+  fireEvent.submit(input.closest("form")!);
+  const evaluated = within(panel).getByRole("region", { name: "Evaluate" });
+  expect(await within(evaluated).findByText("42")).toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledWith("debug_evaluate", expect.objectContaining({
+    frameId: 3, expression: "total * 2", hover: false,
+  }));
+
   fireEvent.keyDown(window, { key: "F10" });
   await waitFor(() =>
     expect(invoke).toHaveBeenCalledWith("debug_step_over", expect.objectContaining({ threadId: 1 })),
@@ -2918,7 +2936,7 @@ test.each(["Escape", "Cancel", "backdrop"])(
   },
 );
 
-test("saving a new conditional breakpoint creates it, and cancelling an edit keeps the old condition", async () => {
+test.each(["C#", "Python"] as const)("saving a new conditional %s breakpoint creates it, and cancelling an edit keeps the old condition", async (language) => {
   let finish: (value: { ok: boolean }) => void = () => {};
   invoke.mockImplementation(async (command: string) => {
     if (command === "debug_script") {
@@ -2927,10 +2945,10 @@ test("saving a new conditional breakpoint creates it, and cancelling an edit kee
     return undefined;
   });
   render(<App />);
-  createScript("C#");
+  createScript(language);
   fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 4" }));
   fireEvent.keyDown(window, { key: "F5" });
-  const input = () => screen.getByRole("textbox", { name: "C# condition" });
+  const input = () => screen.getByRole("textbox", { name: `${language} condition` });
 
   fireEvent.click(screen.getByRole("button", { name: "Add conditional breakpoint line 2" }));
   fireEvent.change(input(), { target: { value: "i == 50" } });

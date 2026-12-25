@@ -3,6 +3,7 @@ import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
 import { variableTree, type DapVariable, type VariableInspection } from "./DebugVariables";
 import { DumpTree, type Expand } from "./DumpTree";
 import type { DumpNode } from "./protocol";
+import { languageLabel } from "./scriptLanguages";
 
 /** The host's answer to `debug_evaluate` and `debug_evaluate_expand`. */
 export type DebugEvaluation =
@@ -11,15 +12,18 @@ export type DebugEvaluation =
       kind: "value";
       variablesReference?: number;
     })
-  /** An Evaluate result from the Roslyn helper in the kernel; expands through it. */
+  /** An Evaluate result from the helper in the kernel; expands through it. */
   | { kind: "dump"; node: DumpNode }
   | { kind: "message"; message: string }
   | { kind: "error"; message: string };
 
 type ValueEvaluation = Extract<DebugEvaluation, { kind: "value" }>;
 
-function isSequence(type: string): boolean {
-  return type.startsWith("System.Collections.Generic.List<") || type.endsWith("]");
+const PYTHON_COLLECTIONS = new Set(["list", "tuple", "set", "frozenset", "deque", "dict"]);
+
+function isCollection(type: string): boolean {
+  return type.startsWith("System.Collections.Generic.List<") || type.endsWith("]") ||
+    PYTHON_COLLECTIONS.has(type);
 }
 
 function Value({ inspection, result }: { inspection: VariableInspection; result: ValueEvaluation }) {
@@ -37,9 +41,9 @@ function Value({ inspection, result }: { inspection: VariableInspection; result:
       name: type,
       variablesReference: result.variablesReference ?? 0,
     });
-    // Show a list's items at once. Objects wait for a click: reading their
-    // members runs property getters.
-    const shown = node.kind === "lazy" && isSequence(type)
+    // Show a list's items at once. Objects wait for a click: reading the
+    // members of a C# object runs property getters.
+    const shown = node.kind === "lazy" && isCollection(type)
       ? source.expand(node.handle, null)
       : Promise.resolve(node);
     void shown.then(
@@ -102,9 +106,11 @@ export function EvaluationResult({
 /** The side panel's Evaluate box. A result belongs to the pause and frame it was asked in. */
 export function EvaluateBox({
   inspection,
+  language,
   onEvaluated,
 }: {
   inspection?: VariableInspection;
+  language: string;
   /** Called once an evaluation has run, which may have changed the script's state. */
   onEvaluated?: () => void;
 }) {
@@ -137,7 +143,7 @@ export function EvaluateBox({
       <form className="debug-evaluate-form" data-debug-input onSubmit={(event) => void submit(event)}>
         <input
           aria-label="Expression to evaluate"
-          placeholder="C# expression"
+          placeholder={`${languageLabel(language)} expression`}
           spellCheck={false}
           autoComplete="off"
           autoCapitalize="off"

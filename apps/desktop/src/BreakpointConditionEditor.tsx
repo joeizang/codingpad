@@ -1,13 +1,16 @@
 import { useRef, useState } from "react";
 import type { EditorBreakpoint } from "./protocol";
+import { languageLabel } from "./scriptLanguages";
 
 export function BreakpointConditionEditor({
   breakpoint,
+  language,
   onClose,
   onSave,
   onRemove,
 }: {
   breakpoint: EditorBreakpoint;
+  language: string;
   onClose: () => void;
   onSave: (condition: string) => void;
   /** Absent while the breakpoint has not been created yet. */
@@ -49,7 +52,7 @@ export function BreakpointConditionEditor({
         <header className="modal-heading">
           <h2 id="breakpoint-condition-heading">Breakpoint on line {breakpoint.line}</h2>
         </header>
-        <label htmlFor="breakpoint-condition">C# condition</label>
+        <label htmlFor="breakpoint-condition">{languageLabel(language)} condition</label>
         <input
           ref={input}
           id="breakpoint-condition"

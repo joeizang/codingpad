@@ -10,8 +10,7 @@ export type DebugSidePanelProps = {
   frames: DebugStackFrame[];
   allFrames: DebugStackFrame[];
   selectedFrameId: number | null;
-  /** Whether Variables and Evaluate work for the script's language. */
-  inspectable?: boolean;
+  language: string;
   inspection?: Omit<VariableInspection, "frameId">;
   onSelectFrame: (frame: DebugStackFrame) => void;
 };
@@ -47,7 +46,7 @@ export function DebugSidePanel({
   frames,
   allFrames,
   selectedFrameId,
-  inspectable = true,
+  language,
   inspection,
   onSelectFrame,
 }: DebugSidePanelProps) {
@@ -84,40 +83,37 @@ export function DebugSidePanel({
         </span>
       </div>
       <div className="debug-panel-sections">
-        {inspectable && (
-          <>
-            <section className="debug-section debug-variables" aria-label="Variables">
-              <div className="debug-section-header">
-                <h3 className="debug-section-title">
-                  <Braces size={13} strokeWidth={1.8} aria-hidden="true" />
-                  <span>Variables</span>
-                </h3>
-              </div>
-              <div className="debug-section-body">
-                {inspected ? (
-                  <DebugVariables
-                    key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId, evaluations])}
-                    {...inspected}
-                  />
-                ) : (
-                  <p className="debug-empty">Variables not available.</p>
-                )}
-              </div>
-            </section>
-            <section className="debug-section debug-evaluate" aria-label="Evaluate">
-              <div className="debug-section-header">
-                <h3 className="debug-section-title">
-                  <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
-                  <span>Evaluate</span>
-                </h3>
-              </div>
-              <EvaluateBox
-                inspection={inspected}
-                onEvaluated={() => setEvaluations((count) => count + 1)}
+        <section className="debug-section debug-variables" aria-label="Variables">
+          <div className="debug-section-header">
+            <h3 className="debug-section-title">
+              <Braces size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>Variables</span>
+            </h3>
+          </div>
+          <div className="debug-section-body">
+            {inspected ? (
+              <DebugVariables
+                key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId, evaluations])}
+                {...inspected}
               />
-            </section>
-          </>
-        )}
+            ) : (
+              <p className="debug-empty">Variables not available.</p>
+            )}
+          </div>
+        </section>
+        <section className="debug-section debug-evaluate" aria-label="Evaluate">
+          <div className="debug-section-header">
+            <h3 className="debug-section-title">
+              <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>Evaluate</span>
+            </h3>
+          </div>
+          <EvaluateBox
+            inspection={inspected}
+            language={language}
+            onEvaluated={() => setEvaluations((count) => count + 1)}
+          />
+        </section>
         <section className="debug-section debug-call-stack" aria-label="Call stack">
           <div className="debug-section-header">
             <h3 className="debug-section-title">

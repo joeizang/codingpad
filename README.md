@@ -64,9 +64,9 @@ Press **Ctrl+S** (**Cmd+S** on macOS) to save your work as an ordinary source
 file. The sidebar starts with your library in `Documents/CodingPad`, and you
 can pin other folders to keep frequently used scripts on hand.
 
-## Debug a C# script
+## Debug a Python or C# script
 
-1. In a C# tab, click the editor margin beside a line to toggle a breakpoint
+1. In a Python or C# tab, click the editor margin beside a line to toggle a breakpoint
    (**F9**). For a conditional breakpoint, right-click the line and choose
    **Add Conditional Breakpoint…**, or press **Shift+F9**. Enter a Boolean
    expression such as `i == 50` and click **Save**. An invalid condition is
@@ -77,17 +77,17 @@ can pin other folders to keep frequently used scripts on hand.
    or **Step out** (**Shift+F11**). Stepping stays in your script. Click
    **External** in the **Call stack** to see library and kernel frames.
 3. Expand values in **Variables** and use **Show more** to page through large
-   collections. Hover over a local to look up its value. Use **Evaluate** to run
-   a C# expression in the selected script frame. **Results** labels output
+   collections. Hover over a variable to look up its value. Use **Evaluate** to
+   run an expression in the selected script frame. **Results** labels output
    written by the expression **Evaluate:**.
 
-**Stop** discards the debug kernel and preserves the warm Run kernel's
-`Cache()` values. Debugging is available in the desktop app only. The Linux
-and Windows installers bundle dncdbg.
-Breaking on exceptions and a watch list are planned for later. Python, Rust,
-and TypeScript debugging are planned for 0.5, 0.6, and 0.7 respectively.
-See the [debugger reference](TECHNICAL_REFERENCE.md#c-debugging-m9) for
-collection views, Evaluate limits, and adapter setup.
+**Stop** discards the debug kernel and preserves the warm Run kernel's cached
+values. Debugging is available in the desktop app only. The Linux and Windows
+installers bundle the debug adapters: debugpy for Python and dncdbg for C#.
+Python debugging is new in 0.5. Rust and TypeScript debugging are planned for
+0.6 and 0.7. Breaking on exceptions and a watch list are planned for later.
+See the reference for [Python](TECHNICAL_REFERENCE.md#python-debugging-m10) and
+[C#](TECHNICAL_REFERENCE.md#c-debugging-m9) for Evaluate limits and adapter setup.
 
 ## Learn more
 

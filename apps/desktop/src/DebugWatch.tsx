@@ -18,17 +18,22 @@ function useWatchResults(
   evaluations: number,
 ): (watch: WatchExpression) => Evaluated | undefined {
   const [results, setResults] = useState<Record<number, Evaluated>>({});
+  const [started, setStarted] = useState<WatchExpression & { pass: string }>();
   const inFlight = useRef<Promise<unknown>>(Promise.resolve());
 
   const { scriptId, generation, frameId } = inspection ?? {};
   const frame = JSON.stringify([scriptId, generation, frameId]);
   const pass = JSON.stringify([frame, evaluations]);
-  const next = inspection && watches.find(({ id, expression }) =>
+  const due = !inspection ? [] : watches.filter(({ id, expression }) =>
     results[id]?.pass !== pass || results[id].expression !== expression);
-  const { id, expression } = next ?? {};
+  // The watch in flight keeps its turn when an earlier one is edited.
+  const inTurn = due.find((watch) =>
+    started?.pass === pass && started.id === watch.id && started.expression === watch.expression);
+  const { id, expression } = inTurn ?? due[0] ?? {};
 
   // Evaluate one watch at a time, in order: each result makes the next one due.
-  // Another pause, frame or expression aborts the one in flight.
+  // Another pause, frame or Evaluate aborts the one in flight, as does editing
+  // or removing that watch.
   useEffect(() => {
     if (id === undefined || expression === undefined) return;
     const controller = new AbortController();
@@ -37,6 +42,7 @@ function useWatchResults(
       // An aborted evaluation still runs to its end in the script.
       await inFlight.current;
       if (signal.aborted) return;
+      setStarted({ id, expression, pass });
       const reply = invoke<DebugEvaluation>("debug_evaluate", {
         scriptId,
         generation,
@@ -66,32 +72,70 @@ const INPUT_PROPS = {
   autoCorrect: "off",
 } as const;
 
+function WatchEditor({
+  expression,
+  onSave,
+  onCancel,
+}: {
+  expression: string;
+  onSave: (expression: string) => void;
+  onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState(expression);
+
+  function save(event: FormEvent) {
+    event.preventDefault();
+    const edited = draft.trim();
+    if (edited) onSave(edited);
+  }
+
+  return (
+    <form className="debug-evaluate-form watch-editor" data-debug-input onSubmit={save}>
+      <input
+        {...INPUT_PROPS}
+        aria-label={`Edit watch ${expression}`}
+        title="Enter to save, Escape to cancel"
+        autoFocus
+        value={draft}
+        onFocus={(event) => event.target.select()}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key !== "Escape") return;
+          event.preventDefault();
+          event.stopPropagation();
+          onCancel();
+        }}
+      />
+    </form>
+  );
+}
+
 function WatchItem({
   expression,
   inspection,
   evaluated,
+  editing,
+  onEditing,
   onEdit,
   onRemove,
 }: {
   expression: string;
   inspection?: VariableInspection;
   evaluated?: Evaluated;
+  editing: boolean;
+  onEditing: (editing: boolean) => void;
   onEdit: (expression: string) => void;
   onRemove: () => void;
 }) {
-  const [draft, setDraft] = useState<string>();
   const item = useRef<HTMLLIElement>(null);
   const editButton = useRef<HTMLButtonElement>(null);
 
   function closeEditor() {
-    flushSync(() => setDraft(undefined));
+    flushSync(() => onEditing(false));
     editButton.current?.focus();
   }
 
-  function save(event: FormEvent) {
-    event.preventDefault();
-    const edited = draft?.trim();
-    if (!edited) return;
+  function save(edited: string) {
     if (edited !== expression) onEdit(edited);
     closeEditor();
   }
@@ -106,35 +150,19 @@ function WatchItem({
   return (
     <li ref={item} className="watch-item">
       <div className="watch-row">
-        {draft === undefined ? (
+        {editing ? (
+          <WatchEditor expression={expression} onSave={save} onCancel={closeEditor} />
+        ) : (
           <button
             ref={editButton}
             type="button"
             className="watch-expression"
             aria-label={`Edit watch ${expression}`}
             title={`${expression}\nClick to edit`}
-            onClick={() => setDraft(expression)}
+            onClick={() => onEditing(true)}
           >
             {expression}
           </button>
-        ) : (
-          <form className="debug-evaluate-form watch-editor" data-debug-input onSubmit={save}>
-            <input
-              {...INPUT_PROPS}
-              aria-label="Edit watch expression"
-              title="Enter to save, Escape to cancel"
-              autoFocus
-              value={draft}
-              onFocus={(event) => event.target.select()}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key !== "Escape") return;
-                event.preventDefault();
-                event.stopPropagation();
-                closeEditor();
-              }}
-            />
-          </form>
         )}
         <button
           type="button"
@@ -171,6 +199,7 @@ export function DebugWatch({
   evaluations: number;
 }) {
   const [text, setText] = useState("");
+  const [editingId, setEditingId] = useState<number>();
   const input = useRef<HTMLInputElement>(null);
   const evaluated = useWatchResults(watches, inspection, evaluations);
 
@@ -229,6 +258,8 @@ export function DebugWatch({
                 expression={watch.expression}
                 inspection={inspection}
                 evaluated={evaluated(watch)}
+                editing={watch.id === editingId}
+                onEditing={(editing) => setEditingId(editing ? watch.id : undefined)}
                 onEdit={(expression) =>
                   change(watches.map((other) => (other.id === watch.id ? { ...other, expression } : other)))
                 }

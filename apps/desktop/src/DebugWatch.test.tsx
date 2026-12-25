@@ -65,7 +65,7 @@ async function submit(input: HTMLElement, value: string) {
 
 async function edit(expression: string) {
   fireEvent.click(screen.getByRole("button", { name: `Edit watch ${expression}` }));
-  return screen.getByRole("textbox", { name: "Edit watch expression" });
+  return screen.getByRole("textbox", { name: `Edit watch ${expression}` });
 }
 
 test("adds expressions, and ignores blank ones", async () => {
@@ -103,6 +103,17 @@ test("edits in place: Enter saves, Escape cancels, and a blank edit changes noth
   await submit(input, " a * 2 ");
   expect(expressions()).toEqual(["a * 2", "b"]);
   expect(screen.getByRole("button", { name: "Edit watch a * 2" })).toHaveFocus();
+});
+
+test("edits one watch at a time, naming it in the input's label", async () => {
+  await show(<Watches initial={["a", "b"]} inspection={null} />);
+  fireEvent.change(await edit("a"), { target: { value: "dropped" } });
+  const input = await edit("b");
+  expect(input).toHaveFocus();
+  expect(screen.getAllByRole("textbox", { name: /^Edit watch/ })).toEqual([input]);
+  // Opening another editor cancels the first.
+  expect(rows()[0]).toHaveTextContent("a");
+  expect(await edit("a")).toHaveValue("a");
 });
 
 test("removes one or all, keeping keyboard focus in the section", async () => {
@@ -267,6 +278,21 @@ test("removing or editing the watch in flight moves on", async () => {
   await requests[1].resolve(primitive("edited"));
   expect(sent()).toEqual(["a", "b", "b2"]);
   expect(screen.queryByText(/removed|edited/)).toBeNull();
+});
+
+test("editing an earlier watch lets the one in flight finish, and keeps its value", async () => {
+  await show(<Watches initial={["a", "b", "c"]} />);
+  await requests[0].resolve(primitive(1));
+  await submit(await edit("a"), "a2");
+  expect(sent()).toEqual(["a", "b"]);
+
+  await requests[1].resolve(primitive(2));
+  expect(within(rows()[1]).getByText("2")).toBeInTheDocument();
+  expect(sent()).toEqual(["a", "b", "a2"]);
+  await requests[2].resolve(primitive(3));
+  await requests[3].resolve(primitive(4));
+  expect(sent()).toEqual(["a", "b", "a2", "c"]);
+  expect(rows().map((row) => row.querySelector(".value-primitive")?.textContent)).toEqual(["3", "2", "4"]);
 });
 
 test("closing the panel cancels the rest", async () => {

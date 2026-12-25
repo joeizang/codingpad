@@ -2288,7 +2288,7 @@ test("Debug button is disabled for Python, enables for C#, pauses at breakpoints
   expect(initialDebug).toBeDisabled();
   expect(initialDebug).toHaveAttribute(
     "title",
-    "Debugging is currently available for C# scripts",
+    "Debugging is currently available for C# and Rust scripts",
   );
 
   // Create a C# script: Debug button becomes enabled.
@@ -2476,6 +2476,49 @@ test("Results labels what the Evaluate box wrote", async () => {
     "Evaluate:from-box\n",
     expect.stringMatching(/^Evaluate:.*dumped-by-box/),
   ]);
+});
+
+test("a Rust script debugs with its breakpoints, and can't evaluate yet", async () => {
+  let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_scopes") return [];
+    if (command === "debug_script") {
+      debugChannel = args?.onEvent as typeof debugChannel;
+      return new Promise(() => {});
+    }
+    return undefined;
+  });
+  render(<App />);
+  createScript("Rust");
+  expect(screen.getByRole("button", { name: /^Debug/ })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 2" }));
+  expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2");
+  fireEvent.keyDown(window, { key: "F5" });
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+    "debug_script",
+    expect.objectContaining({ language: "rust", breakpoints: [{ line: 2 }] }),
+  ));
+
+  // An edit while running goes to the debugger.
+  fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 4" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+    "debug_set_breakpoints",
+    expect.objectContaining({ breakpoints: [{ line: 2 }, { line: 4 }] }),
+  ));
+
+  const frame = {
+    id: 1001, name: "<top-level>", line: 2, column: null, source: "/tmp/shadow/src/main.rs", script: true,
+  };
+  act(() => debugChannel!.onmessage({
+    kind: "paused", generation: 1, threadId: 7, line: 2, source: frame.source,
+    reason: "breakpoint", frames: [frame], allFrames: [frame],
+  }));
+  expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("2");
+  expect(screen.getByRole("button", { name: /^Continue/ })).toBeEnabled();
+  const panel = within(screen.getByRole("complementary", { name: "Debugger" }));
+  expect(panel.getByRole("button", { name: /<top-level>/ })).toBeInTheDocument();
+  expect(panel.getByRole("region", { name: "Variables" })).toBeInTheDocument();
+  expect(panel.queryByRole("region", { name: "Evaluate" })).not.toBeInTheDocument();
 });
 
 test("missing C# debugger shows a clear message without crashing", async () => {

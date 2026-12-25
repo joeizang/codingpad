@@ -11,6 +11,8 @@ export type DebugSidePanelProps = {
   allFrames: DebugStackFrame[];
   selectedFrameId: number | null;
   inspection?: Omit<VariableInspection, "frameId">;
+  /** Whether the script's language can evaluate expressions while paused. */
+  canEvaluate?: boolean;
   onSelectFrame: (frame: DebugStackFrame) => void;
 };
 
@@ -46,6 +48,7 @@ export function DebugSidePanel({
   allFrames,
   selectedFrameId,
   inspection,
+  canEvaluate = true,
   onSelectFrame,
 }: DebugSidePanelProps) {
   const [showExternal, setShowExternal] = useState(false);
@@ -99,18 +102,20 @@ export function DebugSidePanel({
             )}
           </div>
         </section>
-        <section className="debug-section debug-evaluate" aria-label="Evaluate">
-          <div className="debug-section-header">
-            <h3 className="debug-section-title">
-              <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
-              <span>Evaluate</span>
-            </h3>
-          </div>
-          <EvaluateBox
-            inspection={inspected}
-            onEvaluated={() => setEvaluations((count) => count + 1)}
-          />
-        </section>
+        {canEvaluate && (
+          <section className="debug-section debug-evaluate" aria-label="Evaluate">
+            <div className="debug-section-header">
+              <h3 className="debug-section-title">
+                <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
+                <span>Evaluate</span>
+              </h3>
+            </div>
+            <EvaluateBox
+              inspection={inspected}
+              onEvaluated={() => setEvaluations((count) => count + 1)}
+            />
+          </section>
+        )}
         <section className="debug-section debug-call-stack" aria-label="Call stack">
           <div className="debug-section-header">
             <h3 className="debug-section-title">
@@ -127,7 +132,7 @@ export function DebugSidePanel({
                 aria-pressed={showExternal}
                 title={
                   showExternal
-                    ? "Hide external (.NET, package, and kernel) frames"
+                    ? "Hide external (library and kernel) frames"
                     : `Show ${externalCount} external frame${externalCount === 1 ? "" : "s"}`
                 }
                 onClick={() => setShowExternal((current) => !current)}

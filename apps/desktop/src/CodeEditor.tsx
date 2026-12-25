@@ -10,7 +10,7 @@ import "monaco-editor/languages/definitions/typescript/register.js";
 import "monaco-editor/languages/definitions/rust/register.js";
 import { scriptLanguageDetails } from "./scriptLanguages";
 import { createSqlCompletions } from "./sqlCompletions";
-import { editorOptionsForLanguage } from "./editorOptions";
+import { editorOptionsForLanguage, isDebuggable } from "./editorOptions";
 import type { ConnectionSchema } from "./schema";
 import type { CompileDiagnostic, EditorBreakpoint } from "./protocol";
 import { createDebugLookup, DebugHover, MEMBER_HINT } from "./DebugHover";
@@ -243,6 +243,7 @@ export default function CodeEditor({
   pausedLineRef.current = pausedLine;
   const inspectedLineRef = useRef(inspectedLine);
   inspectedLineRef.current = inspectedLine;
+  const debuggable = isDebuggable(language);
   const inspectionKey = inspection && language === "csharp"
     ? JSON.stringify([inspection.scriptId, inspection.generation, inspection.frameId])
     : null;
@@ -410,10 +411,10 @@ export default function CodeEditor({
     const currentEditor = editorRef.current;
     if (!currentEditor) return;
     const decorations: monaco.editor.IModelDeltaDecoration[] = [];
-    const breakpoints = language === "csharp" ? breakpointsRef.current : EMPTY_BREAKPOINTS;
+    const breakpoints = debuggable ? breakpointsRef.current : EMPTY_BREAKPOINTS;
     const byLine = new Map(breakpoints.map((breakpoint) => [breakpoint.line, breakpoint]));
-    const paused = language === "csharp" ? pausedLineRef.current : null;
-    const inspected = language === "csharp" ? inspectedLineRef.current : null;
+    const paused = debuggable ? pausedLineRef.current : null;
+    const inspected = debuggable ? inspectedLineRef.current : null;
     const lines = new Set([...byLine.keys(), paused, inspected]);
     for (const line of lines) {
       if (line == null || line < 1) continue;
@@ -458,13 +459,13 @@ export default function CodeEditor({
   }, [language, breakpoints, pausedLine, inspectedLine]);
 
   useEffect(() => {
-    if (language === "csharp" && pausedLine !== null && pausedLine !== undefined && pausedLine >= 1) {
+    if (debuggable && pausedLine !== null && pausedLine !== undefined && pausedLine >= 1) {
       editorRef.current?.revealLineInCenter?.(pausedLine);
     }
   }, [language, pausedLine]);
 
   useEffect(() => {
-    if (language === "csharp" && inspectedLine !== null && inspectedLine !== undefined && inspectedLine >= 1) {
+    if (debuggable && inspectedLine !== null && inspectedLine !== undefined && inspectedLine >= 1) {
       editorRef.current?.revealLineInCenter?.(inspectedLine);
     }
   }, [language, inspectedLine]);
@@ -638,7 +639,7 @@ export default function CodeEditor({
         const position = editor.getPosition?.();
         if (position) onCursorRef.current?.(position.lineNumber, position.column);
         const breakpointContextKey = "codingpadBreakpointAtCursor";
-        const breakpointAtCursor = language === "csharp"
+        const breakpointAtCursor = debuggable
           ? editor.createContextKey<boolean>(breakpointContextKey, false)
           : undefined;
         const hasBreakpoint = (line: number | undefined) =>
@@ -677,7 +678,7 @@ export default function CodeEditor({
         const glyphTarget = monaco.editor.MouseTargetType?.GUTTER_GLYPH_MARGIN;
         const mouseDown = editor.onMouseDown?.((event) => {
           const line = event.target.position?.lineNumber;
-          if (language === "csharp" && event.target.type === glyphTarget && line && event.event.leftButton) {
+          if (debuggable && event.target.type === glyphTarget && line && event.event.leftButton) {
             onToggleBreakpointRef.current?.(line);
           }
         });
@@ -687,12 +688,12 @@ export default function CodeEditor({
         };
         const contextMenu = editor.onContextMenu?.((event) => {
           const line = event.target.position?.lineNumber;
-          if (language === "csharp" && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
+          if (debuggable && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
             event.event.preventDefault();
             onEditBreakpointRef.current?.(line);
           }
         });
-        const breakpointActions = language === "csharp" ? [
+        const breakpointActions = debuggable ? [
           editor.addAction({
             id: "codingpad.toggleBreakpoint",
             label: "Toggle Breakpoint",

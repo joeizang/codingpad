@@ -25,12 +25,17 @@ export const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions 
   suggestOnTriggerCharacters: true,
 };
 
-/** Per-language editor options (enables the breakpoint glyph margin for C#). */
+/** Languages with breakpoints, stepping and a call stack. */
+export function isDebuggable(language: string): boolean {
+  return language === "csharp" || language === "rust";
+}
+
+/** Per-language editor options (the glyph margin is for breakpoints). */
 export function editorOptionsForLanguage(
   language: string,
 ): monaco.editor.IStandaloneEditorConstructionOptions {
   return {
     ...EDITOR_OPTIONS,
-    glyphMargin: language === "csharp",
+    glyphMargin: isDebuggable(language),
   };
 }

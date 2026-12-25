@@ -1025,3 +1025,36 @@ original block and replace its contents, including its preview handles.
 Panics that fail the run appear as structured errors with clickable script
 frames mapped back to the editor snapshot. Panics from worker threads and
 recovered main-thread panics are visible on stderr.
+
+### Debugging Rust (M11.1)
+
+Debug compiles the script exactly as Run does, then starts it under CodeLLDB
+1.12.3, which speaks DAP on stdio. In development, `just fetch-codelldb`
+verifies the pinned release and installs it in `target/tools/codelldb`. The
+supervisor checks `CODINGPAD_CODELLDB`, then `tools/codelldb` in the installed
+app's resources, then the development directory, then `tools/codelldb` under the
+app data directory.
+
+- **Runtime.** The script gets the same authenticated channel as with Run, so
+  dumps, panics, `db` and `secret()` work and results stay expandable after it
+  exits. `CODINGPAD_RUST_CACHE` is a new, empty directory for each debug run.
+- **Output.** LLDB can attach a program's streams only to paths. On Unix these
+  are named pipes, so a script that prints without end waits for the host. On
+  Windows they are files that the host reads as they grow.
+- **Lines.** The adapter sees the generated `src/main.rs`. The host translates
+  lines both ways, so events and commands use editor lines only. Frontmatter
+  has no counterpart, and breakpoints there are left out. Frames in the
+  generated `main` around a top-level script are external.
+- **Repeated locations.** LLDB gives a line such as `println!("{x}")` several
+  breakpoint locations. The host resumes from the later ones, so a line pauses
+  once each time it runs.
+- **Generated code.** A step that ends in the generated start of `main`
+  continues, and finishes the user's action if it returns to the same line.
+- **Signals.** The debugger pauses at the script line that led to a signal such
+  as SIGSEGV or SIGABRT. Panics don't pause; they are reported as with Run.
+- **Stop.** LLDB puts its server and the script in process groups of their own.
+  On Linux the host ends every descendant of the adapter, and on Windows the
+  adapter runs in a job object that ends with everything in it. So nothing
+  survives even a Stop that arrives while the script is starting.
+
+Evaluate and hover aren't available for Rust yet.

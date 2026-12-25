@@ -42,6 +42,7 @@ import CodeEditor, { type EditorHandle } from "./CodeEditor";
 import { ConnectionsDialog, type Connection } from "./ConnectionsDialog";
 import { CrashScreen } from "./CrashScreen";
 import { DebugSidePanel, frameInspection } from "./DebugSidePanel";
+import { isDebuggable } from "./editorOptions";
 import { usePendingCrash } from "./crash";
 import {
   DumpTree,
@@ -760,7 +761,7 @@ export default function App() {
     change: (breakpoints: EditorBreakpoint[]) => EditorBreakpoint[],
   ) {
     const target = scriptsRef.current.find((item) => item.id === scriptId);
-    if (!target || scriptLanguage(target) !== "csharp") return;
+    if (!target || !isDebuggable(scriptLanguage(target))) return;
     const breakpoints = change(target.breakpoints);
     if (breakpoints === target.breakpoints) return;
     const apply = (item: Script) => ({ ...item, breakpoints });
@@ -803,7 +804,8 @@ export default function App() {
       closing
     )
       return;
-    if (scriptLanguage(script) !== "csharp") return;
+    const language = scriptLanguage(script);
+    if (!isDebuggable(language)) return;
     running.current.add(script.id);
     const version = (generation.current.get(script.id) ?? 0) + 1;
     generation.current.set(script.id, version);
@@ -946,7 +948,7 @@ export default function App() {
       }>("debug_script", {
         scriptId: script.id,
         source: script.source,
-        language: "csharp",
+        language,
         path: script.path ?? null,
         breakpoints: script.breakpoints,
         onEvent,
@@ -1668,7 +1670,7 @@ export default function App() {
     if (active.debug?.state === "paused") {
       void continueDebug(active);
     } else if (
-      scriptLanguage(active) === "csharp" &&
+      isDebuggable(scriptLanguage(active)) &&
       !active.running &&
       !active.controlling &&
       installProgress === null
@@ -1817,7 +1819,7 @@ export default function App() {
         ? "Could not copy results to the clipboard"
         : "Copy results";
   const diagnostics = intelligenceLabel(intelligence);
-  const debuggable = language === "csharp";
+  const debuggable = isDebuggable(language);
   const debugStepDisabled =
     !active.debug ||
     active.debug.state !== "paused" ||
@@ -2004,7 +2006,7 @@ export default function App() {
               title={
                 debuggable
                   ? "Debug script (F5)"
-                  : "Debugging is currently available for C# scripts"
+                  : "Debugging is currently available for C# and Rust scripts"
               }
               onClick={() => void debugScript(active)}
             >
@@ -2269,6 +2271,7 @@ export default function App() {
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}
                   inspection={debugPause}
+                  canEvaluate={language === "csharp"}
                   onSelectFrame={(frame) => selectDebugFrame(active, frame)}
                 />
               )}

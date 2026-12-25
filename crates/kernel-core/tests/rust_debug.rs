@@ -211,6 +211,21 @@ impl Debugged {
             .collect()
     }
 
+    /// What the adapter said about each stop it took for an exception.
+    fn exceptions(&self) -> Vec<String> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                DebugEvent::Dap { event, body }
+                    if event == "stopped" && body["reason"] == "exception" =>
+                {
+                    Some(body.to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn reached_the_debugger(&self) -> bool {
         self.events
             .iter()
@@ -394,18 +409,26 @@ async fn stepping_stays_in_the_script() {
     assert_eq!(
         pause.stack(),
         [("<top-level>", 9)],
-        "{}: {:#?}",
-        pause.reason,
+        "{:?}: {:#?}",
+        script.exceptions(),
         pause.all_frames
     );
     assert!(script.dumps().is_empty());
-    assert_eq!(script.step_into().await.stack(), [("<top-level>", 10)]);
+    let pause = script.step_into().await;
+    assert_eq!(
+        pause.stack(),
+        [("<top-level>", 10)],
+        "{:?}: {:#?}",
+        script.exceptions(),
+        pause.all_frames
+    );
     assert_eq!(script.dumps()[0]["v"], 23);
     assert_eq!(script.step_over().await.stack(), [("<top-level>", 11)]);
     // The line's own breakpoint has further locations to step past.
     assert_eq!(script.step_over().await.stack(), [("<top-level>", 12)]);
     assert_eq!(script.output("stdout"), "[32, 14]\n");
     assert_eq!(script.step_over().await.stack(), [("<top-level>", 13)]);
+    assert_eq!(script.exceptions(), [""; 0]);
     // Only generated code follows the last line.
     supervisor.debug_step_over(SCRIPT_ID, None).await.unwrap();
     assert!(script.finish().await.unwrap().ok, "{:#?}", script.events);
@@ -628,7 +651,11 @@ async fn variables_show_rust_values_and_nothing_internal() {
         #[cfg(not(windows))]
         ("empty", pairs([])),
     ] {
-        let found = script.children(&pause, row(&locals, name)).await;
+        let mut found = script.children(&pause, row(&locals, name)).await;
+        if cfg!(windows) && name == "point" {
+            // Fields are in the order they have in memory there.
+            found.sort_by_key(|(name, _)| name != "x");
+        }
         if found != children {
             wrong.push(format!("{name}: {found:?}"));
         }
@@ -647,10 +674,9 @@ async fn variables_show_rust_values_and_nothing_internal() {
         .variables(&pause, row(&locals, "points"), 0, 100)
         .await
         .unwrap();
-    assert_eq!(
-        script.children(&pause, &points[1]).await,
-        pairs([("x", "3"), ("label", "\"pt\"")])
-    );
+    let mut fields = script.children(&pause, &points[1]).await;
+    fields.sort_by_key(|(name, _)| name != "x");
+    assert_eq!(fields, pairs([("x", "3"), ("label", "\"pt\"")]));
     // The toolchain's formatter can't read this one, so its members are shown.
     let cell = script
         .variables(&pause, row(&locals, "cell"), 0, 100)

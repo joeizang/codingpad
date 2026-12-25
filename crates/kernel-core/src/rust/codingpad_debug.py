@@ -296,7 +296,7 @@ MAPS = re.compile(r"(std::collections::hash::map::HashMap|(alloc::.*::)BTreeMap)
 # Since Rust 1.101 these are in alloc::rcs.
 SHARED = re.compile(r"alloc::(rc::Rc|sync::Arc|rcs::rc::Rc|rcs::arc::Arc)<")
 # The crate generated for a script is codingpad_<hash>.
-SCRIPT_CRATE = re.compile(r"\bcodingpad_[0-9a-f]{24}::")
+SCRIPT_CRATE = re.compile(r"codingpad_[0-9a-f]{24}::")
 OPTIONS = re.compile(r"(enum2\$<)?core::(option::Option|result::Result)<")
 
 
@@ -432,18 +432,20 @@ def variable(path):
     while len(path) > 1 and path[0] in ("crate", "self", "super"):
         path = path[1:]
     static = "::".join(path)
-    # Windows debug information may be searched by full names only.
-    crate = SCRIPT_CRATE.search(frame.GetFunctionName() or "")
-    for query in [static, *(crate[0] + inside + static for inside in ("", "main::") if crate)]:
-        # Only the script's own.
-        statics = [
-            value
-            for value in Context.target.FindGlobalVariables(query, 100)
-            if SCRIPT_CRATE.match(value.GetName().removeprefix("::"))
-            and value.GetName().endswith("::" + static)
-        ]
-        if statics:
-            return checked(min(statics, key=lambda value: len(value.GetName())))
+    if sys.platform == "win32":
+        # LLDB doesn't find them by name there, and every frame has them all.
+        found = frame.GetVariables(False, False, True, False)
+    else:
+        found = Context.target.FindGlobalVariables(static, 100)
+    # Only the script's own.
+    statics = [
+        value
+        for value in found
+        if SCRIPT_CRATE.match(value.GetName().removeprefix("::"))
+        and value.GetName().endswith("::" + static)
+    ]
+    if statics:
+        return checked(min(statics, key=lambda value: len(value.GetName())))
     if len(path) > 1 or name == "None":
         return Variant(path[-1], name)
     raise unknown(name)
@@ -1221,6 +1223,13 @@ def float_summary(value, _):
 
 
 def __lldb_init_module(debugger, _):
+    # As CodeLLDB sets it, but with the methods of enums on Windows, such as
+    # `enum2$<core::option::Option<i32> >::unwrap`.
+    lldb.SBDebugger.SetInternalVariable(
+        "target.process.thread.step-avoid-regexp",
+        r"^(<|enum2\$<)?(std|core|alloc)::",
+        debugger.GetInstanceName(),
+    )
     names = r'"^alloc::([a-z_]+::)+BTree(Map|Set)<.+>$"'
     hashes = r'"^std::collections::hash::(map::HashMap|set::HashSet)<.+>$"'
     module = __name__

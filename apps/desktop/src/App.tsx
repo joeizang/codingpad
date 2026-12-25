@@ -42,6 +42,7 @@ import CodeEditor, { type EditorHandle } from "./CodeEditor";
 import { ConnectionsDialog, type Connection } from "./ConnectionsDialog";
 import { CrashScreen } from "./CrashScreen";
 import { DebugSidePanel, frameInspection } from "./DebugSidePanel";
+import type { WatchExpression } from "./DebugWatch";
 import { ExceptionsMenu, breaksOnExceptions, exceptionFilters } from "./ExceptionBreaks";
 import { usePendingCrash } from "./crash";
 import {
@@ -167,6 +168,8 @@ type Script = {
   breakpoints: EditorBreakpoint[];
   /** The exceptions that pause the debugger, which live as long (D79). */
   exceptionBreaks?: ExceptionFilter[];
+  /** Expressions evaluated at every pause, which live as long (D79). */
+  watches?: WatchExpression[];
   debug?: {
     state: "starting" | "running" | "paused";
     pausedLine: number | null;
@@ -2306,12 +2309,16 @@ export default function App() {
               </div>
               {active.debug && (
                 <DebugSidePanel
+                  // What is typed in the panel belongs to the tab.
+                  key={active.id}
                   state={active.debug.state}
                   pausedLine={active.debug.pausedLine}
                   pauseReason={active.debug.pauseReason}
                   exception={active.debug.exception}
                   exceptionBreaks={active.exceptionBreaks}
                   onExceptionBreaks={(selected) => updateExceptionBreaks(active.id, selected)}
+                  watches={active.watches}
+                  onWatches={(watches) => update(active.id, (item) => ({ ...item, watches }))}
                   frames={active.debug.frames}
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}

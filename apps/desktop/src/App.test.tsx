@@ -3129,3 +3129,83 @@ test("exceptions belong to one tab, and Python offers none", () => {
   createScript("Python");
   expect(screen.queryByRole("button", { name: "Exceptions" })).toBeNull();
 });
+
+test("watches belong to one tab, follow its pauses, and outlast the debug session", async () => {
+  const sessions: { channel: { onmessage: (event: DebugEvent) => void }; finish: () => void }[] = [];
+  let answer: ((value: unknown) => void) | undefined;
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_script") {
+      return new Promise((resolve) => {
+        sessions.push({
+          channel: args?.onEvent as { onmessage: (event: DebugEvent) => void },
+          finish: () => resolve({ ok: true }),
+        });
+      });
+    }
+    if (command === "debug_scopes") return [];
+    if (command === "debug_evaluate") return new Promise((resolve) => { answer = resolve; });
+    return undefined;
+  });
+  const reply = (v: string) => act(async () => answer!({ kind: "dump", node: { kind: "primitive", v } }));
+  const pause = (session: number, generation: number) => act(async () => sessions[session].channel.onmessage({
+    kind: "paused", generation, threadId: 1, line: 2, source: "script.cs", reason: "step",
+    frames: [{ id: 5, name: "<top-level>", line: 2, column: 1, source: "script.cs", script: true }],
+  }));
+  const watch = () => within(screen.getByRole("region", { name: "Watch" }));
+  const input = () => watch().getByRole("textbox", { name: "Expression to watch" });
+  const watched = () => invoke.mock.calls.filter(([command]) => command === "debug_evaluate")
+    .map(([, args]) => [args.expression, args.generation]);
+
+  render(<App />);
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  await waitFor(() => expect(sessions).toHaveLength(1));
+  for (const expression of ["total", "name"]) {
+    fireEvent.change(input(), { target: { value: expression } });
+    fireEvent.submit(input().closest("form")!);
+  }
+  expect(watched()).toEqual([]);
+
+  await pause(0, 1);
+  await reply("total 1");
+  await reply("name 1");
+  expect(watch().getByText("total 1")).toBeInTheDocument();
+  expect(watch().getByText("name 1")).toBeInTheDocument();
+
+  // Keys pressed in the input don't step or continue.
+  for (const key of ["F5", "F10", "F11"]) fireEvent.keyDown(input(), { key });
+  expect(invoke).not.toHaveBeenCalledWith("debug_continue", expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith("debug_step_over", expect.anything());
+
+  // A step while the first watch is still being evaluated drops the rest.
+  await pause(0, 2);
+  await act(async () => { fireEvent.keyDown(window, { key: "F10" }); });
+  expect(watch().getAllByText("Available while paused.")).toHaveLength(2);
+  await reply("late");
+  expect(watch().queryByText("late")).toBeNull();
+  await pause(0, 3);
+  await reply("total 3");
+  expect(watch().getByText("total 3")).toBeInTheDocument();
+  expect(watched()).toEqual([["total", 1], ["name", 1], ["total", 2], ["total", 3], ["name", 3]]);
+  await reply("name 3");
+
+  // Another tab has its own list.
+  createScript("C#");
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  await waitFor(() => expect(sessions).toHaveLength(2));
+  expect(watch().queryByRole("listitem")).toBeNull();
+  await pause(1, 1);
+  expect(watched()).toHaveLength(5);
+  fireEvent.change(input(), { target: { value: "draft" } });
+
+  // The first tab is still paused, so its panel takes over from this one's.
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /^Scratch 2\.cs/ })); });
+  expect(input()).toHaveValue("");
+  expect(watched().slice(5)).toEqual([["total", 3]]);
+  await act(async () => sessions[0].finish());
+  expect(screen.queryByRole("region", { name: "Watch" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  await waitFor(() => expect(sessions).toHaveLength(3));
+  expect(watch().getByText("total")).toBeInTheDocument();
+  expect(watch().getByText("name")).toBeInTheDocument();
+});

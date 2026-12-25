@@ -432,15 +432,12 @@ def variable(path):
     while len(path) > 1 and path[0] in ("crate", "self", "super"):
         path = path[1:]
     static = "::".join(path)
-    if sys.platform == "win32":
-        # LLDB doesn't find them by name there, and every frame has them all.
-        found = frame.GetVariables(False, False, True, False)
-    else:
-        found = Context.target.FindGlobalVariables(static, 100)
+    # In Windows debug information LLDB finds them by the last part of their name.
+    query = path[-1] if sys.platform == "win32" else static
     # Only the script's own.
     statics = [
         value
-        for value in found
+        for value in Context.target.FindGlobalVariables(query, 1_000)
         if SCRIPT_CRATE.match(value.GetName().removeprefix("::"))
         and value.GetName().endswith("::" + static)
     ]

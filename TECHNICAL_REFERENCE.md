@@ -739,6 +739,10 @@ searched on Windows." `HashMap` and `HashSet` load slowly when they are large,
 which can cost the variables listed after them, and entries of a `BTreeMap` or
 `BTreeSet` may be missing.
 
+Fields of a struct are in the order they have in memory. A `static` can't be
+found if the script only copies its value, as in `LIMIT + 1`, because the
+compiler puts the value in its place. Printing or borrowing it keeps it.
+
 ### Adapter and availability
 
 The Linux and Windows installers bundle CodeLLDB 1.12.3 (D86) in

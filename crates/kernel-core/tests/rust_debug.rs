@@ -1018,7 +1018,7 @@ async fn evaluate_follows_the_rules_of_rust() {
         "let hash = HashMap::from([(\"k\", vec![1, 2])]); let tree = BTreeMap::from([(5, 'z')]);\n",
         "let third = 0.1f32; let huge = u128::MAX;\n",
         "println!(\"{point:?}{shared:?}{borrowed:?}{boxed}{numbers:?}{pair:?}{yes}{byte}{index}{small}\");\n",
-        "println!(\"{some:?}{none:?}{color:?}{:?}{shape:?}{unit:?}{hash:?}{tree:?}{third}{huge}{}\", Color::Red, LEVEL + inner::LEVEL);\n",
+        "println!(\"{some:?}{none:?}{color:?}{:?}{shape:?}{unit:?}{hash:?}{tree:?}{third}{huge}{LEVEL}{}\", Color::Red, inner::LEVEL);\n",
         "println!(\"{}\", point.len());\n", // 18
     );
     let mut script = Debugged::start(&supervisor, source, &[18]);

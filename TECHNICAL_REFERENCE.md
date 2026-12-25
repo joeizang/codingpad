@@ -705,16 +705,18 @@ top, in the selected script frame. An expression that fails shows its error, and
 the rest still run. They run again:
 
 - at every pause, and when you select another frame
+- when you return to the tab while its script is still paused
 - after **Evaluate** runs an expression in C# or Python, which may have changed
   their values (in Rust it can't)
 
 Adding or editing a watch runs only that one. Step and Continue wait for the
 watch being evaluated, and skip the ones after it.
 
-A watch runs its code each time, so avoid expressions with side effects.
-Variables doesn't reload after a watch, and what a watch writes appears in
-**Results** under **Evaluate:** at every pause. In C#, a watch that takes over
-five seconds is stopped, and the second time that happens the session ends.
+In C# and Python, a watch runs its code each time, so avoid expressions with
+side effects. Variables doesn't reload after a watch, and what a watch writes
+appears in **Results** under **Evaluate:** each time it runs. In Rust, a watch
+only reads memory. In C#, a watch that takes over five seconds is stopped, and
+the second time that happens the session ends.
 
 ### Adapter and availability
 

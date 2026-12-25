@@ -1508,6 +1508,35 @@ async fn panics_and_exit_codes_are_reported_as_they_are_by_run() {
     supervisor.shutdown().await;
 }
 
+/// The Windows uninstaller leaves files behind that it didn't install.
+#[tokio::test]
+async fn debugging_adds_no_files_to_the_adapters_folder() {
+    if skip_without_debug_adapter("debugging_adds_no_files_to_the_adapters_folder") {
+        return;
+    }
+    fn files(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .flat_map(|path| match path.is_dir() {
+                true => files(&path),
+                false => vec![path],
+            })
+            .collect()
+    }
+    let adapter = resolve_rust_debug_adapter(None).unwrap();
+    let folder = adapter.parent().unwrap().parent().unwrap();
+    let before = files(folder);
+    let supervisor = Arc::new(Supervisor::default());
+    let source = "println!(\"{:?}\", std::env::var(\"PYTHONDONTWRITEBYTECODE\"));\n";
+    let mut script = Debugged::start(&supervisor, source, &[]);
+    assert!(script.finish().await.unwrap().ok, "{:#?}", script.events);
+    assert_eq!(files(folder), before);
+    // That setting is for the adapter's Python, not for the script's.
+    assert_ne!(script.output("stdout"), "Ok(\"1\")\n");
+    supervisor.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_broken_runtime_channel_still_reports_earlier_output() {
     if skip_without_debug_adapter("a_broken_runtime_channel_still_reports_earlier_output") {

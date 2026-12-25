@@ -6,7 +6,7 @@ use super::{
     SCRIPT_BINARY_HASH_LENGTH, SCRIPT_FILE,
 };
 use crate::{
-    dap::{BreakpointState, DapAdapterLaunch, DapSession, DebugEvent},
+    dap::{BreakpointState, DapAdapterLaunch, DapSession, DebugEvent, NO_PYTHON_BYTECODE},
     toolchains::RustTool,
     KernelEvent, RunResult,
 };
@@ -238,6 +238,8 @@ pub(crate) async fn debug(
                 "CODINGPAD_RUST_CACHE": values.to_string_lossy(),
                 "CODINGPAD_RUST_OUTPUT": address.to_string(),
                 "CODINGPAD_RUST_TOKEN": secret.to_string_lossy(),
+                // Set for the adapter only. Python takes an empty value as unset.
+                (NO_PYTHON_BYTECODE): std::env::var(NO_PYTHON_BYTECODE).unwrap_or_default(),
             },
             "sourceLanguages": ["rust"],
             "stopOnEntry": false,

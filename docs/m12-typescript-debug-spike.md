@@ -19,16 +19,16 @@ Findings for [#186](https://github.com/joeizang/codingpad/issues/186), measured 
 3. **Don't embed Bun's adapter.** It is MIT and can be bundled, but it leaves the
    Variables view empty for top-level code, loses a step over `await` and has no
    Just My Code. Those are most of the work, and we would own a fork of a
-   2,835-line file.
+   2,835-line file and of the sibling package it imports.
 
-Every debugger capability in D79 is reachable on Bun 1.4.5. Four of them need the
-adapter to do more than translate messages:
+Every debugger capability in D79, including the watch list (#223), is reachable on
+Bun 1.4.5. Four of them need the adapter to do more than translate messages:
 
 | Gap in Bun's inspector | What the adapter does |
 |---|---|
 | Lines are those of the generated JavaScript | Map them with the inline source map |
 | A breakpoint can't be mapped until the script is parsed, and by then it is already running | Pause on an injected `debugger;` first |
-| Top-level `const`, `let`, `class` and functions are in no scope | Read them by name, from a list the supervisor makes |
+| Top-level variables, classes and functions, `var` included, are in no scope | Read them by name, from a list the supervisor makes |
 | Step over `await` runs to the end | Also pause on microtasks during the step |
 
 ## How it was tested
@@ -104,13 +104,25 @@ What differs between (b) and a normal run:
 
 | | Run (worker) | Debug (main thread) | For M12.1 |
 |---|---|---|---|
-| Error in a timer, or an unhandled rejection | Ends the run, `ok: false` | Printed to raw stderr; run ends `ok: true` | Handle `uncaughtException` and `unhandledRejection` and fail the run once. Pausing on uncaught exceptions still works with those handlers |
+| Error in a timer, or an unhandled rejection, while the script is still running | Ends the run, `ok: false`, with the error on stderr | Printed to raw stderr; run ends `ok: true`, then the kernel exits with code 1 | Handle `uncaughtException` and `unhandledRejection` and fail the run once. Pausing on uncaught exceptions still works with those handlers |
+| The same error after the script's last statement | `ok: true` and nothing on stderr. Results can no longer be expanded | Printed to raw stderr after `ok: true`, then the kernel exits with code 1 | Don't fail the run: Debug would then fail where Run succeeds. With the handlers, the kernel stays alive |
 | `process.exit(3)` | Ends the worker; the kernel reports it | Ends the kernel with no reply | Report the process's exit as the end of the run |
 | `child_process.fork()` | Works | **Hangs**: the child inherits `--inspect-wait` through `process.execArgv` | Clear `process.execArgv` at startup (checked: it then works) |
 | `cache()` | Kept in the kernel | Works for that run | Pass no `cachePort`; matches D81 |
 | `isMainThread`, `parentPort`, `Bun.main` | `false`, set, `run.ts` | `true`, `null`, the debug kernel | Accept and document |
 | A `Worker` the script starts | Runs | Runs, but its breakpoints never hit | Document |
 | Speed | 62 ms for a 20-million-step loop | About 1,760 ms with no breakpoints | Expected: Run stays the fast path (D78) |
+
+"After the last statement" means after `run.ts` has posted `ok`. For example,
+`setTimeout(() => { throw new Error("boom"); }, 0)` or `Promise.reject(new Error("boom"))`
+as a whole script gives `run_finished` with `ok: true`. With `await Bun.sleep(50)` after
+it, either one gives `ok: false`.
+
+**Raw stderr doesn't reach the user by itself.** The kernel is the bridge's child, and
+`DapClient::spawn` reads the adapter's stderr only to discard it (`dap.rs:550-559`), so
+passing it through loses it. The bridge has to capture the kernel's stderr and forward
+it. DAP `output` events aren't shown in Results today either, so M12.1 needs either
+that or a kernel `stream` message.
 
 ## 3. Adapter
 
@@ -122,7 +134,13 @@ What differs between (b) and a normal run:
   on npm.
 - **Licence: MIT** (Bun's `LICENSE.md`, and the extension's `package.json`). The
   adapter package has no licence file or field of its own. Bundling pulls in
-  `source-map-js` (BSD-3-Clause) and, for Node, `ws` (MIT).
+  `source-map-js` (BSD-3-Clause) and, for Node, `ws` (MIT). `semver` is in its
+  `package.json`, but nothing imports it.
+- **It needs a second package.** `adapter.ts` imports
+  `../../../bun-inspector-protocol`, which is where `ws` comes from, and that package's
+  `node-socket.ts` imports the adapter's framer back. It has no licence file either,
+  though its `package.json` lists one. A fork would own both, about 3,900 lines
+  without tests and generated types, and the notices would have to cover both.
 - **It can be bundled.** `bun build --minify` gives one 67 KB file, which ran under
   plain Bun with no VS Code. We would write the stdio framing.
 - **Platforms:** it has code for both, using a Unix socket on Linux and TCP on
@@ -145,17 +163,35 @@ declarations:
 | | **TypeScript script run by Bun** | Rust module in `kernel-core` |
 |---|---|---|
 | Fit with `DapClient::spawn` and its kill handling | Unchanged; it is one more adapter program | Uses `from_streams`; process handling is new code |
-| Inspector transport | Bun's built-in WebSocket | No new crate if Bun connects back over `--inspect-wait=tcp://127.0.0.1:<port>`: a 4-byte big-endian length, then JSON (checked) |
+| Inspector transport | Bun's built-in WebSocket, or a socket that Bun connects back to | No new crate if Bun connects back over `--inspect-wait=unix://<path>` or `tcp://127.0.0.1:<port>`: a 4-byte big-endian length, then JSON (checked). TCP has no peer authentication; see below |
 | Removing types from an expression | `Bun.Transpiler`, built in | New crates, or ask the debuggee |
 | Cost | One more Bun process (26 MB resident, 2 MB of it private, for a minimal client) | None |
 
 Both work. The script is less code and leaves `dap.rs` mostly alone. Rust is the
 fallback if a second process turns out to matter.
 
-The bridge starts the kernel with a random path in
-`--inspect-wait=ws://127.0.0.1:0/<random>`. Bun refused a connection with the wrong
-path, and one with a web page's `Origin`. A flag is better than `BUN_INSPECT`, which
-the script's own child processes would inherit.
+**Who else can connect.** Whoever holds the inspector can run code in the script, and
+D65 doesn't trust other users of the machine. A secret in the URL doesn't keep them out.
+Checked on Linux:
+
+| Kernel started with | Another local user |
+|---|---|
+| `--inspect-wait=ws://127.0.0.1:0/<random>` | **Can attach.** The path is on the command line, and `/proc/<pid>/cmdline` is readable by everyone (`0444`). Bun does refuse a wrong path, or a web page's `Origin` |
+| `--inspect-wait=tcp://127.0.0.1:<port>/<random>` | **Can pose as the kernel.** Bun connects out and never sends the path, so the listener can't tell who connected first. The port is on the command line too |
+| `--inspect-wait=unix://<path>`, with the bridge listening on a `0600` socket in a `0700` directory | Can't connect, and there is no secret to leak. Breakpoints and pauses use the same framing as TCP |
+
+So on Linux, use the Unix socket, from either bridge. Bun's own listener,
+`ws+unix://`, isn't a substitute: it made its socket with mode `0775` under a umask of
+`002`.
+
+On Windows only the WebSocket was tried. Its random path stops web pages and anyone
+guessing, not somebody who can read the command line. Whether another Windows user can
+do that, and whether Bun can connect to a Unix socket there, wasn't tested. M12.1 has to
+settle it, or the owner has to accept it.
+
+`BUN_INSPECT` keeps the URL off the command line, but the script's child processes
+inherit it. Deleting it from `process.env` at startup isn't enough: `Bun.spawnSync`
+without an `env` still passed it on.
 
 ```mermaid
 sequenceDiagram
@@ -188,7 +224,7 @@ All of these ran in the debug kernel.
 | Step over **W** | Works, with the `await` fix below | |
 | Continue **W** | Works | `Debugger.resume` |
 | Call stack **W** | Works | `callFrames` with a script URL each; after an `await`, a function's callers are gone, and `setAsyncStackTraceDepth` didn't bring them back |
-| Just My Code **W** | Works | One `setShouldBlackboxURL` with the regex `^(?!<script url>$).*$`. Step into `dump()` or `console.log()` then goes to the next script line |
+| Just My Code **W** | Works | One `setShouldBlackboxURL` with the regex `^(?!<script url>$).*$`, where the URL **must be regex-escaped** (see [below](#just-my-code-needs-an-escaped-url)). Step into `dump()` or `console.log()` then goes to the next script line |
 | Variables in functions and blocks | Works | |
 | Variables at top level | **Missing from every scope**; readable by name | See below |
 | Expanding objects | Works | `Runtime.getProperties`, including `#private` fields. Listing doesn't run getters |
@@ -196,8 +232,9 @@ All of these ran in the debug kernel.
 | `Map` and `Set` | Works | `Runtime.getCollectionEntries`, with the same paging |
 | Conditional breakpoints **W** | Works | 100,000 checks of a false condition took about 0.9 s |
 | Evaluate, hover **W** | Works | `Debugger.evaluateOnCallFrame`, including assignment. No `await`, no TypeScript syntax, no `#private` names |
-| Uncaught exceptions **W** | Works | Including those the kernel itself catches to dump |
-| All exceptions | Works | |
+| Watch list | Works through Evaluate | The app sends each watch to `debug_evaluate`, one at a time, so it needs nothing from the bridge beyond Evaluate. Not run in the app |
+| Uncaught exceptions **W** | Works, with gaps for rejections | See [Exceptions](#exceptions). Including those the kernel itself catches to dump |
+| All exceptions | Works, with repeated pauses | See [Exceptions](#exceptions) |
 | Output while paused **W** | Works | `console.log` and `dump()` from before the pause arrive at once (`dump()` checked on Linux only). Timers stand still |
 | Stop while paused **W** | Works | The kernel was gone 3–8 ms after the kill |
 | npm packages from a shadow project | Works | `NODE_PATH`, as today; versioned imports resolved |
@@ -231,13 +268,27 @@ Lines that don't stop where the user might expect:
   the top of the module, before the injected pause.
 - A statement that Bun removes as dead code moves to the next one.
 
+### Just My Code needs an escaped URL
+
+With the script's path put into the regex as it is, a folder named `a+b`, `p(1)` or
+`x[1]` made the pattern miss the script, and Bun blackboxed the user's own code: a
+`debugger;` on line 2 paused late, at the end of the script, with the reason
+`BlackboxedScript`. Escaped, all three paused on the right line. `run.ts` already has an
+`escape` function for its `onLoad` filter. On Windows, match without regard to case as
+that filter does (`caseSensitive: false`; not tested).
+
 ### Pausing before the first statement
 
 Breakpoints sent when `scriptParsed` arrived were hit in **0 of 30** runs: the script
 had already gone past. With `debugger;` put in front of the source, on the same line,
 and `Debugger.setPauseOnDebuggerStatements` enabled, it was **30 of 30**. The
-kernel must still use the original source for error frames, and move columns on line 1
-back by nine. The injected pause must never reach the UI.
+kernel must still use the original source for error frames, and move columns on the line
+it was put on back by nine. The injected pause must never reach the UI.
+
+**A shebang has to stay first.** `debugger;#!/usr/bin/env bun` is a syntax error. If the
+source starts with `#!`, with or without a byte order mark, put `debugger;` at the start
+of line 2 instead. That paused correctly, with LF and with CRLF, and it is then line 2
+whose columns move.
 
 A syntax error or a missing package ends the run before that pause, so the bridge
 can't wait for it without a way out.
@@ -254,19 +305,35 @@ scripts that don't end in an expression. (A normal run has a problem here too: s
 ### Top-level variables
 
 A scratchpad script is mostly top-level code, so this matters more here than in an
-editor. In a module, Bun's scope chain listed the imports used and nothing else.
-Block and function scopes were complete.
+editor. In a module, Bun's scope chain listed the imports used and nothing else: not
+`const`, `let`, `class` or functions, and not `var` either. Block and function scopes
+were complete.
 
 `evaluateOnCallFrame` does see these names. The supervisor already parses the script
-with oxc, so it can pass the declared top-level names to the bridge, which reads them
-all in one expression that catches each error:
+with oxc, so it can pass the declared top-level names to the bridge. The list needs:
+
+- every name bound by a `const`, `let` or `var`, including those inside object and array
+  patterns, with defaults and `...rest`;
+- each `var` in a top-level block or loop, such as `for (var i …)`, as it belongs to the
+  module;
+- functions, classes, enums and namespaces.
+
+The bridge reads them all in one expression that catches each error:
 
 ```js
-(() => { const o = Object.create(null); try { o.a = a; } catch {} /* … */ return o; })()
+[() => a, () => b /* … */].map((read) => { try { return [read()]; } catch { return null; } })
 ```
 
-Reading six took under 1 ms, and a name that wasn't initialised yet was left out. In
-function scopes, such a variable is listed as `undefined`.
+The results are in the order of the list, and `null` is a name that isn't initialised
+yet. In function scopes, such a variable is listed as `undefined`.
+
+**The expression must not use a name that the script can declare.** Collecting the
+values in `const o = Object.create(null)` gave the collector itself for a script's own
+`o`, and threw if the script declared `Object`. `globalThis.Object` only moves the
+problem to `globalThis`. In the expression above, each name is read outside the function
+that declares `read`, and no global is used. It gave the right values for top-level
+constants named `o`, `f`, `Object`, `Array` and `globalThis`. An earlier form of it read
+six names in under 1 ms.
 
 ### Stepping over `await`
 
@@ -288,11 +355,27 @@ call of the same async function.
 
 | Case | `uncaught` pauses at | `all` pauses at |
 |---|---|---|
-| `throw`, at top level or in a function | The `throw` | The `throw` |
-| Caught by the script | Nowhere | The `throw` |
-| An `async` function that rejects, awaited at top level | The `await` | The `throw`, then again at the `await` |
-| Timer callback, or a rejection nobody handles | The `throw` | The `throw` |
+| `throw`, at top level or in a function | The `throw` | The `throw`, then in the kernel |
+| `throw` caught by the script | Nowhere | The `throw` |
+| Awaited `async` function that throws before it has waited for anything | The `throw`, then the `await` | The `throw`, the `await`, then in the kernel |
+| Awaited `async` function that throws after waiting, for example for `Bun.sleep` | The `await` | The `throw`, the `await`, then in the kernel |
+| Either of those two, with the `await` in a `try`/`catch` | Nowhere | The `throw`, then the `await` |
+| `await Promise.reject(…)` | The `await` | The `await`, then in the kernel |
+| `throw` in a timer callback | The `throw` | The `throw` |
+| `async` function nobody awaits, throwing before it has waited | The `throw` | The `throw` |
+| The same, throwing after it has waited | **Nowhere** | The `throw` |
+| `Promise.reject(…)` or a `reject` callback that nobody handles, in a timer or not | **Nowhere** | **Nowhere** |
 | Missing import, syntax error | Nowhere | Nowhere |
+
+This leaves three things for the bridge:
+
+- **One error can stop more than once.** Bun pauses again at an `await` that rethrows
+  it. Unless the bridge skips the repeats, the user has to continue past each one.
+- **"In the kernel" is where `run.ts` catches the script's error.** Just My Code doesn't
+  prevent it; it only changes the reason to `BlackboxedScript`. Resume a pause that has
+  no script frame.
+- **An unhandled `Promise.reject(…)` can't be paused on.** It has to be reported as an
+  error of the run, as in [section 2](#2-execution-models).
 
 `Debugger.paused` gives the error object in `data`.
 
@@ -302,8 +385,13 @@ call of the same async function.
 
 - `run_debug_session` passes `all_secrets: false`. TypeScript needs
   `script.uses_require`, as in a normal run.
-- Turn breakpoints off when the run finishes. A breakpoint in a generator paused the
-  kernel while its results were being expanded afterwards.
+- **Breakpoints after the run need no new supervisor code.** In the prototype, one in a
+  generator paused the kernel while its results were being expanded. After a successful
+  run, `run_debug_session` already turns exception breaks off and calls
+  `DapSession::release`, which sends an empty `setBreakpoints` and resumes
+  (`dap.rs:3304-3309`). The bridge has to act on that empty list after the script has
+  ended, also when the Windows path differs in case. Test it by expanding a generator
+  that has a breakpoint.
 - If the bridge disconnects while paused, the script resumes. Stop has to kill.
 - On Linux, killing only the kernel left a process the script had started. Killing
   the bridge's process group ended all three.
@@ -317,6 +405,11 @@ call of the same async function.
 - A condition that throws or doesn't parse is silently false. Wrap it in a
   `try`/`catch` that reports to the kernel, so that `breakpoint_error` works as in
   Python. This raised 100,000 checks to 2.2 s.
+- The watch list comes with Evaluate: once `debug_evaluate` handles TypeScript, watches
+  use the same path, with types removed as below. An expression that throws comes back
+  as a result with `wasThrown`, to show under that watch. As in Python, a watch runs its
+  code at every pause, side effects included, and an endless loop in one blocks that
+  pause until Stop.
 - Remove types from conditions and expressions with `Bun.Transpiler`, with
   `deadCodeElimination: false` and the text in parentheses. It also catches syntax
   errors before the breakpoint is set.
@@ -334,7 +427,7 @@ call of the same async function.
 
 **M12.3, installers and CI**
 
-- Nothing to fetch, bundle or add to `THIRD_PARTY_NOTICES.md`.
+- With our own bridge, nothing to fetch, bundle or add to `THIRD_PARTY_NOTICES.md`.
 - **The Bun version is the user's.** CodingPad prefers it over its private copy,
   now pinned to 1.4.4. The core checks (breakpoints, stepping, `await`, uncaught
   exceptions, conditions, paging) gave the same results on Linux with 1.4.4, 1.4.5
@@ -360,6 +453,9 @@ neither is changed here:
 - Linux and Windows on arm64.
 - PostgreSQL and SQL Server while debugging.
 - Bun's own adapter on Windows.
+- The inspector over a Unix socket on Windows, or on a Bun other than 1.4.5.
+- Whether another Windows user can read the inspector's URL from the command line.
+- A watch in the real app, and skipping repeated pauses for one error.
 - The real desktop app: the supervisor side was a stand-in.
 
 ## For the owner to decide

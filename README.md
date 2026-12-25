@@ -84,24 +84,27 @@ can pin other folders to keep frequently used scripts on hand.
    collections. Hover over a variable to look up its value. Use **Evaluate** to
    run an expression in the selected script frame. **Results** labels output
    written by the expression **Evaluate:**.
+5. Add an expression under **Watch** to see its value at every pause, in the
+   selected script frame. Click it to edit it. Watches last until you close the
+   tab.
 
 **Stop** discards the debug kernel and preserves the warm Run kernel's cached
 values. Debugging is available in the desktop app only. The Linux and Windows
 installers bundle the debug adapters: debugpy for Python and dncdbg for C#.
 Python debugging is new in 0.5, and TypeScript debugging is planned for 0.7.
-A watch list is planned for later.
 See the reference for [Python](TECHNICAL_REFERENCE.md#python-debugging-m10) and
 [C#](TECHNICAL_REFERENCE.md#c-debugging-m9) for Evaluate limits and adapter setup.
 
 ## Debug a Rust script
 
 Breakpoints, **Debug** (**F5**), stepping, the **Call stack**, **Variables**,
-hover and **Evaluate** work as they do for Python and C#, with these differences:
+hover, **Watch** and **Evaluate** work as they do for Python and C#, with these
+differences:
 
-- Conditions and **Evaluate** accept a subset of Rust that reads values, such as
-  `i == 50`, `items[3].name`, `scores["ada"]` or `names.len() > 2`. They never
-  run your code, so calls to your own functions, macros and assignments are
-  refused.
+- Conditions, **Watch** and **Evaluate** accept a subset of Rust that reads
+  values, such as `i == 50`, `items[3].name`, `scores["ada"]` or
+  `names.len() > 2`. They never run your code, so calls to your own functions,
+  macros and assignments are refused.
 - **Exceptions** offers **Panics**, which pauses where the script panics, even if
   the panic is caught.
 - On Windows, a map can't be searched by key, and `BTreeMap` entries may be

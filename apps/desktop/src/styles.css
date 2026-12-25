@@ -1359,6 +1359,71 @@ kbd {
 .debug-variables {
   max-height: 45%;
 }
+.debug-watch {
+  max-height: 40%;
+}
+.debug-watch > form:last-child {
+  padding-bottom: 10px;
+}
+.watch-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.watch-item {
+  min-width: 0;
+}
+.watch-item + .watch-item {
+  margin-top: 2px;
+  padding-top: 2px;
+  border-top: 1px solid var(--rule-soft);
+}
+.watch-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.watch-expression {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  font: 600 12px var(--mono);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.watch-expression:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.watch-editor.debug-evaluate-form {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+}
+.watch-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.watch-remove:hover {
+  color: var(--text);
+  background: var(--hover);
+}
 .debug-evaluate {
   max-height: 40%;
 }

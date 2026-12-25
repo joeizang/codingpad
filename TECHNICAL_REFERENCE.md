@@ -123,11 +123,15 @@ Linux and Windows.
   approval (`.github/CODEOWNERS`) is required before the squash merge.
   Repository admins may bypass review inside a pull request. A private
   repository runs Linux only.
-- **Releases** follow a version tag. Bump `version` in `apps/desktop/src-tauri/tauri.conf.json` (and
-  the workspace `Cargo.toml`), merge, then push a matching tag:
-  `git tag v0.2.0 && git push origin v0.2.0`. The release workflow builds the
-  installers and publishes the GitHub Release with generated notes. A tag with a
-  suffix such as `v0.2.0-rc.1` becomes a pre-release, which the update notice ignores.
+- **Releases** follow a version tag. Bump the workspace version in `Cargo.toml`
+  and the three workspace crate versions in `Cargo.lock`. Bump the app version
+  in `apps/desktop/package.json`, both root package version fields in
+  `apps/desktop/package-lock.json`, and `apps/desktop/src-tauri/tauri.conf.json`.
+  The release workflow builds and verifies the Linux and Windows installers on
+  the version bump PR. After merge, push a tag matching the Tauri version.
+  The workflow builds and verifies the installers again and publishes the GitHub
+  Release with generated notes. A tag with a suffix such as `v0.6.0-rc.1`
+  becomes a pre-release, which the update notice ignores.
 - **Repository protections** (rulesets, merge and Actions settings, secret
   scanning, private vulnerability reporting, CodeQL) are applied by
   `tools/github/configure-repo.sh` on a public repository. See

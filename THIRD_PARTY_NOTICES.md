@@ -116,6 +116,9 @@ PyDev.Debugger in turn includes material from:
 | bytecode | MIT |
 | scandir | BSD-3-Clause |
 
-The full text of these licenses, including the EPL, is in
+The notices for these projects and the license texts, including the EPL, are in
 `tools/debugpy/debugpy/ThirdPartyNotices.txt` in the installed app and in
 [debugpy's repository](https://github.com/microsoft/debugpy/blob/v1.8.23/src/debugpy/ThirdPartyNotices.txt).
+For Apache-2.0, that file has only the notices. The full license text is at
+[apache.org](https://www.apache.org/licenses/LICENSE-2.0) and in
+[CodingPad's repository](https://github.com/joeizang/codingpad/blob/master/LICENSE-APACHE).

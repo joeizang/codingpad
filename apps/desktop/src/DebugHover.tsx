@@ -39,10 +39,12 @@ type Shown = { expression: string; x: number; y: number; result: DebugEvaluation
 
 export function DebugHover({
   editor,
+  language,
   inspection,
   lookup,
 }: {
   editor: RefObject<monaco.editor.IStandaloneCodeEditor | null>;
+  language: string;
   inspection: VariableInspection;
   lookup: DebugLookup;
 }) {
@@ -91,7 +93,7 @@ export function DebugHover({
       const model = instance.getModel();
       const found =
         position && model && event.target.type === monaco.editor.MouseTargetType.CONTENT_TEXT
-          ? debugExpressionAt(model.getValue(), model.getOffsetAt(position))
+          ? debugExpressionAt(model.getValue(), model.getOffsetAt(position), language)
           : null;
       // A member has no value here: the language server's hover says why.
       if (!position || !found || found.member) {
@@ -131,7 +133,7 @@ export function DebugHover({
       for (const listener of listeners) listener?.dispose();
       close();
     };
-  }, []);
+  }, [language]);
 
   if (!shown) return null;
   // Below the pointer, or above it when the window's bottom is too close.

@@ -8,7 +8,7 @@ import "monaco-editor/languages/definitions/csharp/register.js";
 import "monaco-editor/languages/definitions/sql/register.js";
 import "monaco-editor/languages/definitions/typescript/register.js";
 import "monaco-editor/languages/definitions/rust/register.js";
-import { scriptLanguageDetails, supportsDebugging, supportsDebugInspection } from "./scriptLanguages";
+import { scriptLanguageDetails, supportsDebugging } from "./scriptLanguages";
 import { createSqlCompletions } from "./sqlCompletions";
 import { editorOptionsForLanguage } from "./editorOptions";
 import type { ConnectionSchema } from "./schema";
@@ -243,7 +243,7 @@ export default function CodeEditor({
   pausedLineRef.current = pausedLine;
   const inspectedLineRef = useRef(inspectedLine);
   inspectedLineRef.current = inspectedLine;
-  const inspectionKey = inspection && supportsDebugInspection(language)
+  const inspectionKey = inspection && supportsDebugging(language)
     ? JSON.stringify([inspection.scriptId, inspection.generation, inspection.frameId])
     : null;
   const debugLookup = useMemo(
@@ -433,9 +433,7 @@ export default function CodeEditor({
       if (breakpoint) {
         tooltip.push(breakpoint.condition ? `Condition: ${breakpoint.condition}` : "Breakpoint");
         if (breakpoint.error) tooltip.push(`Condition error: ${breakpoint.error}`);
-        if (supportsDebugInspection(language)) {
-          tooltip.push("Right-click or press Shift+F9 on this line to edit");
-        }
+        tooltip.push("Right-click or press Shift+F9 on this line to edit");
       }
       decorations.push({
         range: new monaco.Range(line, 1, line, 1),
@@ -640,7 +638,7 @@ export default function CodeEditor({
         const position = editor.getPosition?.();
         if (position) onCursorRef.current?.(position.lineNumber, position.column);
         const breakpointContextKey = "codingpadBreakpointAtCursor";
-        const breakpointAtCursor = supportsDebugInspection(language)
+        const breakpointAtCursor = supportsDebugging(language)
           ? editor.createContextKey<boolean>(breakpointContextKey, false)
           : undefined;
         const hasBreakpoint = (line: number | undefined) =>
@@ -689,7 +687,7 @@ export default function CodeEditor({
         };
         const contextMenu = editor.onContextMenu?.((event) => {
           const line = event.target.position?.lineNumber;
-          if (supportsDebugInspection(language) && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
+          if (supportsDebugging(language) && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
             event.event.preventDefault();
             onEditBreakpointRef.current?.(line);
           }
@@ -704,8 +702,6 @@ export default function CodeEditor({
               if (position) onToggleBreakpointRef.current?.(position.lineNumber);
             },
           }),
-        ] : [];
-        if (supportsDebugInspection(language)) breakpointActions.push(
           editor.addAction({
             id: "codingpad.editBreakpointCondition",
             label: "Edit Breakpoint Condition…",
@@ -722,7 +718,7 @@ export default function CodeEditor({
             contextMenuGroupId: "debug",
             run: editBreakpoint,
           }),
-        );
+        ] : [];
         const suggest = editor.addAction({
           id: "codingpad.triggerSuggest",
           label: "Trigger Suggestions",
@@ -890,7 +886,8 @@ export default function CodeEditor({
             if (model !== editor.getModel()) return null;
             // While paused, a name with a value shows the value hover instead.
             const lookup = debugLookupRef.current;
-            const expression = lookup && debugExpressionAt(model.getValue(), model.getOffsetAt(position));
+            const expression = lookup &&
+              debugExpressionAt(model.getValue(), model.getOffsetAt(position), language);
             if (lookup && expression && !expression.member && await lookup(expression.text)) return null;
             const hovered = (docs?: string) => {
               const texts = [docs, expression?.member ? MEMBER_HINT : undefined];
@@ -936,6 +933,7 @@ export default function CodeEditor({
       <DebugHover
         key={inspectionKey}
         editor={editorRef}
+        language={language}
         inspection={inspection}
         lookup={debugLookup}
       />

@@ -18,7 +18,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
-function mount() {
+function mount(language = "csharp", source = SOURCE) {
   const handlers: Record<string, (event?: unknown) => void> = {};
   const on = (name: string) => (handler: (event?: unknown) => void) => {
     handlers[name] = handler;
@@ -26,7 +26,7 @@ function mount() {
   };
   const editor = {
     getModel: () => ({
-      getValue: () => SOURCE,
+      getValue: () => source,
       getOffsetAt: (position: { column: number }) => position.column - 1,
     }),
     onMouseMove: on("move"),
@@ -36,14 +36,19 @@ function mount() {
     onDidChangeModelContent: on("edit"),
   } as unknown as monaco.editor.IStandaloneCodeEditor;
   const view = render(
-    <DebugHover editor={{ current: editor }} inspection={PAUSE} lookup={createDebugLookup(PAUSE)} />,
+    <DebugHover
+      editor={{ current: editor }}
+      language={language}
+      inspection={PAUSE}
+      lookup={createDebugLookup(PAUSE)}
+    />,
   );
   return {
     ...view,
     handlers,
     point: (word: string) =>
       act(() => handlers.move({
-        target: { type: 6, position: { lineNumber: 1, column: SOURCE.indexOf(word) + 1 } },
+        target: { type: 6, position: { lineNumber: 1, column: source.indexOf(word) + 1 } },
         event: { posx: 40, posy: 40 },
       })),
   };
@@ -69,6 +74,20 @@ test("resting on a name shows its value until Escape", async () => {
   expect(screen.getByRole("tooltip")).toHaveTextContent("people3");
   fireEvent.keyDown(window, { key: "Escape" });
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+});
+
+test("a Python script's names are read by Python's rules", async () => {
+  invoke.mockResolvedValue({ kind: "value", type: "str", value: '"Ada"', variablesReference: 0 });
+  const { point } = mount("python", 'print(f"hello {name}")  # greeting');
+
+  for (const word of ["print", "hello", "greeting"]) {
+    point(word);
+    await wait();
+  }
+  expect(invoke).not.toHaveBeenCalled();
+  point("name");
+  await wait();
+  expect(screen.getByRole("tooltip")).toHaveTextContent('name"Ada"');
 });
 
 test("the pointer can move into the popover, and leaving closes it", async () => {

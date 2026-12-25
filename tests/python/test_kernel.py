@@ -960,7 +960,7 @@ class DebugChannelTests(unittest.TestCase):
 
     def test_speaks_the_protocol_over_an_authenticated_socket(self):
         process, channel, lines = self.connect()
-        path = "/scripts/näme [1].py"
+        path = os.path.join(tempfile.gettempdir(), "scripts", "näme [1].py")
         source = (
             "import os\n"
             "print('héllo')\n"
@@ -1012,6 +1012,10 @@ class DebugChannelTests(unittest.TestCase):
 
     def test_errors_in_a_temporary_copy_name_the_saved_script(self):
         _, channel, lines = self.connect()
+        # Native paths: SyntaxError shortens a path only at the platform separator.
+        folder = tempfile.gettempdir()
+        saved = os.path.join(folder, "scripts", "saved.py")
+        copy = os.path.join(folder, "copy", "script.py")
         for source, message in (
             ("raise ValueError('no')", "no"),
             ("a = = 1", "invalid syntax (saved.py, line 1)"),
@@ -1021,8 +1025,8 @@ class DebugChannelTests(unittest.TestCase):
                     channel,
                     lines,
                     source=source,
-                    path="/scripts/saved.py",
-                    source_path="/tmp/copy/script.py",
+                    path=saved,
+                    source_path=copy,
                 )
                 (error,) = nodes
                 self.assertEqual(error["message"], message)
@@ -1031,7 +1035,7 @@ class DebugChannelTests(unittest.TestCase):
                         (frame["file"], frame["line"], frame["text"], frame["script"])
                         for frame in error["traceback"]
                     ],
-                    [("/scripts/saved.py", 1, source, True)],
+                    [(saved, 1, source, True)],
                 )
 
     def test_refuses_an_incomplete_channel(self):

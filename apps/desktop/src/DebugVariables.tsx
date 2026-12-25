@@ -33,6 +33,8 @@ function isVisibleVariable({ name, value }: DapVariable): boolean {
   if (name.startsWith("<") || name.startsWith("CS$<")) {
     return false;
   }
+  // The local that CodingPad adds to a Rust script to report panics.
+  if (name === "__codingpad_panic_guard") return false;
   const indexer = name === "Item" || name.endsWith(".Item");
   return !indexer || value !== "{System.Reflection.TargetParameterCountException}";
 }
@@ -88,7 +90,8 @@ export function variableTree(inspection: VariableInspection, signal: AbortSignal
     const { name, value, variablesReference } = variable;
     const type = variable.type || name;
     if (value === "null") return { kind: "null" };
-    if (type === "string") return stringNode(value);
+    // Rust has many string types, and each comes as a quoted value without children.
+    if (type === "string" || (variablesReference <= 0 && /^".*"$/s.test(value))) return stringNode(value);
     if (variablesReference > 0) {
       return lazy(value, () => loadChildren(
         variable, type, 0, childCount(variable), type.startsWith("System.Collections.Generic.List<"),

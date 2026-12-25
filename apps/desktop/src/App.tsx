@@ -2271,7 +2271,7 @@ export default function App() {
                   allFrames={active.debug.allFrames}
                   selectedFrameId={active.debug.selectedFrameId}
                   inspection={debugPause}
-                  canEvaluate={language === "csharp"}
+                  language={debuggable ? language : undefined}
                   onSelectFrame={(frame) => selectDebugFrame(active, frame)}
                 />
               )}
@@ -2444,6 +2444,7 @@ export default function App() {
         <BreakpointConditionEditor
           key={`${active.id}:${editingBreakpoint.line}`}
           breakpoint={editingBreakpoint}
+          language={debuggable ? language : undefined}
           onClose={closeConditionEditor}
           onSave={(expression) => {
             const revision = ++breakpointRevision.current;

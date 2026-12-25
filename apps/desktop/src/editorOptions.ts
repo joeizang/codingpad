@@ -1,4 +1,5 @@
 import type * as monaco from "monaco-editor/editor/editor.api.js";
+import type { DebugLanguage } from "./debugExpression";
 
 /** Options for every script editor. */
 export const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
@@ -26,7 +27,7 @@ export const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions 
 };
 
 /** Languages with breakpoints, stepping and a call stack. */
-export function isDebuggable(language: string): boolean {
+export function isDebuggable(language: string): language is DebugLanguage {
   return language === "csharp" || language === "rust";
 }
 

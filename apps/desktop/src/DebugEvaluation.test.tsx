@@ -73,6 +73,48 @@ test("shows a list value with its items", async () => {
   expect(screen.getByText("43")).toBeInTheDocument();
 });
 
+test("evaluates Rust, showing a collection's items at once and a struct on request", async () => {
+  invoke.mockImplementation(async (command, args) => {
+    if (command !== "debug_evaluate") {
+      return args.reference === 1
+        ? [
+            { name: "[0]", value: "41", type: "u32", variablesReference: 0 },
+            { name: "[1]", value: "43", type: "u32", variablesReference: 0 },
+          ]
+        : [{ name: "x", value: "7", type: "i32", variablesReference: 0 }];
+    }
+    switch (args.expression) {
+      case "numbers":
+        return { kind: "value", type: "Vec<u32>", value: "size=2", variablesReference: 1, indexedVariables: 2 };
+      case "point":
+        return { kind: "value", type: "Point", value: "{x:7}", variablesReference: 2, namedVariables: 1 };
+      case "name":
+        return { kind: "value", type: "String", value: '"Ada\\n"', variablesReference: 0 };
+      default:
+        return { kind: "error", message: "no local named `nope` in this frame" };
+    }
+  });
+  render(<EvaluateBox inspection={PAUSE} language="rust" />);
+  expect(screen.getByPlaceholderText("Rust expression")).toBeInTheDocument();
+
+  await evaluate("numbers");
+  expect(await screen.findByText("41")).toBeInTheDocument();
+  expect(invoke).toHaveBeenLastCalledWith("debug_variables", {
+    scriptId: "s", generation: 1, reference: 1, start: 0, count: 2,
+  });
+
+  await evaluate("point");
+  expect(screen.queryByText("7")).not.toBeInTheDocument();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Expand" })); });
+  expect(screen.getByText("7")).toBeInTheDocument();
+
+  await evaluate("name");
+  expect(screen.getByText('"Ada\\n"')).toHaveClass("value-string");
+
+  await evaluate("nope");
+  expect(screen.getByRole("alert")).toHaveTextContent("no local named `nope`");
+});
+
 test.each(["CS1061: no such member", "NotImplementedException: Not yet."])(
   "shows a failure as a message and stays usable (%s)",
   async (message) => {

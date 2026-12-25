@@ -393,6 +393,41 @@ test("while paused, a name with a value replaces the language server's hover", a
   expect(invoke.mock.calls.filter(([command]) => command === "debug_evaluate")).toHaveLength(2);
 });
 
+test("while paused, a Rust name with a value replaces rust-analyzer's hover", async () => {
+  invoke.mockReset();
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "start_language_server") return { uri: COMPLETION_URI };
+    if (command === "debug_evaluate") {
+      return args.expression === "total"
+        ? { kind: "value", type: "i32", value: "3", variablesReference: 0 }
+        : null;
+    }
+    if (command === "request_language_server") return { contents: "type docs" };
+  });
+  const diagnostics = vi.fn();
+  render(
+    <CodeEditor id="paused" language="rust" source=""
+      inspection={{ scriptId: "paused", generation: 1, frameId: 2 }}
+      onChange={vi.fn()} onRun={vi.fn()} onDiagnostics={diagnostics} />,
+  );
+  const source = "f::<'static>(total, other, x.total)";
+  const model = {
+    getVersionId: () => 1,
+    getValue: () => source,
+    getOffsetAt: ({ column }: monaco.Position) => column - 1,
+  } as unknown as monaco.editor.ITextModel;
+  mountEditor(model);
+  const hover = (text: string) => hoverProvider.current!.provideHover(
+    model, { lineNumber: 1, column: source.indexOf(text) + 1 } as monaco.Position, activeToken,
+  );
+  await waitFor(async () => expect(await hover("other")).toEqual({ contents: [{ value: "type docs" }] }));
+
+  expect(await hover("total")).toBeNull();
+  expect(await hover("total)")).toEqual({
+    contents: [{ value: "type docs" }, { value: MEMBER_HINT }],
+  });
+});
+
 test.each([
   [{ triggerKind: 0 }, { triggerKind: 1 }],
   [{ triggerKind: 1, triggerCharacter: "." }, { triggerKind: 2, triggerCharacter: "." }],

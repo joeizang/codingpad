@@ -1,26 +1,26 @@
 import { invoke } from "@tauri-apps/api/core";
 import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
+import type { DebugLanguage } from "./debugExpression";
 import { variableTree, type DapVariable, type VariableInspection } from "./DebugVariables";
 import { DumpTree, type Expand } from "./DumpTree";
 import type { DumpNode } from "./protocol";
 
 /** The host's answer to `debug_evaluate` and `debug_evaluate_expand`. */
 export type DebugEvaluation =
-  /** A hovered local, read by the debug adapter; expands through DAP variables. */
+  /** A hovered local or a Rust Evaluate result, read by the debug adapter; expands through DAP variables. */
   | (Omit<DapVariable, "name" | "variablesReference"> & {
       kind: "value";
       variablesReference?: number;
     })
-  /** An Evaluate result from the Roslyn helper in the kernel; expands through it. */
+  /** An Evaluate result in C#, from the Roslyn helper in the kernel; expands through it. */
   | { kind: "dump"; node: DumpNode }
   | { kind: "message"; message: string }
   | { kind: "error"; message: string };
 
 type ValueEvaluation = Extract<DebugEvaluation, { kind: "value" }>;
 
-function isSequence(type: string): boolean {
-  return type.startsWith("System.Collections.Generic.List<") || type.endsWith("]");
-}
+const SEQUENCE =
+  /^System\.Collections\.Generic\.List<|^(Vec|VecDeque|BinaryHeap|HashMap|HashSet|BTreeMap|BTreeSet)<|\]$/;
 
 function Value({ inspection, result }: { inspection: VariableInspection; result: ValueEvaluation }) {
   const { scriptId, generation, frameId } = inspection;
@@ -39,7 +39,7 @@ function Value({ inspection, result }: { inspection: VariableInspection; result:
     });
     // Show a list's items at once. Objects wait for a click: reading their
     // members runs property getters.
-    const shown = node.kind === "lazy" && isSequence(type)
+    const shown = node.kind === "lazy" && SEQUENCE.test(type)
       ? source.expand(node.handle, null)
       : Promise.resolve(node);
     void shown.then(
@@ -102,9 +102,11 @@ export function EvaluationResult({
 /** The side panel's Evaluate box. A result belongs to the pause and frame it was asked in. */
 export function EvaluateBox({
   inspection,
+  language = "csharp",
   onEvaluated,
 }: {
   inspection?: VariableInspection;
+  language?: DebugLanguage;
   /** Called once an evaluation has run, which may have changed the script's state. */
   onEvaluated?: () => void;
 }) {
@@ -137,7 +139,7 @@ export function EvaluateBox({
       <form className="debug-evaluate-form" data-debug-input onSubmit={(event) => void submit(event)}>
         <input
           aria-label="Expression to evaluate"
-          placeholder="C# expression"
+          placeholder={language === "rust" ? "Rust expression" : "C# expression"}
           spellCheck={false}
           autoComplete="off"
           autoCapitalize="off"

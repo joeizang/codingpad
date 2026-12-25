@@ -33,6 +33,7 @@ const DAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DAP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const DAP_DISCONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const DAP_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(800);
+const DAP_KILL_TIMEOUT: Duration = Duration::from_millis(500);
 const STACK_TRACE_MAX_LEVELS: u32 = 64;
 pub(crate) const MAX_VARIABLE_PAGE: u32 = 100;
 const VARIABLES_UNAVAILABLE: &str = "Variables are not available for this pause.";
@@ -328,8 +329,17 @@ impl DapClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // A session of its own also makes the adapter a group leader, as
+        // `kill_process_tree` expects. debugpy moves the debuggee to another
+        // group and puts that in the foreground of any terminal the app was
+        // started from. With no terminal in the session, it can't.
         #[cfg(unix)]
-        command.process_group(0);
+        unsafe {
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
         #[cfg(windows)]
         command.creation_flags(0x08000000 | 0x00000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         let mut child = command.spawn().map_err(|error| {
@@ -682,8 +692,17 @@ impl DapClient {
         }
         let child = self.child.lock().await.take();
         if let Some(mut child) = child {
+            let session = child.id();
             kill_process_tree(&mut child);
-            let _ = timeout(Duration::from_millis(500), child.wait()).await;
+            if let Some(session) = session {
+                let _ = timeout(DAP_KILL_TIMEOUT, async {
+                    while kill_session(session) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+            }
+            let _ = timeout(DAP_KILL_TIMEOUT, child.wait()).await;
         }
     }
 
@@ -697,7 +716,11 @@ impl DapClient {
         }
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(mut child) = guard.take() {
+                let session = child.id();
                 kill_process_tree(&mut child);
+                if let Some(session) = session {
+                    kill_session(session);
+                }
             }
         }
     }
@@ -719,6 +742,50 @@ fn parse_dap_response(message: &Value) -> Result<Value, String> {
         .or_else(|| message.get("message").and_then(Value::as_str))
         .unwrap_or("DAP request failed");
     Err(detail.to_owned())
+}
+
+/// Kill what is left of the session the adapter `leader` started, and return
+/// whether there was anything. This reaches a debuggee in a process group of
+/// its own that the adapter hadn't reported yet. `leader` must not have been
+/// waited for, so that its ID can't belong to a newer process. Windows needs no
+/// equivalent: `taskkill /T` follows parent processes, not groups.
+#[cfg(target_os = "linux")]
+fn kill_session(leader: u32) -> bool {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut found = false;
+    for process in processes.flatten() {
+        let Some(pid) = process
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(process.path().join("stat")) else {
+            continue;
+        };
+        // The name can hold spaces and parentheses. After it come the state,
+        // parent, process group and session.
+        let mut fields = stat
+            .rsplit_once(')')
+            .map_or("", |(_, fields)| fields)
+            .split_ascii_whitespace();
+        let exited = matches!(fields.next(), Some("Z" | "X") | None);
+        if !exited && fields.nth(2).and_then(|id| id.parse().ok()) == Some(leader) {
+            found = true;
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_session(_leader: u32) -> bool {
+    false
 }
 
 fn kill_pid(pid: u32) {
@@ -2264,8 +2331,28 @@ impl DapSession {
         });
     }
 
-    pub(crate) async fn clear_breakpoints(&self) -> Result<Value, String> {
-        self.client.set_breakpoints(&self.source_path, &[]).await
+    /// Keep the debuggee running after its run, so that it can serve previews.
+    /// They run getters and other script code, and background threads may still
+    /// be running too. A step still in progress would pause at either one, with
+    /// nothing to show the pause or resume from it.
+    pub(crate) async fn release(self: &Arc<Self>, mut events: mpsc::UnboundedReceiver<Value>) {
+        let _ = self.client.set_breakpoints(&self.source_path, &[]).await;
+        // Fails if nothing is paused, as is usual.
+        let _ = self.continue_execution(None).await;
+        self.handle_terminated().await;
+        let session = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(message) = events.recv().await {
+                if message["event"] != "stopped" {
+                    continue;
+                }
+                let Some(session) = session.upgrade() else {
+                    return;
+                };
+                let thread_id = message["body"]["threadId"].as_i64().unwrap_or(0);
+                let _ = session.client.continue_execution(thread_id).await;
+            }
+        });
     }
 
     pub(crate) async fn request(

@@ -1772,9 +1772,9 @@ impl Supervisor {
         }
         .await;
 
-        session.handle_terminated().await;
-        drop(dap_events);
         if stopped || run_outcome.is_err() {
+            session.handle_terminated().await;
+            drop(dap_events);
             drop(tcp_write);
             drop(kernel_lines);
             session.terminate().await;
@@ -1789,9 +1789,7 @@ impl Supervisor {
             drop(prepared.files);
             drop(scratch_dir);
         } else {
-            // Clear breakpoints so post-run lazy property evaluation or table
-            // paging on this retained kernel cannot pause inside a getter.
-            let _ = session.clear_breakpoints().await;
+            session.release(dap_events).await;
             guard.debug_kernel = Some(DebugKernel {
                 transport: Some(DebugTransport {
                     input: tcp_write,

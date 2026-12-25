@@ -15,8 +15,10 @@ on:
       - apps/desktop/src-tauri/build.rs
       - crates/kernel-core/src/csharp.rs
       - crates/kernel-core/src/lib.rs
+      - crates/kernel-core/src/python.rs
       - justfile
       - THIRD_PARTY_NOTICES.md
+      - tools/fetch-debugpy.py
       - tools/fetch-dncdbg.py
   push:
     tags: ["v*"]
@@ -114,6 +116,17 @@ jobs:
                 exit 1
               fi
             done
+            local debugpy="$resources/tools/debugpy/debugpy"
+            ls -l "$debugpy/adapter/__main__.py" "$debugpy/ThirdPartyNotices.txt" \
+              "$debugpy/_vendored/pydevd/pydevd_attach_to_process/attach_linux_amd64.so"
+            # Every file of the package that was staged, and nothing else. The
+            # AppImage tools set a library search path in .so files.
+            diff -r --exclude='*.so' target/bundle-tools/debugpy/debugpy "$debugpy"
+            unexpected=$(find "$debugpy" -type f ! -perm 644)
+            if [ -n "$unexpected" ]; then
+              echo "::error::Expected mode 0644 in $1 for $unexpected"
+              exit 1
+            fi
             cmp THIRD_PARTY_NOTICES.md "$resources/THIRD_PARTY_NOTICES.md"
           }
 
@@ -135,11 +148,27 @@ jobs:
           $unpacked = Join-Path $env:RUNNER_TEMP 'codingpad-nsis'
           & "$env:ProgramFiles/7-Zip/7z.exe" x $installer.FullName "-o$unpacked" -y
           if ($LASTEXITCODE -ne 0) { throw 'Could not extract the NSIS installer' }
-          foreach ($resource in @('tools/dncdbg/dncdbg.exe', 'tools/dncdbg/dbgshim.dll', 'THIRD_PARTY_NOTICES.md')) {
+          foreach ($resource in @(
+            'tools/dncdbg/dncdbg.exe',
+            'tools/dncdbg/dbgshim.dll',
+            'tools/debugpy/debugpy/adapter/__main__.py',
+            'tools/debugpy/debugpy/ThirdPartyNotices.txt',
+            'THIRD_PARTY_NOTICES.md'
+          )) {
             $path = Join-Path $unpacked $resource
             if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing NSIS resource $resource" }
             Get-Item -LiteralPath $path
           }
+          # Every file of the package that was staged, and nothing else.
+          $hashes = foreach ($package in @('target/bundle-tools/debugpy/debugpy', "$unpacked/tools/debugpy/debugpy")) {
+            $root = (Resolve-Path -LiteralPath $package).Path
+            , @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object {
+              "$((Get-FileHash -LiteralPath $_.FullName).Hash) $($_.FullName.Substring($root.Length))"
+            })
+          }
+          $differences = Compare-Object $hashes[0] $hashes[1]
+          if ($differences) { throw "The bundled debugpy differs from the staged copy: $($differences | Out-String)" }
+          "$($hashes[1].Count) debugpy files match the staged copy"
           # Tauri builds command futures on the main thread; 1 MB overflows on Debug (#202).
           $exe = Join-Path $unpacked 'codingpad-desktop.exe'
           $bytes = [IO.File]::ReadAllBytes($exe)

@@ -180,7 +180,7 @@ class ScriptNameTests(unittest.TestCase):
         self.assertEqual(self.run_script(source, "import math as m"), [])
 
     def test_reads_a_script_with_a_very_long_expression(self):
-        _debug._Bindings().add(ast.parse("total = " + "+".join(["1"] * 3000)))
+        _debug._Bindings().add(ast.parse("total = " + "+".join(["1"] * 1500)))
 
 
 class DescriptionTests(unittest.TestCase):

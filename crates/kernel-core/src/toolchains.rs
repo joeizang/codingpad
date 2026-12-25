@@ -243,6 +243,42 @@ fn prefer_user(user: PathBuf, private: PathBuf) -> PathBuf {
     }
 }
 
+/// Where a development build looks for `target/tools`: up from the running
+/// executable, then up from the working directory.
+pub(crate) fn bundled_tool_roots() -> Vec<PathBuf> {
+    [std::env::current_exe(), std::env::current_dir()]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Find a tool that installers bundle, at `tool` inside a `tools` folder: the
+/// installed app's resources, then the `target` folder above any of
+/// `search_roots`, then the app data directory.
+pub(crate) fn find_bundled_tool(
+    tool: &Path,
+    search_roots: &[PathBuf],
+    data_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+    is_installed: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let development = search_roots.iter().flat_map(|root| {
+        root.ancestors().flat_map(|ancestor| {
+            let inside_target = ancestor.file_name().is_some_and(|name| name == "target");
+            [
+                Some(ancestor.join("target")),
+                inside_target.then(|| ancestor.to_path_buf()),
+            ]
+        })
+    });
+    std::iter::once(resource_dir.map(Path::to_path_buf))
+        .chain(development)
+        .chain([data_dir.map(Path::to_path_buf)])
+        .flatten()
+        .map(|folder| folder.join("tools").join(tool))
+        .find(|candidate| is_installed(candidate))
+}
+
 fn private_dotnet_dir(data_dir: &Path) -> PathBuf {
     data_dir
         .join("toolchains")

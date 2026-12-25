@@ -458,12 +458,12 @@ async fn csharp_saved_script_errors_preserve_real_path_and_script_flag() {
         .into_owned();
     assert_eq!(frames[0]["file"], expected);
 
-    // Non-C# languages return a clear error instead of starting a session.
+    // Other languages return a clear error instead of starting a session.
     let unsupported = supervisor
         .debug_language_at_with_data(
-            "py-1",
-            "print(1)",
-            Language::Python,
+            "ts-1",
+            "console.log(1)",
+            Language::Typescript,
             None,
             &[1],
             None,

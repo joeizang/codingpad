@@ -8,7 +8,7 @@ use tokio::{process::Command, sync::OnceCell};
 
 use crate::{
     dap::DapAdapterLaunch,
-    toolchains::{newest_runtime_version, resolve_dotnet},
+    toolchains::{bundled_tool_roots, find_bundled_tool, newest_runtime_version, resolve_dotnet},
 };
 
 include!(concat!(env!("OUT_DIR"), "/csharp_assets.rs"));
@@ -107,17 +107,10 @@ pub(super) fn resolve_csharp_debug_adapter_with_resources(
 ) -> Result<CsharpDebugAdapter, String> {
     let netcoredbg = std::env::var_os(NETCOREDBG_ENV);
     let dncdbg = std::env::var_os(DNCDBG_ENV);
-    let mut roots = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        roots.push(exe);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
     resolve_csharp_debug_adapter_from(
         netcoredbg.as_deref().map(Path::new),
         dncdbg.as_deref().map(Path::new),
-        &roots,
+        &bundled_tool_roots(),
         data_dir,
         resource_dir,
     )
@@ -149,41 +142,17 @@ fn resolve_csharp_debug_adapter_from(
         }
     }
 
-    let default_adapter = |executable| CsharpDebugAdapter {
-        executable,
-        kind: AdapterKind::Dncdbg,
-    };
-    if let Some(resource_dir) = resource_dir {
-        let candidate = resource_dir.join("tools").join("dncdbg").join(exe_name);
-        if candidate.is_file() {
-            return Ok(default_adapter(candidate));
-        }
-    }
-
-    for root in search_roots {
-        for ancestor in root.ancestors() {
-            let candidate = ancestor
-                .join("target")
-                .join("tools")
-                .join("dncdbg")
-                .join(exe_name);
-            if candidate.is_file() {
-                return Ok(default_adapter(candidate));
-            }
-            if ancestor.file_name().is_some_and(|name| name == "target") {
-                let sibling = ancestor.join("tools").join("dncdbg").join(exe_name);
-                if sibling.is_file() {
-                    return Ok(default_adapter(sibling));
-                }
-            }
-        }
-    }
-
-    if let Some(data_dir) = data_dir {
-        let candidate = data_dir.join("tools").join("dncdbg").join(exe_name);
-        if candidate.is_file() {
-            return Ok(default_adapter(candidate));
-        }
+    if let Some(executable) = find_bundled_tool(
+        &Path::new("dncdbg").join(exe_name),
+        search_roots,
+        data_dir,
+        resource_dir,
+        Path::is_file,
+    ) {
+        return Ok(CsharpDebugAdapter {
+            executable,
+            kind: AdapterKind::Dncdbg,
+        });
     }
 
     if cfg!(all(target_os = "macos", target_arch = "x86_64")) {

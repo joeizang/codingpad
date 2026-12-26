@@ -44,7 +44,8 @@
     ],
     "linux": {
       "deb": {
-        "section": "devel"
+        "section": "devel",
+        "depends": ["libssl3t64 | libssl3"]
       }
     },
     "windows": {

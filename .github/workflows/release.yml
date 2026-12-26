@@ -166,6 +166,11 @@ jobs:
             cmp THIRD_PARTY_NOTICES.md "$resources/THIRD_PARTY_NOTICES.md"
           }
 
+          deb_depends=$(dpkg-deb -f "$bundle"/deb/*.deb Depends)
+          if ! grep -Eq '(^|,)[[:space:]]*libssl3t64 \| libssl3[[:space:]]*(,|$)' <<< "$deb_depends"; then
+            echo "::error::The Debian package must depend on libssl3t64 or libssl3"
+            exit 1
+          fi
           dpkg-deb -x "$bundle"/deb/*.deb "$unpacked/deb"
           check_resources "$unpacked/deb"
 

@@ -1,6 +1,7 @@
 // What the bridge has to know about the syntax of a script, read from the
-// JavaScript that Bun printed for it and that its pauses are in. Nothing here
-// depends on Bun, so the desktop's tests can import it.
+// JavaScript that Bun printed for it and that its pauses are in. The desktop reads
+// the script itself with it, for `code` alone: so telling a regular expression from
+// a division can't rely on how Bun prints. Nothing here depends on Bun.
 
 /** A function, from its parameters to the end of its body. */
 export type FunctionCode = { start: number; end: number; async: boolean };
@@ -23,6 +24,8 @@ export type Statement = {
 type Open = {
   text: "(" | "[" | "{" | "${" | "=>";
   start: number;
+  /** Of a brace: whether it has statements, or else the members of a class or an object. */
+  has?: "statements" | "members" | "properties";
   /** Of a parenthesis: the statement that it belongs to, such as `if`, unless it is a call's or a function's. */
   control?: string;
   /** The word before a brace, if it is one. */
@@ -36,12 +39,14 @@ const WORD = /[\p{ID_Continue}$\u200C\u200D]+/uy;
 const NUMBER = /\d(?:[eE][+-]|[\w.])*/y;
 /** A regular expression can follow these, though it can't follow another word. */
 const OPERATORS = new Set([
-  "await", "case", "delete", "do", "else", "in", "instanceof", "new", "return", "throw", "typeof", "void", "yield",
+  "await", "case", "default", "delete", "do", "else", "in", "instanceof", "new", "return", "throw", "typeof", "void", "yield",
 ]);
-/** What has parentheses before a block that isn't a function's body. `await` is that of `for await`. */
-const CONTROLS = new Set(["await", "catch", "for", "if", "switch", "while", "with"]);
+/** What has parentheses before a block that isn't a function's body. */
+const CONTROLS = new Set(["catch", "for", "if", "switch", "while", "with"]);
 /** Those whose parentheses a statement can follow. */
 const BODIES = new Set(["for", "if", "while", "with"]);
+/** What a name or a pattern follows. */
+const DECLARATORS = new Set(["const", "export", "import", "let", "using", "var"]);
 const HEAD = /(?:[\p{ID_Continue}$]+: )?(?:for await|if|for|while|do|switch|try|else|catch|finally)\b/uy;
 
 /** Bun prints any other character than ASCII in a name as an escape. */
@@ -98,6 +103,45 @@ function tailCalls(code: string) {
   }
   // What the operators around a call still have to do keeps the function going.
   return value.split(/ (?:\?\??|:|&&|\|\|) |, /).some((part) => /^[^\s\0][^\s]*\0$/.test(part.trim()));
+}
+
+/**
+ * Whether an expression's value can be what a call in it gave, as in `a || f()`,
+ * rather than something there was before, as in `f(a) && b.c`.
+ */
+export function returnsCall(expression: string): boolean {
+  expression = expression.trim();
+  // Without what is in brackets, though these stay.
+  let depth = 0;
+  const outside = Array.from(new Syntax(expression).code.split(""), (character) => {
+    if (")]}".includes(character)) depth--;
+    const shown = depth === 0 ? character : "\0";
+    if ("([{".includes(character)) depth++;
+    return shown;
+  }).join("");
+  // Bun puts spaces around operators. From the ones that apply last on:
+  const comma = outside.lastIndexOf(", ");
+  if (comma >= 0) return returnsCall(expression.slice(comma + 2));
+  const assignment = /^[^\s]+ (?:\?\?|\|\||&&)?= /.exec(outside);
+  if (assignment) return returnsCall(expression.slice(assignment[0].length));
+  if (/^(?:async )?(?:\(\0*\)|[^\s(]+) =>|^(?:async )?function\b|^class\b/.test(outside)) return false;
+  const condition = outside.indexOf(" ? ");
+  if (condition >= 0) {
+    let conditions = 0;
+    for (const { 0: operator, index } of outside.slice(condition).matchAll(/ [?:] /g)) {
+      conditions += operator === " ? " ? 1 : -1;
+      if (conditions > 0) continue;
+      const otherwise = condition + index;
+      return returnsCall(expression.slice(condition + 3, otherwise)) || returnsCall(expression.slice(otherwise + 3));
+    }
+  }
+  const either = /^(.*?) (?:\?\?|\|\|) /s.exec(outside)?.[1].length;
+  if (either !== undefined) return returnsCall(expression.slice(0, either)) || returnsCall(expression.slice(either + 4));
+  const both = outside.lastIndexOf(" && ");
+  if (both >= 0) return returnsCall(expression.slice(both + 4));
+  if (/^\(\0*\)$/.test(outside)) return returnsCall(expression.slice(1, -1));
+  // A template calls the function before it, and is no more than a string without.
+  return /\)$|^new [^\s(]+$/.test(outside) || expression.endsWith("`");
 }
 
 export class Syntax {
@@ -223,16 +267,48 @@ export class Syntax {
     let value = false;
     /** What the last closing parenthesis closed. */
     let closed: Open | undefined;
+    /** Whether the last word names a property, as in `a.if`. */
+    let property = false;
+    /** Whether a statement can start here, and whether one started with the last word. */
+    let starts = true;
+    let started = false;
+    /** How many brackets are open around each `class` whose body is yet to come, and around the last `case`. */
+    const classes: number[] = [];
+    let cased = -1;
 
-    const keep = (length: number, isValue: boolean) => {
+    const keep = (length: number, isValue: boolean, endsStatement = false) => {
       last = script.slice(index, index + length);
       value = isValue;
+      started = starts;
+      starts = endsStatement;
+      property = false;
       code += last;
       index += length;
     };
     const blank = (end: number) => {
       code += script.slice(index, end).replace(/[^\n]/g, " ");
       index = end;
+    };
+    /** Leave out a literal, or the end of a template. */
+    const blankValue = (end: number) => {
+      blank(end);
+      last = "";
+      value = true;
+      starts = started = property = false;
+    };
+    const inStatements = () => {
+      const top = open.at(-1);
+      return !top || top.has === "statements";
+    };
+    /** What a brace that comes next has in it. */
+    const contents = (): Open["has"] => {
+      if (classes.at(-1) === open.length && (last === "class" || last === ">" || value && last !== "extends")) {
+        classes.pop();
+        return "members";
+      }
+      // After a value it is that of `interface A`, `try` or `switch (a)`, for example.
+      const follows = value || last === ">" || last === ")" || last === "=>";
+      return starts || follows && !DECLARATORS.has(last) ? "statements" : "properties";
     };
     /** The end of a string or a regular expression, which starts here. */
     const endOf = (quote: string) => {
@@ -258,8 +334,7 @@ export class Syntax {
         open.push({ text: "${", start: index, conditions: 0 });
         keep(1, false);
       } else {
-        blank(Math.min(end + 1, script.length));
-        value = true;
+        blankValue(Math.min(end + 1, script.length));
       }
     };
     /** A function's body starts here, after its parameters. */
@@ -299,50 +374,60 @@ export class Syntax {
         continue;
       }
       if (character === '"' || character === "'") {
-        blank(endOf(character));
-        last = "";
-        value = true;
+        blankValue(endOf(character));
         continue;
       }
       if (character === "`") {
         blank(index + 1);
-        last = "";
         template();
         continue;
       }
       if (character === "/" && !value) {
         // What follows, such as its flags, isn't told apart from a word.
-        blank(endOf("/"));
-        last = "";
-        value = true;
+        blankValue(endOf("/"));
         continue;
       }
       NUMBER.lastIndex = WORD.lastIndex = index;
       const word = NUMBER.exec(script) ?? WORD.exec(script);
       if (word) {
-        const property = last === "." && !script.startsWith("...", index - 3);
-        keep(word[0].length, property || !OPERATORS.has(word[0]));
+        const [text] = word;
+        const isProperty = last === "?." || last === "." && !script.startsWith("...", index - 3);
+        const next = script.slice(index + text.length, index + text.length + 100);
+        const top = open.at(-1);
+        // `for await (` is a `for`, and not a call after `await`.
+        const isFor = text === "await" && last === "for" && !property;
+        // The operator of a `for`. Elsewhere `of` is a name.
+        const isOf = text === "of" && !isProperty && top?.control === "for"
+          && (last === "}" || value && !DECLARATORS.has(last));
+        if (!isProperty && text === "class" && !/^\s*[(:,;=})]/.test(next)) classes.push(open.length);
+        if (!isProperty && starts && (text === "case" || text === "default")) cased = open.length;
+        const clause = !isProperty && (text === "else" || text === "do");
+        keep(text.length, isProperty || !(isOf || OPERATORS.has(text)), clause);
+        property = isProperty;
+        if (isFor) last = "for";
         continue;
       }
       if (character === "(" || character === "[") {
         // A method can have such a name too, which Bun prints without a space.
-        const control = CONTROLS.has(last) && script[index - 1] === " " ? last : undefined;
+        const named = CONTROLS.has(last) && !property;
+        const control = named && (script[index - 1] === " " || inStatements()) ? last : undefined;
         open.push({ text: character, start: index, control, conditions: 0 });
         keep(1, false);
         continue;
       }
       if (character === "{") {
-        const body = last === "=>" || last === ")" && !closed?.control ? startBody() : undefined;
-        open.push({ text: "{", start: index, word: last, body, conditions: 0 });
-        keep(1, false);
+        const has = contents();
+        const body = last === "=>" || last === ")" && !closed?.control && has !== "members" ? startBody() : undefined;
+        open.push({ text: "{", start: index, word: last, body, has, conditions: 0 });
+        keep(1, false, has === "statements");
         continue;
       }
       if (character === ")" || character === "]" || character === "}") {
         endExpressions();
         const opened = open.pop();
+        while (classes.length && classes.at(-1)! > open.length) classes.pop();
         if (opened?.text === "${") {
           keep(1, false);
-          last = "";
           template();
           continue;
         }
@@ -351,9 +436,11 @@ export class Syntax {
         if (opened?.word === "static") this.#statics.push(block);
         else if (opened?.word === "try" && /^\s*catch\b/.test(script.slice(index + 1, index + 100))) this.#tries.push(block);
         if (character === ")") closed = opened;
-        // Bun starts a new line after a block, but not to divide an object.
-        const ends = character === "}" ? script[index + 1] === "\n" : BODIES.has(opened?.control ?? "");
-        keep(1, !ends);
+        // Nobody divides a class or a function. An object is divided on its own line.
+        const ends = character === "}"
+          ? opened?.has !== "properties" || /^[^\S\n]*\n/.test(script.slice(index + 1, index + 100))
+          : BODIES.has(opened?.control ?? "");
+        keep(1, !ends, ends);
         continue;
       }
       const pair = script.slice(index, index + 2);
@@ -361,12 +448,15 @@ export class Syntax {
       else if (character === ":") endExpressions(false);
       const top = open.at(-1);
       if (top?.text === "=>" && character === ":") top.conditions--;
+      // After a `case` or a label.
+      const labels = character === ":" && (cased === open.length || started && inStatements());
+      if (labels) cased = -1;
       if (pair === "=>" || pair === "??" || /^\?\.\D/.test(script.slice(index, index + 3))) keep(2, false);
       else if (pair === "++" || pair === "--") keep(2, value);
       else {
         if (top?.text === "=>" && character === "?") top.conditions++;
         // The desktop also reads TypeScript, where `!` can follow a value.
-        keep(1, character === "!" && value && script[index + 1] !== "=");
+        keep(1, character === "!" && value && script[index + 1] !== "=", labels || character === ";" && inStatements());
       }
     }
     endExpressions();

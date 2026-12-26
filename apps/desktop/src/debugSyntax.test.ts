@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { Syntax } from "../../../kernels/typescript/debugSyntax";
+import { Syntax, returnsCall } from "../../../kernels/typescript/debugSyntax";
 
 /** The statement on the line with `text`, at that text. */
 function statement(script: string, text: string) {
@@ -106,6 +106,57 @@ describe("a call that replaces the function returning it", () => {
   });
 });
 
+describe("an expression's value", () => {
+  // All as Bun prints them.
+  test.each([
+    "f()",
+    "(f(a))",
+    "(async () => fail())()",
+    "a.b[0](c)",
+    "a?.b()",
+    "f(a).then(b)",
+    "new Promise((resolve) => resolve(1))",
+    "new Job",
+    'import("a")',
+    "query`a ${b}`",
+    "a || f()",
+    '"" || f()',
+    "f() ?? a",
+    "a && f()",
+    "a && (b || f())",
+    "a ? b : f()",
+    "a ? b ? c : f() : d",
+    "a ? (b) => b ? 1 : 2 : f()",
+    "a, f()",
+    "a = f()",
+    "a.b ??= f()",
+  ])("%j can be what a call gave", (code) => {
+    expect(returnsCall(code)).toBe(true);
+  });
+
+  test.each([
+    "p",
+    "(p)",
+    "a.p",
+    'a["p()"]',
+    "a[f()]",
+    "f().p",
+    "new Job().p",
+    "f(1) && p",
+    "f(), p",
+    "(f(1), p)",
+    "f() ? p : q",
+    "a || (b ? p : q)",
+    "a = p",
+    "(a) => f(a)",
+    "async () => f()",
+    "function() {\n  f();\n}",
+    "class {\n  a = f();\n}",
+  ])("%j is something there was", (code) => {
+    expect(returnsCall(code)).toBe(false);
+  });
+});
+
 test("finds the innermost function, from its parameters on, and whether it is async", () => {
   const script = [
     "async function outer(a = first()) {",
@@ -126,14 +177,20 @@ test("finds the innermost function, from its parameters on, and whether it is as
     "  }",
     "}",
     "seventh(async () => eighth());",
+    "class Large extends mixin(Shape) {",
+    "  size = ninth();",
+    "}",
+    "for await (const x of y) {",
+    "  tenth();",
+    "}",
   ].join("\n");
   const syntax = new Syntax(script);
   const at = (text: string) => {
     const before = script.slice(0, script.indexOf(text)).split("\n");
     return syntax.functionAt(before.length - 1, before.at(-1)!.length);
   };
-  expect(["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"].map((name) => at(name)?.async))
-    .toEqual([true, true, false, true, false, true, undefined, true]);
+  expect(["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"].map((name) => at(name)?.async))
+    .toEqual([true, true, false, true, false, true, undefined, true, undefined, undefined]);
   expect(at("first")).toBe(at("second"));
 });
 

@@ -95,7 +95,7 @@ TypeScript debugging uses the Bun that runs your scripts and an adapter built in
 CodingPad, so there is nothing else to download. There, **Step over** follows an
 `await` to the next line, but workers that a script starts can't be debugged.
 
-Python and Rust debugging ship in 0.6, and TypeScript debugging in 0.7.
+Python and Rust debugging shipped in 0.6, and TypeScript debugging ships in 0.7.
 See the debugger references for [Python](TECHNICAL_REFERENCE.md#python-debugging-m10),
 [C#](TECHNICAL_REFERENCE.md#c-debugging-m9),
 [TypeScript](TECHNICAL_REFERENCE.md#typescript-debugging-m12), and

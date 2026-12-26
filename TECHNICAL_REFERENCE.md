@@ -130,7 +130,7 @@ Linux and Windows.
   The release workflow builds and verifies the Linux and Windows installers on
   the version bump PR. After merge, push a tag matching the Tauri version.
   The workflow builds and verifies the installers again and publishes the GitHub
-  Release with generated notes. A tag with a suffix such as `v0.6.0-rc.1`
+  Release with generated notes. A tag with a suffix such as `v0.7.0-rc.1`
   becomes a pre-release, which the update notice ignores.
 - **Repository protections** (rulesets, merge and Actions settings, secret
   scanning, private vulnerability reporting, CodeQL) are applied by

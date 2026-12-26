@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { type RefObject, useEffect, useRef, useState } from "react";
 import * as monaco from "monaco-editor/editor/editor.api.js";
 import { EvaluationResult, type DebugEvaluation } from "./DebugEvaluation";
-import { debugExpressionAt, type InspectableLanguage } from "./debugExpression";
+import { debugExpressionAt, type DebugLanguage } from "./debugExpression";
 import type { VariableInspection } from "./DebugVariables";
 
 const OPEN_DELAY = 300;
@@ -44,7 +44,7 @@ export function DebugHover({
   lookup,
 }: {
   editor: RefObject<monaco.editor.IStandaloneCodeEditor | null>;
-  language?: InspectableLanguage;
+  language?: DebugLanguage;
   inspection: VariableInspection;
   lookup: DebugLookup;
 }) {

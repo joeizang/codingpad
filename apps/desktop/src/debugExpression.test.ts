@@ -1,8 +1,8 @@
 import { expect, test } from "vitest";
-import { debugExpressionAt, type InspectableLanguage } from "./debugExpression";
+import { debugExpressionAt, type DebugLanguage } from "./debugExpression";
 
 /** The name under the `^` marker, which sits before the hovered character. */
-function at(marked: string, language?: InspectableLanguage) {
+function at(marked: string, language?: DebugLanguage) {
   const offset = marked.indexOf("^");
   return debugExpressionAt(marked.replace("^", ""), offset, language);
 }
@@ -281,6 +281,105 @@ test.each([
   "let ^_ = 1;",
 ])("has nothing to show in the Rust %j", (source) => {
   expect(at(source, "rust")).toBeNull();
+});
+
+test.each([
+  ["const x = peo^ple.length;", "people"],
+  ["th^is.hidden + 1", "this"],
+  ["let $pr^ice = 1;", "$price"],
+  ["let ^$ = 1;", "$"],
+  ["naïve_^é = 1", "naïve_é"],
+  ["let ty^pe = 1;", "type"],
+  ["// Done.\npeo^ple", "people"],
+  ["/* // */ peo^ple", "people"],
+  ["const s = \"//\" + pat^h;", "path"],
+  ["const s = 'it\\'s' + pat^h;", "path"],
+  // An unterminated string ends with its line.
+  ["const s = 'oops\nb^b", "bb"],
+  // Templates.
+  ["`total ${cou^nt} items`", "count"],
+  ["`${`${cou^nt}`}`", "count"],
+  ["`${{ a: 1 }.a} ${cou^nt}`", "count"],
+  ["`\\${a} ${cou^nt}`", "count"],
+  ["`a` + pat^h", "path"],
+  ["`${a}` + pat^h", "path"],
+  // Regular expressions, and what only looks like one.
+  ["/[/'\"]`/g.test(na^me)", "name"],
+  ["return /'/.test(na^me)", "name"],
+  ["f(/\"/, na^me)", "name"],
+  ["if (ok) /'/.test(na^me)", "name"],
+  ["a / b^b / c", "bb"],
+  ["f(a) / na^me / '", "name"],
+  ["a[0]! / na^me / 2", "name"],
+  ["x++ / na^me / 2", "name"],
+  // Names of variables where members can be too.
+  ["f(...re^st)", "rest"],
+  ["{ ...re^st }", "rest"],
+  ["({ size: wid^th })", "width"],
+  ["({ siz^e, name })", "size"],
+  ["ok ? fir^st : second", "first"],
+  ["f({ a: ok ? fir^st : second })", "first"],
+  ["{ ok\n  ? fir^st\n  : second }", "first"],
+  ["ok ? first : sec^ond", "second"],
+  ["function f(a: number, nam^e: string) {}", "name"],
+  ["function f(nam^e?: string) {}", "name"],
+  ["class A { f() { siz^e = 1; } }", "size"],
+  ["class A { size = wid^th; }", "width"],
+  ["switch (x) { case siz^e: }", "size"],
+  ["if (siz^e < 3) {}", "size"],
+  ["(siz^e as number)", "size"],
+  ["siz^e!.toFixed", "size"],
+])("reads the TypeScript %j as the name %j", (source, expected) => {
+  expect(at(source, "typescript")).toMatchObject({ text: expected, member: false });
+});
+
+test.each([
+  "people.na^me",
+  "people?.na^me",
+  "people!.na^me",
+  "people\n  .na^me",
+  "people. /* all */ na^me",
+  "items[0].na^me",
+  "'abc'.len^gth",
+  "`${people.na^me}`",
+  "this.#na^me",
+  "({ na^me: 1 })",
+  "({ age: 2, na^me: 1 })",
+  "const { na^me: other } = person;",
+  "interface P { age: number; na^me: string }",
+  "interface P {\n  age: number\n  na^me?: string\n}",
+  "type P = {\n  na^me: string\n}",
+  "class A {\n  private readonly na^me = 1;\n}",
+  "class A extends B {\n  na^me;\n}",
+])("takes the TypeScript %j to name a member", (source) => {
+  expect(at(source, "typescript")).toMatchObject({ member: true });
+});
+
+test.each([
+  "// peo^ple",
+  "/* a\n peo^ple */",
+  "/* never closed peo^ple",
+  "'peo^ple'",
+  '"peo^ple"',
+  '"a \\" peo^ple"',
+  "`peo^ple ${x}`",
+  "`${x} peo^ple`",
+  "`\npeo^ple",
+  "`\\${peo^ple}`",
+  "/peo^ple/",
+  "/[/]peo^ple/",
+  "/a/g^i",
+  "peo^ple(1)",
+  "people.fi^nd(1)",
+  "con^st x = 1;",
+  "x instance^of Y",
+  "nu^ll",
+  "tr^ue",
+  "awa^it x",
+  "1^2",
+  "a ^+ b",
+])("has nothing to show in the TypeScript %j", (source) => {
+  expect(at(source, "typescript")).toBeNull();
 });
 
 test("a name is read by the rules of its language", () => {

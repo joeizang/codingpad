@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type * as monaco from "monaco-editor/editor/editor.api.js";
-import type { InspectableLanguage } from "./debugExpression";
+import type { DebugLanguage } from "./debugExpression";
 import { createDebugLookup, DebugHover } from "./DebugHover";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -19,7 +19,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
-function mount(source = SOURCE, language?: InspectableLanguage) {
+function mount(source = SOURCE, language?: DebugLanguage) {
   const handlers: Record<string, (event?: unknown) => void> = {};
   const on = (name: string) => (handler: (event?: unknown) => void) => {
     handlers[name] = handler;
@@ -101,6 +101,24 @@ test("reads Rust source by the rules of Rust", async () => {
     ...PAUSE, expression: "person", hover: true,
   });
   expect(screen.getByRole("tooltip")).toHaveTextContent('person"Ada"');
+});
+
+test("a TypeScript script's names are read by its own rules", async () => {
+  invoke.mockResolvedValue({ kind: "value", type: "string", value: '"Ada"', variablesReference: 0 });
+  const { point } = mount("const text = `hello ${$name}` + /quoted/.source; // greeting", "typescript");
+  for (const word of ["const", "hello", "quoted", "source", "greeting"]) {
+    point(word);
+    await wait();
+  }
+  expect(invoke).not.toHaveBeenCalled();
+  // The other `$` is the template's.
+  point("${");
+  await wait();
+  expect(invoke).not.toHaveBeenCalled();
+  point("name");
+  await wait();
+  expect(invoke).toHaveBeenCalledWith("debug_evaluate", { ...PAUSE, expression: "$name", hover: true });
+  expect(screen.getByRole("tooltip")).toHaveTextContent('$name"Ada"');
 });
 
 test("the pointer can move into the popover, and leaving closes it", async () => {

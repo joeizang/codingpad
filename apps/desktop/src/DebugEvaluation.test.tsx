@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { EvaluateBox } from "./DebugEvaluation";
-import type { InspectableLanguage } from "./debugExpression";
+import type { DebugLanguage } from "./debugExpression";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -74,9 +74,10 @@ test("shows a list value with its items", async () => {
   expect(screen.getByText("43")).toBeInTheDocument();
 });
 
-test.each<[InspectableLanguage, string]>([
+test.each<[DebugLanguage, string]>([
   ["csharp", "C# expression"],
   ["python", "Python expression"],
+  ["typescript", "TypeScript expression"],
 ])("asks for an expression in the script's language: %s", (language, placeholder) => {
   render(<EvaluateBox language={language} inspection={PAUSE} />);
   expect(screen.getByPlaceholderText(placeholder)).toBeInTheDocument();
@@ -110,6 +111,17 @@ test("leaves a Python object folded until it is asked for", async () => {
 
   expect(await screen.findByText("Person (2 fields)")).toBeInTheDocument();
   expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+test.each(["Array", "Uint8Array", "Map", "Set"])("shows a TypeScript %s with its items", async (type) => {
+  invoke.mockImplementation(async (command) =>
+    command === "debug_evaluate"
+      ? { kind: "value", type, value: `${type}(1)`, variablesReference: 7, indexedVariables: 1 }
+      : [{ name: "[0]", value: "41", type: "number", variablesReference: 0 }],
+  );
+  render(<EvaluateBox language="typescript" inspection={PAUSE} />);
+  await evaluate("items");
+  expect(await screen.findByText("41")).toBeInTheDocument();
 });
 
 test("evaluates Rust, showing a collection's items at once and a struct on request", async () => {

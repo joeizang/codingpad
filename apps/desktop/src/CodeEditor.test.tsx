@@ -941,32 +941,7 @@ test("editors without a debugger disable the glyph margin and ignore margin clic
   view.unmount();
 });
 
-test("a TypeScript editor has breakpoints without conditions, and leaves hover to the language server", () => {
-  const onEditBreakpoint = vi.fn();
-  render(
-    <CodeEditor
-      id="typescript"
-      language="typescript"
-      source="const total = 1;"
-      breakpoints={[{ line: 1 }]}
-      pausedLine={1}
-      inspection={{ scriptId: "typescript", generation: 1, frameId: 1 }}
-      onChange={vi.fn()}
-      onRun={vi.fn()}
-      onEditBreakpoint={onEditBreakpoint}
-    />,
-  );
-  const { editor, contextMenu } = mountEditor();
-  contextMenu({ event: { preventDefault: vi.fn() }, target: { type: 2, position: { lineNumber: 1 } } });
-  expect(onEditBreakpoint).not.toHaveBeenCalled();
-  const actions = editor.addAction.mock.calls.map(([action]) => action.id);
-  expect(actions).toContain("codingpad.toggleBreakpoint");
-  expect(actions).not.toContain("codingpad.editBreakpointCondition");
-  expect(actions).not.toContain("codingpad.addConditionalBreakpoint");
-  expect(invoke).not.toHaveBeenCalledWith("debug_scopes", expect.anything());
-});
-
-test.each(["csharp", "python"])("%s conditional and errored glyphs expose the expression and error while paused", (language) => {
+test.each(["csharp", "python", "typescript"])("%s conditional and errored glyphs expose the expression and error while paused", (language) => {
   const onEditBreakpoint = vi.fn();
   const onToggleBreakpoint = vi.fn();
   render(
@@ -1012,6 +987,8 @@ test.each([
   { language: "csharp", breakpoints: [{ line: 1 }], label: "Edit Breakpoint Condition…" },
   { language: "python", breakpoints: [], label: "Add Conditional Breakpoint…" },
   { language: "python", breakpoints: [{ line: 1 }], label: "Edit Breakpoint Condition…" },
+  { language: "typescript", breakpoints: [], label: "Add Conditional Breakpoint…" },
+  { language: "typescript", breakpoints: [{ line: 1 }], label: "Edit Breakpoint Condition…" },
 ])("$language offers $label in the context menu and via Shift+F9", ({ language, breakpoints, label }) => {
   const onEditBreakpoint = vi.fn();
   render(

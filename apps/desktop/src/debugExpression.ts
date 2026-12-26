@@ -1,8 +1,7 @@
-/** A language whose scripts can be debugged. */
-export type DebugLanguage = InspectableLanguage | "typescript";
+import { Syntax as ScriptSyntax } from "../../../kernels/typescript/debugSyntax";
 
-/** A language whose values can also be read at a pause. */
-export type InspectableLanguage = "csharp" | "rust" | "python";
+/** A language whose scripts can be debugged. */
+export type DebugLanguage = "csharp" | "rust" | "python" | "typescript";
 
 /** The name under the pointer in a script. */
 export type HoverExpression = {
@@ -15,6 +14,7 @@ export type HoverExpression = {
 /** A character of a name. */
 const IDENTIFIER = /[\p{L}\p{N}\p{M}\p{Pc}]/u;
 const CSHARP_IDENTIFIER = /[\p{L}\p{N}\p{M}\p{Pc}@]/u;
+const TYPESCRIPT_IDENTIFIER = /[\p{L}\p{N}\p{M}\p{Pc}$]/u;
 
 /** How to read a language. Rust has its own reader, for raw identifiers and macros. */
 type Syntax = {
@@ -314,7 +314,41 @@ function isPythonMember(before: string, after: string): boolean {
   return false;
 }
 
-const SYNTAX: Record<Exclude<InspectableLanguage, "rust">, Syntax> = {
+// Without `this`, which has a value, and words such as `type` that can name a variable.
+const TYPESCRIPT_KEYWORDS = new Set(
+  ("await break case catch class const continue debugger default delete do else enum export " +
+    "extends false finally for function if implements import in instanceof interface let new null " +
+    "package private protected public return static super switch throw true try typeof var void " +
+    "while with yield").split(" "),
+);
+
+/** Keeps the code within a template. */
+function typescriptCodeBefore(source: string, offset: number): string | null {
+  const { code } = new ScriptSyntax(source.slice(0, offset + 1));
+  let start = offset;
+  while (TYPESCRIPT_IDENTIFIER.test(code[start - 1] ?? "")) start -= 1;
+  // The name is blank in a literal, as is the end of a regular expression before its flags.
+  if (code[offset] === " " || (source[start - 1] === "/" && code[start - 1] === " " && source[start - 2] !== "*")) {
+    return null;
+  }
+  return code.slice(0, offset);
+}
+
+const CLASS_HEAD = /\b(?:class|interface)\b[^{};]*$/u;
+const CLASS_MEMBER =
+  /(?:[{};]|\n)\s*(?:(?:abstract|accessor|declare|override|private|protected|public|readonly|static)\s+)*$/u;
+
+function isTypescriptMember(before: string, after: string): boolean {
+  const code = before.trimEnd();
+  // `a.b`, `a?.b` and `#b`, but not `...b`.
+  if (/(^|[^.])\.$|#$/.test(code)) return true;
+  if (openBracket(code) !== "{") return false;
+  if (CLASS_MEMBER.test(before) && CLASS_HEAD.test(code.slice(0, openBrace(code)))) return true;
+  // `{ b: 1 }` and `{ a: number; b?: string }`, but not `a ? b : c`.
+  return /^\s*\??\s*:/.test(after) && (/[{,;]$/.test(code) || (/\n\s*$/.test(before) && !code.endsWith("?")));
+}
+
+const SYNTAX: Record<Exclude<DebugLanguage, "rust">, Syntax> = {
   csharp: {
     keywords: CSHARP_KEYWORDS,
     typeArguments: true,
@@ -327,9 +361,17 @@ const SYNTAX: Record<Exclude<InspectableLanguage, "rust">, Syntax> = {
     codeBefore: pythonCodeBefore,
     isMember: isPythonMember,
   },
+  typescript: {
+    keywords: TYPESCRIPT_KEYWORDS,
+    // Most types are no values, so nothing is found for them.
+    typeArguments: false,
+    codeBefore: typescriptCodeBefore,
+    isMember: isTypescriptMember,
+  },
 };
-/** The bracket still open at the end of Rust `code`. */
-function openRustBracket(code: string): string | undefined {
+
+/** The bracket still open at the end of `code`. */
+function openBracket(code: string): string | undefined {
   let depth = 0;
   for (let index = code.length - 1; index >= 0; index -= 1) {
     if (")]}".includes(code[index])) depth += 1;
@@ -348,7 +390,7 @@ function isRustMember(before: string, after: string): boolean {
   if (/(^|[^.])\.$|::$/.test(code)) return true;
   // A field of `Point { x: 1 }`, but not the parameter of `fn f(x: i32)`.
   return /^\s*:(?!:)/.test(after) && /[{,]$/.test(code) &&
-    openRustBracket(code) === "{" && !CLOSURE_PARAMETERS.test(code);
+    openBracket(code) === "{" && !CLOSURE_PARAMETERS.test(code);
 }
 
 function rustExpressionAt(source: string, offset: number, start: number, end: number): HoverExpression | null {
@@ -377,9 +419,11 @@ function rustExpressionAt(source: string, offset: number, start: number, end: nu
 export function debugExpressionAt(
   source: string,
   offset: number,
-  language: InspectableLanguage = "csharp",
+  language: DebugLanguage = "csharp",
 ): HoverExpression | null {
-  const identifier = language === "csharp" ? CSHARP_IDENTIFIER : IDENTIFIER;
+  const identifier = language === "csharp" ? CSHARP_IDENTIFIER
+    : language === "typescript" ? TYPESCRIPT_IDENTIFIER
+    : IDENTIFIER;
   if (!identifier.test(source[offset] ?? "")) return null;
   let start = offset;
   while (start > 0 && identifier.test(source[start - 1])) start -= 1;

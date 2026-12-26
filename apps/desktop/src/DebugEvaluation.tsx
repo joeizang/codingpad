@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
-import type { InspectableLanguage } from "./debugExpression";
+import type { DebugLanguage } from "./debugExpression";
 import { variableTree, type DapVariable, type VariableInspection } from "./DebugVariables";
 import { DumpTree, type Expand } from "./DumpTree";
 import type { DumpNode } from "./protocol";
@@ -8,7 +8,7 @@ import { languageLabel } from "./scriptLanguages";
 
 /** The host's answer to `debug_evaluate` and `debug_evaluate_expand`. */
 export type DebugEvaluation =
-  /** A hovered local or a Rust Evaluate result, read by the debug adapter; expands through DAP variables. */
+  /** A hovered local or a Rust or TypeScript Evaluate result, read by the debug adapter; expands through DAP variables. */
   | (Omit<DapVariable, "name" | "variablesReference"> & {
       kind: "value";
       variablesReference?: number;
@@ -25,6 +25,7 @@ const COLLECTION = new RegExp(
     /^System\.Collections\.Generic\.List<|\]$/,
     /^(Vec|VecDeque|BinaryHeap|HashMap|HashSet|BTreeMap|BTreeSet)</,
     /^(list|tuple|set|frozenset|deque|dict)$/,
+    /^(\w*Array|Buffer|Map|Set)$/,
   ].map((pattern) => pattern.source).join("|"),
 );
 
@@ -113,7 +114,7 @@ export function EvaluateBox({
   onEvaluated,
 }: {
   inspection?: VariableInspection;
-  language?: InspectableLanguage;
+  language?: DebugLanguage;
   /** Called once any evaluation has run, which may have changed the script's state. */
   onFinished?: () => void;
   /** Called as well if the pause and frame it was asked in are still shown. */

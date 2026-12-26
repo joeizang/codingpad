@@ -68,6 +68,19 @@ async function edit(expression: string) {
   return screen.getByRole("textbox", { name: `Edit watch ${expression}` });
 }
 
+test("shows a value that the debugger reads, such as one of TypeScript", async () => {
+  await show(<Watches initial={["scores", "missing"]} />);
+  await requests[0].resolve({
+    kind: "value", type: "Map", value: "Map(1)", variablesReference: 4, indexedVariables: 1,
+  });
+  expect(invoke).toHaveBeenCalledWith("debug_variables", {
+    scriptId: "s", generation: 1, reference: 4, start: 0, count: 1,
+  });
+  const failed = requests.find(({ expression }) => expression === "missing")!;
+  await failed.resolve({ kind: "error", message: "ReferenceError: missing is not defined" });
+  expect(within(rows()[1]).getByText("ReferenceError: missing is not defined")).toBeInTheDocument();
+});
+
 test("adds expressions, and ignores blank ones", async () => {
   await show(<Watches inspection={null} />);
   expect(screen.getByRole("button", { name: "Add watch" })).toBeDisabled();

@@ -2399,9 +2399,16 @@ test.each([
   expect(within(screen.getByRole("region", { name: "Results" })).getByRole("status")).toHaveTextContent("Finished");
 });
 
-test("a paused TypeScript script steps and shows its call stack, and isn't asked for its values", async () => {
+test("a paused TypeScript script steps and can be inspected in each frame", async () => {
   let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_scopes") {
+      return [{ name: "Local", expensive: false, namedVariables: 1, variablesReference: args?.frameId }];
+    }
+    if (command === "debug_variables") {
+      return [{ name: "total", type: "number", value: args?.reference === 2 ? "5" : "8", variablesReference: 0 }];
+    }
+    if (command === "debug_evaluate") return { kind: "value", type: "number", value: "42", variablesReference: 0 };
     if (command === "debug_script") {
       debugChannel = args?.onEvent as typeof debugChannel;
       return await new Promise(() => {});
@@ -2411,7 +2418,6 @@ test("a paused TypeScript script steps and shows its call stack, and isn't asked
 
   render(<App />);
   createScript("TypeScript");
-  expect(screen.queryByRole("button", { name: "Exceptions" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
   await waitFor(() => expect(debugChannel).toBeDefined());
   const frame = { column: 1, source: "/work/a+b/script.ts", script: true };
@@ -2426,12 +2432,26 @@ test("a paused TypeScript script steps and shows its call stack, and isn't asked
   }));
   pause(1, 3);
 
-  const panel = screen.getByRole("complementary", { name: "Debugger" });
-  expect(within(panel).getByRole("button", { name: /inner.*Ln 3/ })).toBeInTheDocument();
-  fireEvent.click(within(panel).getByRole("button", { name: /<top-level>/ }));
-  expect(within(panel).getByRole("button", { name: /<top-level>/ })).toHaveAttribute("aria-current", "true");
-  for (const name of ["Variables", "Watch", "Evaluate", "Exceptions"]) {
-    expect(within(panel).queryByRole("region", { name })).not.toBeInTheDocument();
+  const panel = within(screen.getByRole("complementary", { name: "Debugger" }));
+  const variables = within(panel.getByRole("region", { name: "Variables" }));
+  expect(await variables.findByText("8")).toBeInTheDocument();
+  expect(screen.getByTestId("editor-inspection")).toHaveTextContent("1:1");
+  fireEvent.click(panel.getByRole("button", { name: /<top-level>/ }));
+  expect(await variables.findByText("5")).toBeInTheDocument();
+  expect(screen.getByTestId("editor-inspection")).toHaveTextContent("1:2");
+
+  const watch = panel.getByRole("textbox", { name: "Expression to watch" });
+  fireEvent.change(watch, { target: { value: "total ?? 1" } });
+  fireEvent.submit(watch.closest("form")!);
+  expect(await within(panel.getByRole("region", { name: "Watch" })).findByText("42")).toBeInTheDocument();
+  const input = panel.getByPlaceholderText("TypeScript expression");
+  fireEvent.change(input, { target: { value: "total as number" } });
+  fireEvent.submit(input.closest("form")!);
+  expect(await within(panel.getByRole("region", { name: "Evaluate" })).findByText("42")).toBeInTheDocument();
+  for (const expression of ["total ?? 1", "total as number"]) {
+    expect(invoke).toHaveBeenCalledWith("debug_evaluate", expect.objectContaining({
+      frameId: 2, expression, hover: false,
+    }));
   }
 
   let generation = 1;
@@ -2444,8 +2464,6 @@ test("a paused TypeScript script steps and shows its call stack, and isn't asked
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(command, expect.objectContaining({ threadId: 1 })));
     pause(++generation, 3 + generation);
   }
-  const asked = invoke.mock.calls.map(([command]) => command);
-  for (const command of ["debug_scopes", "debug_variables", "debug_evaluate"]) expect(asked).not.toContain(command);
 });
 
 test("a paused Python script can be inspected like a C# one", async () => {
@@ -3034,7 +3052,7 @@ test.each(["Escape", "Cancel", "backdrop"])(
   },
 );
 
-test.each(["C#", "Python"] as const)("saving a new conditional %s breakpoint creates it, and cancelling an edit keeps the old condition", async (language) => {
+test.each(["C#", "Python", "TypeScript"] as const)("saving a new conditional %s breakpoint creates it, and cancelling an edit keeps the old condition", async (language) => {
   let finish: (value: { ok: boolean }) => void = () => {};
   invoke.mockImplementation(async (command: string) => {
     if (command === "debug_script") {
@@ -3069,7 +3087,10 @@ test.each(["C#", "Python"] as const)("saving a new conditional %s breakpoint cre
   await act(async () => finish({ ok: true }));
 });
 
-test("exceptions chosen before Debug go with it, and changes while debugging go to the debugger", async () => {
+test.each([
+  ["C#", "user-unhandled"],
+  ["TypeScript", "uncaught"],
+] as const)("%s exceptions chosen before Debug go with it, and changes while debugging go to the debugger", async (language, uncaughtFilter) => {
   let channel: { onmessage: (event: DebugEvent) => void } | undefined;
   let finishDebug: (value: { ok: boolean }) => void = () => {};
   let finishUpdate: (() => void) | undefined;
@@ -3086,7 +3107,7 @@ test("exceptions chosen before Debug go with it, and changes while debugging go 
     return undefined;
   });
   render(<App />);
-  createScript("C#");
+  createScript(language);
   const menu = () => screen.queryByRole("button", { name: "Exceptions" });
   const uncaught = () => screen.getByRole("checkbox", { name: "Uncaught exceptions" });
   const all = () => screen.getByRole("checkbox", { name: "All exceptions" });
@@ -3101,7 +3122,7 @@ test("exceptions chosen before Debug go with it, and changes while debugging go 
 
   fireEvent.keyDown(window, { key: "F5" });
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("debug_script", expect.objectContaining({
-    exceptionFilters: ["user-unhandled"],
+    exceptionFilters: [uncaughtFilter],
   })));
   // The panel has them now.
   expect(menu()).toBeNull();
@@ -3127,7 +3148,7 @@ test("exceptions chosen before Debug go with it, and changes while debugging go 
   updateError = "adapter gone";
   fireEvent.click(all());
   expect(invoke).toHaveBeenLastCalledWith("debug_set_exception_breakpoints", {
-    scriptId: expect.any(String), filters: ["user-unhandled"],
+    scriptId: expect.any(String), filters: [uncaughtFilter],
   });
   expect(await screen.findByText(/Could not update exceptions: adapter gone/)).toBeInTheDocument();
 

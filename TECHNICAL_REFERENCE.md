@@ -26,10 +26,10 @@ just bundle
 ```
 
 The installers land in `target/release/bundle/` (`appimage/`, `deb/`, `rpm/`,
-`nsis/`). The app embeds its Python and C# kernels and bundles the pinned C#,
-Python and Rust debug adapters, which `just bundle` downloads and verifies, so an
-installer is self-contained; it does not include Python for scripts, the .NET
-SDK, Rust, Bun or `uv`. A first
+`nsis/`). The app embeds its Python, C# and TypeScript kernels, the last with its
+own debug adapter, and bundles the pinned C#, Python and Rust debug adapters, which
+`just bundle` downloads and verifies, so an installer is self-contained; it does
+not include Python for scripts, the .NET SDK, Rust, Bun or `uv`. A first
 run offers **Install uv and run**, **Install .NET and run** or **Install Bun and
 run** when a toolchain is missing, or uses one you already have.
 
@@ -710,17 +710,18 @@ the rest still run. They run again:
 
 - at every pause, and when you select another frame
 - when you return to the tab while its script is still paused
-- after **Evaluate** runs an expression in C# or Python, which may have changed
-  their values (in Rust it can't)
+- after **Evaluate** runs an expression in C#, Python or TypeScript, which may have
+  changed their values (in Rust it can't)
 
 Adding or editing a watch runs only that one. Step and Continue wait for the
 watch being evaluated, and skip the ones after it.
 
-In C# and Python, a watch runs its code each time, so avoid expressions with
-side effects. Variables doesn't reload after a watch, and what a watch writes
-appears in **Results** under **Evaluate:** each time it runs. In Rust, a watch
-only reads memory. In C#, a watch that takes over five seconds is stopped, and
-the second time that happens the session ends.
+In C#, Python and TypeScript, a watch runs its code each time, so avoid
+expressions with side effects. Variables doesn't reload after a watch, and what a
+watch writes appears in **Results** each time it runs, under **Evaluate:** in C#
+and Python. In Rust, a watch only reads memory. In C#, a watch that takes over five
+seconds is stopped, and the second time that happens the session ends. In
+TypeScript, a watch that takes over 15 seconds ends the session.
 
 ### Adapter and availability
 
@@ -732,9 +733,9 @@ under `target/tools/dncdbg`. To override adapter discovery, set
 netcoredbg executable. The netcoredbg fallback takes precedence if both are set.
 
 Logpoints, hit counts, and set next statement are unavailable.
-[Python](#python-debugging-m10) and [Rust](#rust-debugging-m11) scripts can be
-debugged too, and TypeScript debugging is planned for 0.7 (D76). SQL scripts run
-through a connection and have no debugger. See the [C# kernel
+[Python](#python-debugging-m10), [Rust](#rust-debugging-m11) and
+[TypeScript](#typescript-debugging-m12) scripts can be debugged too. SQL scripts run
+through a connection and have no debugger (D76). See the [C# kernel
 protocol](docs/kernel-protocol.md#c-kernel-m20m23) for adapter and stepping
 details and [Hover and Evaluate](docs/kernel-protocol.md#hover-and-evaluate-m94)
 for expression and inspection details.
@@ -876,6 +877,107 @@ CODINGPAD_REQUIRE_RUST_DEBUGGER=1 cargo test -p codingpad-kernel-core --test rus
 
 See [Debugging Rust](docs/kernel-protocol.md#debugging-rust-m111) and
 [Inspecting a paused script](docs/kernel-protocol.md#inspecting-a-paused-script-m112)
+for how it works.
+
+## TypeScript debugging (M12)
+
+TypeScript scripts have the same debugger as C# (D79): breakpoints with optional
+conditions, Continue and stepping, the **Call stack**, **Variables**, hover,
+[**Watch**](#watch-expressions), **Evaluate** and **Exceptions**. The controls and
+shortcuts are those in [Breakpoints and stepping](#breakpoints-and-stepping). This
+section covers what is specific to TypeScript.
+
+A debug run uses the same Bun, packages, `db` and `secret()` as **Run**, in a
+disposable kernel of its own (D88). **Stop** ends it even while paused, and the warm
+Run kernel keeps its `cache()` values (D81). Bun's inspector can't see into workers,
+so the script runs on the kernel's main thread and not in a worker as under **Run**.
+That has some effects:
+
+- Breakpoints in a worker that the script starts are never hit.
+- `isMainThread` and `Bun.main` have other values than under **Run**.
+- Code runs more slowly than under **Run**, even without breakpoints.
+
+### Breakpoints, stepping and the call stack
+
+- **Breakpoints** on a line without code move to the next line that has some. One
+  that is set while the script is in a busy loop applies once the loop yields.
+- **Conditions** are TypeScript expressions without `await`, and any truthy value
+  stops. A condition that fails is marked in the margin and turned off for the run.
+  Conditions have no time limit, so use **Stop** if one never finishes.
+- **Just My Code** stops only in the script's own file. Packages, imported files, Bun
+  and CodingPad's helpers are stepped over, but a callback from them into the script
+  can still pause.
+- **Step over** on an `await` that has to wait goes on in the same function once the
+  value is ready. That slows the script by about 0.1 ms for each microtask until
+  then. If several calls of one async function are running, the step can end in
+  another of them.
+- **The call stack** no longer has the callers of an async function once it has
+  waited for something.
+
+### Break on TypeScript exceptions
+
+**Exceptions** offers the same choices as in [C#](#break-on-exceptions), with other
+rules for async code. Each error pauses once, although every `await` it passes
+throws it again.
+
+- **All exceptions** pauses where the script throws, or where it called the code that
+  threw. An error that a package or an imported file catches itself doesn't pause.
+- **Uncaught exceptions** pauses there too if nothing on the call stack catches the
+  error. Once an async function has waited, it pauses at the `await` that lets the
+  error go. To see where it was thrown, choose **All exceptions**.
+- **Uncaught exceptions** misses a promise that is rejected later and never awaited.
+  It also pauses for an async function that throws before it has waited, even if the
+  promise's `.catch()` handles the error.
+
+### Inspect TypeScript values and evaluate expressions
+
+**Variables** has the groups **Local**, **Closure** and **Top level**, and leaves
+out what the script imports. Listing runs no getters, which show as `[Accessor]`, and
+no proxy traps. An error's own `toString` is the exception. Arrays, maps and sets load
+in pages of 100, but an array of over 100 items doesn't list its other properties.
+Hover only looks up a name in these variables.
+
+**Evaluate** and **Watch** take a TypeScript expression, remove its types and run it
+in the selected frame. It can call the script's functions, assign to variables and
+use `dump`. Its limits:
+
+- It refuses statements, `await` and private names such as `#total`, which Variables
+  does show.
+- It can read an import only if the script uses it, because Bun drops the others.
+- Expressions can have up to 4,000 UTF-8 bytes.
+- Nothing can interrupt it, so one that takes over 15 seconds ends the session.
+- Output appears in **Results** without the **Evaluate:** label.
+
+Neither breakpoints nor exceptions pause while it runs.
+
+### Built-in adapter
+
+CodingPad embeds a debug adapter of its own (D88), `debugBridge.ts` in
+[kernels/typescript](kernels/typescript). It translates between the Debug Adapter
+Protocol and Bun's WebKit Inspector Protocol, and runs on the Bun that runs the
+script. There is no adapter to fetch, bundle or override, and as it is CodingPad's
+own code, [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has no entry for it. The
+[M12.0 spike](docs/m12-typescript-debug-spike.md) explains why Bun's own adapter
+isn't used.
+
+Whoever reaches the inspector can run code as you. On Linux it uses a Unix socket
+with mode `0600` in a folder that only you can open. On Windows, Bun listens on a
+loopback WebSocket with a random port and path. That keeps out web pages, but the
+path is on the debug kernel's command line, so a program that can read that could
+connect.
+
+The inspector protocol has no compatibility promise, so a new Bun release can break
+debugging. CI runs the tests on Linux and Windows with the Bun version pinned in
+[ci.yml](.github/workflows/ci.yml).
+
+The TypeScript debugger tests are skipped when Bun is missing. Set
+`CODINGPAD_REQUIRE_TYPESCRIPT_DEBUGGER=1` to make them fail instead, as CI does:
+
+```sh
+CODINGPAD_REQUIRE_TYPESCRIPT_DEBUGGER=1 cargo test -p codingpad-kernel-core --test typescript_debug --locked
+```
+
+See [Debugging TypeScript](docs/kernel-protocol.md#debugging-typescript-m121-m122)
 for how it works.
 
 ## Connection schema
@@ -1132,7 +1234,7 @@ Changing a secret takes effect on the next run of each script.
 - `crates/kernel-core`: Rust kernel supervisor, independent of the window
 - `kernels/python`: Python stdio kernel
 - `kernels/csharp`: C# stdio kernel and pinned Roslyn dependency
-- `kernels/typescript`: Bun kernel, worker and dump renderer
+- `kernels/typescript`: Bun kernel, worker, dump renderer and debug adapter
 - `runtimes/dotnet/CodingPad`: bundled C# `.Dump()` extension library
 - `runtimes/python/codingpad`: bundled `dump()` helper (no registry download)
 - `runtimes/typescript/codingpad`: bundled TypeScript helper and its declarations

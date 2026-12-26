@@ -563,6 +563,8 @@ export default function App() {
       ? clampDebugWidth(stored)
       : DEFAULT_DEBUG_WIDTH;
   });
+  // The same width for a drag, whose handler outlives the render it began in.
+  const chosenDebugWidth = useRef(debugWidth);
   const [workspaceSize, setWorkspaceSize] = useState({ width: 0, height: 0 });
   const [copyFeedback, setCopyFeedback] = useState<{
     scriptId: string;
@@ -1393,8 +1395,17 @@ export default function App() {
   const effectiveDebugWidth = clampDebugWidth(debugWidth, debugBounds);
 
   function chooseDebugWidth(value: number) {
+    chosenDebugWidth.current = value;
     setDebugWidth(value);
     writeStored(DEBUG_WIDTH_KEY, String(value));
+  }
+
+  // A resize that moves nothing must not replace the chosen width with the
+  // clamped one on screen.
+  function resizeDebugTo(next: number, bounds = debugBounds) {
+    const value = clampDebugWidth(next, bounds);
+    if (value === clampDebugWidth(chosenDebugWidth.current, bounds)) return;
+    chooseDebugWidth(value);
   }
 
   function recordTablePage(
@@ -1520,11 +1531,9 @@ export default function App() {
     const startX = event.clientX;
     const startWidth = effectiveDebugWidth;
     trackPointer(event, (moved) => {
-      chooseDebugWidth(
-        clampDebugWidth(
-          startWidth + startX - moved.clientX,
-          debugWidthBounds(area.getBoundingClientRect().width),
-        ),
+      resizeDebugTo(
+        startWidth + startX - moved.clientX,
+        debugWidthBounds(area.getBoundingClientRect().width),
       );
     });
   }
@@ -2408,7 +2417,7 @@ export default function App() {
                     }[event.key];
                     if (next === undefined) return;
                     event.preventDefault();
-                    chooseDebugWidth(clampDebugWidth(next, debugBounds));
+                    resizeDebugTo(next);
                   }}
                 />
               )}

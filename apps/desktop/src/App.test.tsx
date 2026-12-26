@@ -2687,6 +2687,56 @@ test("the debug panel narrows with the window and gets its chosen width back", a
   expectDebugWidth(splitter, 300);
 });
 
+test.each([
+  ["at its limit", 510, 229, ["ArrowLeft", "End"]],
+  ["with no room to resize", 241, 100, ["ArrowLeft", "ArrowRight", "Home", "End"]],
+])("keys that cannot move the debug panel %s keep its chosen width", async (_, narrow, shown, keys) => {
+  localStorage.setItem(DEBUG_WIDTH_KEY, "500");
+  const { splitter, resizeWindow } = await startDebuggingAt(narrow);
+  expectDebugWidth(splitter, shown);
+
+  for (const key of keys) {
+    fireEvent.keyDown(splitter, { key });
+    expectDebugWidth(splitter, shown);
+    expect(localStorage.getItem(DEBUG_WIDTH_KEY)).toBe("500");
+  }
+  resizeWindow(1000);
+  expectDebugWidth(splitter, 500);
+});
+
+test("dragging a narrowed debug panel past its limit keeps its chosen width", async () => {
+  localStorage.setItem(DEBUG_WIDTH_KEY, "500");
+  const { splitter, resizeWindow } = await startDebuggingAt(510);
+  expectDebugWidth(splitter, 229);
+
+  fireEvent.pointerDown(splitter, { pointerId: 7, clientX: 500 });
+  fireEvent.pointerMove(splitter, { pointerId: 7, clientX: 400 });
+  fireEvent.pointerUp(splitter, { pointerId: 7 });
+  expectDebugWidth(splitter, 229);
+  expect(localStorage.getItem(DEBUG_WIDTH_KEY)).toBe("500");
+  resizeWindow(1000);
+  expectDebugWidth(splitter, 500);
+});
+
+test("resizing a narrowed debug panel within its limits chooses the new width", async () => {
+  localStorage.setItem(DEBUG_WIDTH_KEY, "500");
+  const { splitter } = await startDebuggingAt(510);
+
+  // Out and back in one drag: the panel follows the pointer both ways.
+  fireEvent.pointerDown(splitter, { pointerId: 7, clientX: 500 });
+  fireEvent.pointerMove(splitter, { pointerId: 7, clientX: 519 });
+  expectDebugWidth(splitter, 210);
+  expect(localStorage.getItem(DEBUG_WIDTH_KEY)).toBe("210");
+  fireEvent.pointerMove(splitter, { pointerId: 7, clientX: 500 });
+  expectDebugWidth(splitter, 229);
+  fireEvent.pointerUp(splitter, { pointerId: 7 });
+  expect(localStorage.getItem(DEBUG_WIDTH_KEY)).toBe("229");
+
+  fireEvent.keyDown(splitter, { key: "ArrowRight" });
+  expectDebugWidth(splitter, 209);
+  expect(localStorage.getItem(DEBUG_WIDTH_KEY)).toBe("209");
+});
+
 test.each(["paused", "running"])("Stop clears %s debug state and ignores a late pause", async (state) => {
   let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
   let finishDebug: (() => void) | undefined;

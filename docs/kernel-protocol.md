@@ -995,8 +995,9 @@ measurements behind this design.
 - **Hover** looks a name up in the variables read for the frame.
 - **Evaluate** removes types with Bun's transpiler and runs the expression in the
   frame. It can use `dump`, but not `await` or statements. Neither a breakpoint nor
-  an exception pauses in it. A promise that it makes doesn't end the run when it is
-  rejected. One that takes over 15 seconds can't be interrupted, so it ends the
+  an exception pauses in it. A promise that a call in it returns doesn't end the run
+  when it is rejected, but one that is only read, as in `p` or `a.p`, still does. An
+  evaluation that takes over 15 seconds can't be interrupted, so it ends the
   debug session.
 - **Conditions.** Bun checks them itself and ignores one that throws. So it is given
   a call to `debugHelper.ts` in the kernel, which reports the failure as
@@ -1006,9 +1007,13 @@ measurements behind this design.
   step's own pauses through.
 - **Exceptions.** `all` pauses where an error is thrown. `uncaught` does so if Bun
   finds no `catch` on the stack. The callers of an async function are no longer there
-  once it has waited, so its error pauses at the `await` that lets it go. Each error is shown once, though `await` throws it
-  again. An error that other code catches itself isn't shown. Bun's own Just My Code
-  loses the error, so it is off while a filter is on, except for a step into a call.
+  once it has waited, so its error pauses at the `await` that lets it go. Each error
+  is shown once on its way, though every `await` it passes throws it again. A `catch`
+  ends that way: the same value thrown once more is another exception, as is the same
+  promise awaited again. If nothing in the script catches it, as with `.catch()`, one
+  at the same place is another unless fewer functions are left waiting for it. An
+  error that other code catches itself isn't shown. Bun's own Just My Code loses the
+  error, so it is off while a filter is on, except for a step into a call.
 
 Limits:
 
@@ -1023,6 +1028,8 @@ Limits:
 - Variables and hover leave out what a script imports. Evaluate can read it if the
   script uses it, as Bun drops other imports.
 - An array of over 100 items doesn't list what it has besides them.
+- Evaluate can't tell a promise that a call makes from one that it only returns, as in
+  `getPromise()`, so neither ends the run when it is rejected.
 - Evaluate can't read a private `#name`, though Variables shows it.
 - `uncaught` doesn't pause for a promise that is rejected later and never awaited.
   It does for an async function that throws before it has waited, even if only the

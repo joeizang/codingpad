@@ -3083,3 +3083,199 @@ for (;;) {
     let _ = timeout(WAIT, session.run).await.unwrap();
     supervisor.shutdown().await;
 }
+
+/// Evaluate and Watch must not handle a rejection for the script.
+#[tokio::test]
+async fn typescript_debug_evaluating_a_promise_leaves_its_rejection_to_the_script() {
+    if skip_without_bun("typescript_debug_evaluating_a_promise_leaves_its_rejection_to_the_script")
+    {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"const p = Promise.reject(new Error("boom"));
+const kept = { p, all: [p] };
+const yes = () => true;
+await Bun.sleep(20);
+console.log("after", kept, yes);
+"#;
+    for expression in [
+        None,
+        Some("p"),
+        Some("(p as Promise<never>)!"),
+        Some("kept.p"),
+        Some("kept.all[Number(false)]"),
+        Some("yes() && p"),
+        Some("yes() ? p : null"),
+        Some("(yes(), p)"),
+    ] {
+        let mut session = Session::start(&supervisor, "rejected", source, None, &[4]);
+        let pause = session.pause_at(4).await;
+        if let Some(expression) = expression {
+            assert_eq!(session.value(&pause, expression).await, "Promise");
+        }
+        session.resume().await;
+        let output = session.finish().await;
+        assert!(!output.ok, "{expression:?}");
+        assert!(output.stderr.contains("boom"), "{expression:?}");
+        assert_eq!(output.stdout, "", "{expression:?}");
+    }
+
+    // One that the evaluation makes is nobody else's to handle.
+    let source = source.replace("Promise.reject(new Error(\"boom\"))", "Promise.resolve()");
+    let mut session = Session::start(&supervisor, "rejected", &source, None, &[4]);
+    let pause = session.pause_at(4).await;
+    for expression in [
+        "Promise.reject(1)",
+        "new Promise((_, reject) => reject(2))",
+        "p.then(() => { throw 3; })",
+        "null ?? (async () => { throw 4; })()",
+    ] {
+        assert_eq!(session.value(&pause, expression).await, "Promise");
+    }
+    session.resume().await;
+    let output = session.finish_ok().await;
+    assert!(output.stdout.starts_with("after"), "{}", output.stdout);
+    supervisor.shutdown().await;
+}
+
+/// Each exception pauses, even if the script throws the same value again. Only what
+/// passes one on doesn't pause for it once more.
+#[tokio::test]
+async fn typescript_debug_pauses_on_every_exception_with_the_same_value() {
+    if skip_without_bun("typescript_debug_pauses_on_every_exception_with_the_same_value") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"const shared = new Error("shared");
+for (let i = 0; i < 3; i++) {
+  try { await Promise.reject("same"); } catch {}
+  try { await Promise.reject(42); } catch {}
+  try { await Promise.reject(shared); } catch {}
+}
+async function rejects() {
+  await Promise.reject(shared);
+}
+async function passes() {
+  try { await rejects(); } finally { await 1; }
+}
+for (let i = 0; i < 2; i++) {
+  try { await passes(); } catch {}
+}
+for (let i = 0; i < 2; i++) {
+  await passes().catch(() => {});
+}
+async function recursive(depth: number) {
+  await Bun.sleep(1);
+  if (depth === 0) throw shared;
+  await recursive(depth - 1);
+}
+for (let i = 0; i < 2; i++) {
+  try { await recursive(14); } catch {}
+}
+function* generator() {
+  yield 1;
+  throw shared;
+}
+for (let i = 0; i < 2; i++) {
+  try { for (const _ of generator()) {} } catch {}
+}
+for (let i = 0; i < 2; i++) {
+  try { await new Promise(() => { throw shared; }); } catch {}
+}
+Error.prepareStackTrace = () => { console.log("ran the script's code"); };
+try { await rejects(); } catch {}
+console.log("done", Error.stackTraceLimit);
+"#;
+    let line = |text: &str| line_of(source, text);
+    let mut expected = Vec::new();
+    for _ in 0..3 {
+        expected.extend([
+            line("reject(\"same\")"),
+            line("reject(42)"),
+            line("reject(shared); }"),
+        ]);
+    }
+    let rejects = line("  await Promise.reject(shared);");
+    expected.extend([rejects; 4]);
+    expected.extend([line("if (depth === 0)"); 2]);
+    expected.extend([line("  throw shared;"); 2]);
+    expected.extend([line("new Promise(() =>"); 2]);
+    expected.push(rejects);
+
+    let mut session = Session::start_with(&supervisor, "same", source, None, &[], &["all"]);
+    let mut seen = Vec::new();
+    while let Some(pause) = session.pause_or_end().await {
+        assert_eq!(pause.reason, "exception");
+        seen.push(pause.frames[0].line.unwrap());
+        session.resume().await;
+    }
+    assert_eq!(seen, expected);
+    assert_eq!(session.finish_ok().await.stdout, "done 10\n");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_hides_what_bun_adds_for_decorators_in_a_function() {
+    if skip_without_bun("typescript_debug_hides_what_bun_adds_for_decorators_in_a_function") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"function dec(..._: any[]): any {}
+function f() {
+  const _init$9 = "mine", $1 = 1, a$2 = 2;
+  @dec
+  class A {
+    @dec method() {}
+    @dec accessor size = 1;
+    @dec static #hidden = 2;
+  }
+  const after = 1;
+  const inner = () => {
+    console.log(after, A, _init$9, $1, a$2);
+  };
+  inner();
+}
+f();
+"#;
+    let lines = [line_of(source, "inner();"), line_of(source, "console.log")];
+    let mut session = Session::start(&supervisor, "decorators", source, None, &lines);
+    for (line, scope) in lines.into_iter().zip(["Local", "Closure"]) {
+        let pause = session.pause_at(line).await;
+        let scopes = session.variables(&pause, 0).await;
+        assert_eq!(scopes[0].0, scope);
+        let mut names: Vec<_> = scopes[0]
+            .1
+            .iter()
+            .map(|row| row.split(" = ").next().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["$1", "A", "_init$9", "a$2", "after", "inner"]);
+        assert_eq!(session.hover(&pause, "_init$9").await["value"], "\"mine\"");
+        session.resume().await;
+    }
+    session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+/// The bridge puts these in code of its own.
+#[tokio::test]
+async fn typescript_debug_conditions_can_have_any_text() {
+    if skip_without_bun("typescript_debug_conditions_can_have_any_text") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let odd = "</script> \u{2028}\u{2029} \\ \" ' ` ${1} */ //";
+    let failing = format!("missing({})", json!(odd));
+    let invalid = format!("{} +", json!(odd));
+    let breakpoints = [when(4, &failing), when(5, &invalid)];
+    let mut session = Session::start_with(&supervisor, "odd", LOOP, None, &breakpoints, &[]);
+    assert!(session.pause_or_end().await.is_none());
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "total 4950\n");
+    assert_eq!(output.failed.len(), 2, "{:?}", output.failed);
+    assert_eq!(output.failed[0].0, 4);
+    assert!(output.failed[0].1.starts_with("ReferenceError: "));
+    assert_eq!(output.failed[1].0, 5);
+    assert!(output.failed[1].1.starts_with("SyntaxError: "));
+    supervisor.shutdown().await;
+}

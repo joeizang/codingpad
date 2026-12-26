@@ -37,7 +37,8 @@ function slots(value: object, names: Iterable<PropertyKey>) {
 /** `report` sends the supervisor a condition that failed. */
 export function debugHelper(report: (failure: Failure) => void) {
   const failed = new Set<string>();
-  const shown = new WeakSet<object>();
+  const identities = new WeakMap<object, number>();
+  let lastIdentity = 0;
   let watched: number[] = [];
   return {
     /** For Evaluate, as Bun drops the script's own import if nothing uses it. */
@@ -77,11 +78,24 @@ export function debugHelper(report: (failure: Failure) => void) {
     },
     date(value: Date) { return apply(toISOString, value, []); },
 
-    /** Whether the debugger has paused on this very error before. */
-    seen(error: object) {
-      if (shown.has(error)) return true;
-      shown.add(error);
-      return false;
+    /** A number that only this very error has. */
+    identify(error: object) {
+      let identity = identities.get(error);
+      if (identity === undefined) identities.set(error, identity = ++lastIdentity);
+      return identity;
+    },
+    /** How many functions are on the stack or, as far as Bun knows, waiting for those that are. */
+    stackDepth() {
+      const { stackTraceLimit, prepareStackTrace } = Error;
+      try {
+        Error.stackTraceLimit = Infinity;
+        // The script's own would run here.
+        Error.prepareStackTrace = undefined;
+        return new Error().stack?.split("\n").length ?? 0;
+      } finally {
+        Error.stackTraceLimit = stackTraceLimit;
+        Error.prepareStackTrace = prepareStackTrace;
+      }
     },
     describe(error: unknown) {
       const { type, message, causes } = errorDetails(error, "", "");

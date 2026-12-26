@@ -6,7 +6,7 @@ import { createServer, type Socket } from "node:net";
 import { resolve } from "node:path";
 import { inspectorUrl, withoutBanner } from "./debugBanner.ts";
 import { SourceMap, externalScripts, sameScript } from "./debugSource.ts";
-import { Syntax, type Declaration } from "./debugSyntax.ts";
+import { Syntax, returnsCall, type Declaration } from "./debugSyntax.ts";
 import { Values, type Row, type Variable } from "./debugValues.ts";
 
 const WINDOWS = process.platform === "win32";
@@ -283,8 +283,8 @@ class Bridge {
   /** What Bun has been told last. */
   #exceptionState = "none";
   #blackboxed = false;
-  /** The last error shown that isn't an object, and so can't be recognized as the same one. */
-  #lastPrimitive: unknown;
+  /** The errors that will be thrown again, by `#identify`. Each has the places it has paused at, with how deep the stack was. */
+  #propagating = new Map<string, Map<string, number>>();
   /** The changes to breakpoints still being made. Nothing resumes before them. */
   #applying: Promise<void> = Promise.resolve();
 
@@ -620,18 +620,50 @@ class Bridge {
     } else if (this.#exceptionState === "all" && !escapes(script, stack)) {
       return false;
     }
-    // An `await` throws again what the function it waits for has thrown.
-    const { lineNumber, columnNumber } = stack[0].raw.location;
-    const throws = frames[0].script && script.syntax.statement(lineNumber, columnNumber).throws;
-    return !await this.#seen(error) || throws;
+    const { callFrameId, location: { lineNumber, columnNumber } } = stack[0].raw;
+    const place = locationKey(lineNumber, columnNumber);
+    const [id, depth, continues] = await Promise.all([
+      this.#identify(error), this.#stackDepth(callFrameId), this.#isThrownAgain(frames),
+    ]);
+    // An `await` throws again what the function it waits for has thrown. In a
+    // function that calls itself it does so at one place after another, each with
+    // less left to wait for it. Otherwise the same place has a new exception, even
+    // if the script throws the same value.
+    const places = this.#propagating.get(id);
+    const previous = places?.get(place);
+    const again = places !== undefined && (previous === undefined || depth < previous);
+    if (continues) this.#propagating.set(id, (again ? places : new Map<string, number>()).set(place, depth));
+    else this.#propagating.delete(id);
+    return !again || frames[0].script && script.syntax.statement(lineNumber, columnNumber).throws;
   }
 
-  async #seen(error: Json): Promise<boolean> {
-    if (error.objectId && error.type !== "symbol") return (await this.#values.call("seen", error, [], true)).value;
-    const primitive = JSON.stringify([error.type, error.value, error.description]);
-    const seen = this.#lastPrimitive === primitive;
-    this.#lastPrimitive = primitive;
-    return seen;
+  /** What is the same only for the same object, or for equal values that aren't objects. */
+  async #identify(error: Json): Promise<string> {
+    if (error.objectId && error.type !== "symbol") return `object ${(await this.#values.call("identify", error, [], true)).value}`;
+    return JSON.stringify([error.type, error.value, error.description]);
+  }
+
+  /** How many functions are on the stack or waiting for those that are. */
+  async #stackDepth(callFrameId: string): Promise<number> {
+    const { result } = await this.#inspector.send("Debugger.evaluateOnCallFrame", {
+      callFrameId, expression: `${HELPER}.stackDepth()`, returnByValue: true, doNotPauseOnExceptionsAndMuteConsole: true,
+    });
+    return result.value;
+  }
+
+  /** Whether an exception will be thrown again, by what awaits a function or reads from a generator, rather than be caught. */
+  async #isThrownAgain(frames: Frame[]): Promise<boolean> {
+    for (const [index, { raw: { functionName, location: { scriptId, lineNumber, columnNumber } } }] of frames.entries()) {
+      if (!this.#urls.get(scriptId)?.url) {
+        // Bun's own. The first two make a rejected promise of it.
+        if (functionName === "Promise" || functionName === "try" || index > 0 && functionName === "generatorResume") return true;
+        continue;
+      }
+      const syntax = scriptId === this.#script!.id ? this.#script!.syntax : await this.#externalSyntax(scriptId);
+      if (syntax?.catches(lineNumber, columnNumber)) return false;
+      if (syntax?.functionAt(lineNumber, columnNumber)?.async) return true;
+    }
+    return true;
   }
 
   async #externalSyntax(scriptId: string): Promise<Syntax | undefined> {
@@ -887,6 +919,8 @@ class Bridge {
       for (const row of rows) {
         // Bun also has numbered variables of its own there, and private names.
         if (!/^[\p{ID_Start}$_]/u.test(row.name) || row.name === "arguments") continue;
+        // Those for decorators have names such as `_dec$3`, which a script could have too.
+        if (/^_.*\$\d+$/u.test(row.name) && !this.#script!.map.mentions(row.name)) continue;
         // A class at the top level is once more in a scope around its methods.
         const repeated = type === "nestedLexical" && place === locationKey(0, 0)
           && row.remote?.subtype === "class" && declared.get(row.name) === "class";
@@ -935,16 +969,16 @@ class Bridge {
       const row = (await this.#readScopes(frame)).flatMap(({ rows }) => rows).find(({ name }) => name === expression);
       return row ? answer(await this.#values.describe(row)) : {};
     }
-    const code = withDump(toJavaScript(expression));
-    const { result, wasThrown } = await this.#values.evaluate(frame.raw.callFrameId, code);
+    const code = toJavaScript(expression);
+    const { result, wasThrown } = await this.#values.evaluate(frame.raw.callFrameId, withDump(code));
     // It can have changed anything.
     this.#scopes.clear();
     if (wasThrown) {
       const { type, message } = await this.#describeError(result);
       throw new Error(message ? `${type}: ${message}` : type);
     }
-    // One that the script made must still end the run if nothing handles it.
-    if (result.className === "Promise" && code.includes("(")) await this.#values.call("handle", result);
+    // One that the script has must still end the run if nothing handles it.
+    if (result.className === "Promise" && returnsCall(code)) await this.#values.call("handle", result);
     return answer(await this.#values.describe({ name: expression, remote: result }));
   }
 
@@ -1199,11 +1233,17 @@ function conditionFor(id: number, { version, breakpoints }: Wanted) {
     try {
       code = toJavaScript(condition);
     } catch (error) {
-      code = `${HELPER}.invalid(${JSON.stringify((error as Error).message)})`;
+      code = `${HELPER}.invalid(${literal((error as Error).message)})`;
     }
     return `() => ${code}`;
   });
-  return `${HELPER}.stops(${id}, [${tests.join(", ")}], () => (${JSON.stringify({ version, breakpoints })}))`;
+  return `${HELPER}.stops(${id}, [${tests.join(", ")}], () => (${literal({ version, breakpoints })}))`;
+}
+
+/** Data as JavaScript, without the characters that JSON allows and code around it could take for its own. */
+function literal(data: unknown) {
+  return JSON.stringify(data)
+    .replace(/[<>\u2028\u2029]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 /** The answer no longer matters once the kernel has exited. */

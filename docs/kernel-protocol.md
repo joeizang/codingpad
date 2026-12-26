@@ -531,13 +531,14 @@ it resumes. Editing the condition or starting another run retries it.
 `debug_script` takes `exceptionFilters`, and
 `debug_set_exception_breakpoints({scriptId, filters})` replaces them while
 debugging, through the same startup queue as breakpoints. They are the adapter's
-own filter names: `user-unhandled` and `all` for C#, and `rust_panic` for Rust.
+own filter names: `user-unhandled` and `all` for C#, `uncaught` and `all` for
+TypeScript, and `rust_panic` for Rust.
 The desktop offers none for Python yet.
 The host sends DAP `setExceptionBreakpoints` after `setBreakpoints` and before
 `configurationDone`, and only when the filters differ from the last ones sent. It
 refuses a filter the adapter hasn't advertised.
 
-The desktop sends `["all"]` alone when both C# choices are on: with both filters,
+The desktop sends `["all"]` alone when both choices are on: with both filters,
 dncdbg pauses twice on one uncaught exception.
 
 On a stop with reason `exception`, the host pauses at the topmost script frame
@@ -568,7 +569,7 @@ nothing to show, or one of:
 
 | `kind` | Fields | Meaning |
 |---|---|---|
-| `value` | `value`, `type`, `variablesReference`, `namedVariables`, `indexedVariables` | Hover only: a local, parameter or `this`. It expands through `debug_variables`, like the Variables view. |
+| `value` | `value`, `type`, `variablesReference`, `namedVariables`, `indexedVariables` | A hovered local, parameter or `this`, or an Evaluate result for Rust and TypeScript. It expands through `debug_variables`, like the Variables view. |
 | `dump` | `node` | An Evaluate result. `node` is a dump node with the usual budgets. |
 | `message` | `message` | The expression ran and returned no value: `(no value)`. |
 | `error` | `message` | The expression did not compile, or threw, or could not be run. The session continues. |
@@ -940,7 +941,7 @@ dump(status);
 status.value = "Ready";
 ```
 
-### Debugging TypeScript (M12.1)
+### Debugging TypeScript (M12.1, M12.2)
 
 Bun has no debug adapter, so CodingPad embeds one. `debugBridge.ts` speaks DAP
 on stdio to the supervisor and Bun's WebKit inspector protocol to a debug kernel,
@@ -980,8 +981,34 @@ measurements behind this design.
   does from the JavaScript that Bun printed, and ignores text and comments.
 - **Scope positions.** Bun 1.4 counts them from 1 and Bun 1.5 from 0. The kernel
   pauses once in a known function before the script so the bridge can measure this.
-- **After the run.** The debugger lets go before results are expanded, so a
-  breakpoint in a getter or an iterator doesn't pause there.
+- **After the run.** The debugger lets go before results are expanded, so neither a
+  breakpoint nor an exception in a getter or an iterator pauses there.
+- **Variables.** Bun lists a function's variables, but not those of a module's top
+  level. `debugSyntax.ts` finds the names that the script declares there, and the
+  bridge reads each in the paused frame. That expression uses no other name, as a
+  script can declare `Object` or `globalThis`. Scopes are Local, Closure and Top
+  level, which starts folded in a function. Names that Bun or CodingPad made up are
+  left out, as are a variable before its declaration and one that another of its
+  name hides. `debugValues.ts` describes values and reads them a page at a time.
+  An accessor shows as `[Accessor]`, and listing runs neither getters nor a proxy's
+  traps. An error is the exception: Bun describes it with its own `toString`.
+- **Hover** looks a name up in the variables read for the frame.
+- **Evaluate** removes types with Bun's transpiler and runs the expression in the
+  frame. It can use `dump`, but not `await` or statements. Neither a breakpoint nor
+  an exception pauses in it. A promise that it makes doesn't end the run when it is
+  rejected. One that takes over 15 seconds can't be interrupted, so it ends the
+  debug session.
+- **Conditions.** Bun checks them itself and ignores one that throws. So it is given
+  a call to `debugHelper.ts` in the kernel, which reports the failure as
+  `breakpoint_error` and doesn't try that condition again. The helper is a global
+  with a random name that isn't enumerable. A step stops on a line whose condition
+  is false, though Bun allows only one breakpoint at a place: the helper lets the
+  step's own pauses through.
+- **Exceptions.** `all` pauses where an error is thrown. `uncaught` does so if Bun
+  finds no `catch` on the stack. The callers of an async function are no longer there
+  once it has waited, so its error pauses at the `await` that lets it go. Each error is shown once, though `await` throws it
+  again. An error that other code catches itself isn't shown. Bun's own Just My Code
+  loses the error, so it is off while a filter is on, except for a step into a call.
 
 Limits:
 
@@ -993,9 +1020,15 @@ Limits:
 - The inspector doesn't tell concurrent calls of one async function apart, so a
   step can end in another of them.
 - A breakpoint set while the script is in a busy loop applies once it yields.
-- Conditional breakpoints, exceptions, Variables, Watch, Evaluate and hover
-  aren't available for TypeScript yet. The bridge refuses a breakpoint with a
-  condition rather than pausing where it was told not to.
+- Variables and hover leave out what a script imports. Evaluate can read it if the
+  script uses it, as Bun drops other imports.
+- An array of over 100 items doesn't list what it has besides them.
+- Evaluate can't read a private `#name`, though Variables shows it.
+- `uncaught` doesn't pause for a promise that is rejected later and never awaited.
+  It does for an async function that throws before it has waited, even if only the
+  promise's `catch()` handles that.
+- While stepping into a call, an exception thrown by code outside the script isn't
+  shown.
 
 ## Rust kernel
 

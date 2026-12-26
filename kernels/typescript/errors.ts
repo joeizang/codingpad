@@ -16,6 +16,7 @@ export function errorDetails(
   path: string,
   source: string,
   insertion?: { line: number; column: number; length: number; endLine: number; endColumn: number },
+  pause?: { line: number; length: number },
 ) {
   const lines = source.split(/\r\n|[\n\r\u2028\u2029]/);
   const frames = [];
@@ -26,6 +27,7 @@ export function errorDetails(
     const samePath = process.platform === "win32"
       ? resolve(file).toLowerCase() === path.toLowerCase()
       : resolve(file) === path;
+    if (samePath && pause && line === pause.line) column = Math.max(1, column - pause.length);
     if (samePath && insertion) {
       if (line === insertion.endLine && column > insertion.endColumn) column = Math.max(insertion.endColumn, column - 2);
       if (line === insertion.line && column > insertion.column) column = Math.max(insertion.column + 1, column - insertion.length);

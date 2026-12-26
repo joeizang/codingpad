@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 import { MessageChannel, Worker } from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 import { missingHandle, type PageRequest } from "./dump.ts";
+import { encodeMessage, exitedEarly } from "./message.ts";
 import type { Script } from "./run.ts";
 
 type Preview = { id: number; method: "expand" | "export_rows"; params: PageRequest };
@@ -67,10 +68,7 @@ function answerCache(request: CacheRequest, port: MessagePort, flag: Int32Array)
 }
 
 function send(message: object) {
-  // Rust's JSON decoder requires strings to contain well-formed Unicode.
-  responses.write(JSON.stringify({ jsonrpc: "2.0", ...message }, (_, value) =>
-    typeof value === "string" ? value.toWellFormed() : value,
-  ) + "\n");
+  responses.write(encodeMessage(message));
 }
 
 function unavailable(id: number) {
@@ -164,7 +162,7 @@ function run(id: number, params: Omit<Script, "runId">) {
       preview = undefined;
     }
     if (active?.id !== id) return;
-    if (!stopping && outcome === undefined) stderr(`TypeScript worker exited before completing the run (${code}).\n`);
+    if (!stopping && outcome === undefined) stderr(exitedEarly(code));
     finish(outcome ?? false);
   });
 }

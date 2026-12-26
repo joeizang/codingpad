@@ -35,6 +35,8 @@ const DUMP: &str = include_str!("../../../kernels/typescript/dump.ts");
 const DUMP_STRING: &str = include_str!("../../../kernels/typescript/dumpString.ts");
 const DATABASE: &str = include_str!("../../../kernels/typescript/database.ts");
 const ERRORS: &str = include_str!("../../../kernels/typescript/errors.ts");
+const MESSAGE: &str = include_str!("../../../kernels/typescript/message.ts");
+const DEBUG_SOURCE: &str = include_str!("../../../kernels/typescript/debugSource.ts");
 const RUNTIME: &str = include_str!("../../../runtimes/typescript/codingpad/index.ts");
 const CODINGPAD_TYPES: &str = include_str!("../../../runtimes/typescript/codingpad/index.d.ts");
 const FALLBACK_GLOBALS: &str = include_str!("../../../runtimes/typescript/codingpad/globals.d.ts");
@@ -54,6 +56,9 @@ pub(crate) fn command(bun: &Path, project: &Project) -> Result<(Command, Arc<Tem
     std::fs::write(files.path().join("database.ts"), DATABASE)
         .map_err(|error| error.to_string())?;
     std::fs::write(files.path().join("errors.ts"), ERRORS).map_err(|error| error.to_string())?;
+    std::fs::write(files.path().join("message.ts"), MESSAGE).map_err(|error| error.to_string())?;
+    std::fs::write(files.path().join("debugSource.ts"), DEBUG_SOURCE)
+        .map_err(|error| error.to_string())?;
     let scratch = files.path().join("scratch");
     std::fs::create_dir(&scratch).map_err(|error| error.to_string())?;
     let mut command = Command::new(bun);

@@ -1,10 +1,9 @@
 import { once } from "node:events";
 import { createConnection } from "node:net";
-import { createInterface } from "node:readline";
 import { MessageChannel, Worker } from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 import { missingHandle, type PageRequest } from "./dump.ts";
-import { encodeMessage, exitedEarly } from "./message.ts";
+import { encodeMessage, exitedEarly, messageLines } from "./message.ts";
 import type { Script } from "./run.ts";
 
 type Preview = { id: number; method: "expand" | "export_rows"; params: PageRequest };
@@ -13,8 +12,7 @@ type Request =
   | { method: "cancel"; params: { runId: number } }
   | Preview;
 
-const messages = createInterface({ input: process.stdin, crlfDelay: Infinity });
-const requests = messages[Symbol.asyncIterator]();
+const requests = messageLines(process.stdin);
 const hello = await requests.next();
 if (hello.done) process.exit(0);
 const { port, token } = JSON.parse(hello.value) as { port: number; token: number[] };

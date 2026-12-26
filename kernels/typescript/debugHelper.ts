@@ -1,6 +1,6 @@
 // What the bridge calls in the debug kernel: breakpoint conditions, and what
-// Bun's inspector can't tell about a value. Except for conditions and `describe`,
-// none of it runs the script's code.
+// Bun's inspector can't tell about a value. Except for conditions, `evaluating` and
+// `describe`, none of it runs the script's code.
 import { errorDetails } from "./errors.ts";
 import { dump } from "./runtime.ts";
 
@@ -43,6 +43,21 @@ export function debugHelper(report: (failure: Failure) => void) {
   return {
     /** For Evaluate, as Bun drops the script's own import if nothing uses it. */
     dump,
+    /** Whether code from Evaluate or Watch is running, to label its output. */
+    isEvaluating: false,
+    /**
+     * Run an expression from Evaluate or Watch. The script is paused and can't run
+     * meanwhile. What the expression leaves for later runs when this is over.
+     */
+    evaluating<T>(expression: () => T): T {
+      this.isEvaluating = true;
+      try {
+        return expression();
+      } finally {
+        this.isEvaluating = false;
+      }
+    },
+
     /** Whether the last conditions checked were true. */
     held: false,
 

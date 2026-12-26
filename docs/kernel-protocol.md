@@ -998,7 +998,10 @@ measurements behind this design.
   an exception pauses in it. A promise that a call in it returns doesn't end the run
   when it is rejected, but one that is only read, as in `p` or `a.p`, still does. An
   evaluation that takes over 15 seconds can't be interrupted, so it ends the
-  debug session.
+  debug session. As in C# and Python, the `stream` and `dump` events of what
+  Evaluate or Watch writes carry `"origin": "evaluate"`. The kernel's helper sets this
+  around the expression itself, so what the expression leaves for later, such as a
+  timer or the code after an `await`, isn't marked.
 - **Conditions.** Bun checks them itself and ignores one that throws. So it is given
   a call to `debugHelper.ts` in the kernel, which reports the failure as
   `breakpoint_error` and doesn't try that condition again. The helper is a global
@@ -1031,7 +1034,6 @@ Limits:
 - Evaluate can't tell a promise that a call makes from one that it only returns, as in
   `getPromise()`, so neither ends the run when it is rejected.
 - Evaluate can't read a private `#name`, though Variables shows it.
-- What Evaluate writes has no `"origin": "evaluate"`, so Results doesn't label it.
 - `uncaught` doesn't pause for a promise that is rejected later and never awaited.
   It does for an async function that throws before it has waited, even if only the
   promise's `catch()` handles that.

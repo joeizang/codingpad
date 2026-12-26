@@ -39,7 +39,8 @@ function notify(method: string, params: object) {
   if (runId !== undefined) send({ method, params: { runId, ...params } });
 }
 
-Object.defineProperty(globalThis, helper, { value: debugHelper((failure) => notify("breakpoint_error", failure)) });
+const helpers = debugHelper((failure) => notify("breakpoint_error", failure));
+Object.defineProperty(globalThis, helper, { value: helpers });
 
 function finish(ok: boolean) {
   const id = runId;
@@ -54,7 +55,8 @@ const kernelPort: KernelPort = {
     if ("ok" in reply) {
       if (runId !== undefined) finish(reply.ok);
     } else if ("method" in reply) {
-      notify(reply.method, reply.params);
+      const written = reply.method === "stream" || reply.method === "dump";
+      notify(reply.method, written && helpers.isEvaluating ? { ...reply.params, origin: "evaluate" } : reply.params);
     } else if ("id" in reply) {
       send(reply);
     } else {

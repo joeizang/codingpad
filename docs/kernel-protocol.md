@@ -961,6 +961,8 @@ measurements behind this design.
 - **Lines.** Bun reports lines of the JavaScript that it made from the script. The
   bridge maps them both ways with Bun's inline source map. A breakpoint on a line
   without code moves to the next line with code.
+- **Path.** Bun reports a script under its real path, so Run and Debug resolve
+  symbolic links in a saved script's path first.
 - **First breakpoints.** The staged script starts with a `debugger;` statement, on
   the first line after any byte order mark and shebang. The bridge sets the
   breakpoints at that pause and resumes, so even line 1 is hit.

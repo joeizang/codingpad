@@ -163,6 +163,15 @@ pub fn canonical_script_path(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// The canonical path of a saved script, or `None` for an unsaved one.
+fn canonical_saved_path(path: Option<&str>) -> Result<Option<String>, String> {
+    path.filter(|saved| !saved.trim().is_empty())
+        .map(|saved| {
+            canonical_script_path(Path::new(saved)).map(|path| path.to_string_lossy().into_owned())
+        })
+        .transpose()
+}
+
 fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -652,11 +661,8 @@ impl DebugTarget<'_> {
         let Self::Typescript(launch) = self else {
             return DebugSource::resolve(language, source, path);
         };
-        // The bridge reports the script under the path it is given, so leave that
-        // as it is in a run.
-        let saved = path
-            .filter(|saved| !saved.trim().is_empty())
-            .map(ToOwned::to_owned);
+        // Bun reports the script under its real path.
+        let saved = canonical_saved_path(path)?;
         let unsaved = match saved {
             Some(_) => None,
             None => Some(launch.unsaved_path()?.to_string_lossy().into_owned()),
@@ -694,13 +700,7 @@ struct DebugSource {
 
 impl DebugSource {
     fn resolve(language: Language, source: &str, path: Option<&str>) -> Result<Self, String> {
-        let canonical = |path: &Path| {
-            canonical_script_path(path).map(|path| path.to_string_lossy().into_owned())
-        };
-        let saved = path
-            .filter(|saved| !saved.trim().is_empty())
-            .map(|saved| canonical(Path::new(saved)))
-            .transpose()?;
+        let saved = canonical_saved_path(path)?;
         let is_python = language == Language::Python;
         if let Some(saved) = saved
             .as_ref()
@@ -714,11 +714,13 @@ impl DebugSource {
             });
         }
         let scratch_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let scratch = canonical(
+        let scratch = canonical_script_path(
             &scratch_dir
                 .path()
                 .join(format!("script.{}", language.extension())),
-        )?;
+        )?
+        .to_string_lossy()
+        .into_owned();
         if is_python {
             // See `python::is_saved` for why debugpy needs a real file.
             std::fs::write(&scratch, source)
@@ -1328,15 +1330,10 @@ impl Supervisor {
                 }
             }
         };
-        let effective_path = if language == Language::Csharp {
-            match path.filter(|saved| !saved.trim().is_empty()) {
-                Some(saved) => Some(
-                    canonical_script_path(Path::new(saved))?
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                None => None,
-            }
+        // Given another path than the real one, Bun would run the saved file and
+        // not the editor's text.
+        let effective_path = if matches!(language, Language::Csharp | Language::Typescript) {
+            canonical_saved_path(path)?
         } else {
             path.map(ToOwned::to_owned)
         };

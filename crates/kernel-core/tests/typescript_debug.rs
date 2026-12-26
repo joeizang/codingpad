@@ -1,6 +1,7 @@
 //! Debugging TypeScript scripts with Bun. Skipped when Bun isn't installed, unless
 //! `CODINGPAD_REQUIRE_TYPESCRIPT_DEBUGGER=1`.
 use codingpad_kernel_core::{
+    canonical_script_path,
     databases::{Connection, ConnectionStore, DatabaseKind, TlsMode},
     secrets::{SecretStore, Vault},
     DebugEvent, DebugStackFrame, KernelEvent, Language, RunResult, Supervisor,
@@ -313,7 +314,8 @@ async fn run(supervisor: &Supervisor, id: &str, source: &str, path: Option<&Path
 fn save(folder: &Path, name: &str, source: &str) -> std::path::PathBuf {
     let path = folder.join(name);
     std::fs::write(&path, source).unwrap();
-    path
+    // As the debugger reports it, without a short Windows name.
+    canonical_script_path(&path).unwrap()
 }
 
 /// The line of `text` in `source`, from 1.
@@ -973,6 +975,39 @@ async fn typescript_debug_errors_and_exits_match_run() {
     supervisor.shutdown().await;
 }
 
+/// Bun reports a script under its real path, whichever one it was opened by.
+#[cfg(unix)]
+#[tokio::test]
+async fn typescript_debug_pauses_in_a_script_opened_through_a_symlink() {
+    if skip_without_bun("typescript_debug_pauses_in_a_script_opened_through_a_symlink") {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let real = folder.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, folder.path().join("link")).unwrap();
+    let saved = save(&real, "script.ts", "console.log('saved copy ran');");
+    std::os::unix::fs::symlink(&saved, folder.path().join("script.ts")).unwrap();
+    let supervisor = Arc::new(Supervisor::default());
+    let source = "console.log('editor');\nthrow new Error('here');\n";
+    for path in ["link/script.ts", "script.ts"] {
+        let path = folder.path().join(path);
+        let plain = run(&supervisor, "link", source, Some(&path)).await;
+        let mut session = Session::start(&supervisor, "link", source, Some(&path), &[2]);
+        let pause = session.pause_at(2).await;
+        assert_eq!(pause.stack(), [("<top-level>", 2)]);
+        assert_eq!(pause.source.as_deref(), saved.to_str());
+        session.resume().await;
+        for output in [plain, session.finish().await] {
+            assert_eq!(output.stdout, "editor\n");
+            let frame = &output.dumps[0]["traceback"][0];
+            assert_eq!(frame["script"], true, "{frame}");
+            assert_eq!(frame["file"].as_str(), saved.to_str());
+        }
+    }
+    supervisor.shutdown().await;
+}
+
 /// Its imports and the kernel's own frames are on the stack, but aren't the script's.
 #[tokio::test]
 async fn typescript_debug_shows_only_the_scripts_frames_as_its_own() {
@@ -984,7 +1019,7 @@ async fn typescript_debug_shows_only_the_scripts_frames_as_its_own() {
     let folder = folder.path().join("a+b");
     std::fs::create_dir(&folder).unwrap();
     let helper = "export function twice<T>(run: (n: number) => T) {\n  run(1);\n  debugger;\n  return run(2);\n}\n";
-    save(&folder, "helper.ts", helper);
+    let helper_path = save(&folder, "helper.ts", helper);
     let source = r#"import { twice } from "./helper.ts";
 const result = twice((n) => {
   return n * 2;
@@ -1012,10 +1047,7 @@ console.log(result);
             ("<top-level>", Some(2), true)
         ]
     );
-    assert_eq!(
-        pause.all_frames[1].source.as_deref(),
-        folder.join("helper.ts").to_str()
-    );
+    assert_eq!(pause.all_frames[1].source.as_deref(), helper_path.to_str());
     let pause = session.step_into_to(&pause, 3).await;
     session.step_out_to(&pause, 5).await;
     session.resume().await;

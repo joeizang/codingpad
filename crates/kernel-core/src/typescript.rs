@@ -2,6 +2,7 @@ use crate::{
     dap::DapAdapterLaunch,
     databases::DatabaseKind,
     shadow::{ShadowProject, ShadowProjects},
+    typescript_debug_eval,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -66,7 +67,7 @@ const KERNEL_FILES: [(&str, &str); 9] = [
     ("runtime.ts", RUNTIME),
 ];
 /// What only Debug needs besides.
-const DEBUG_FILES: [(&str, &str); 4] = [
+const DEBUG_FILES: [(&str, &str); 6] = [
     (
         "debugKernel.ts",
         include_str!("../../../kernels/typescript/debugKernel.ts"),
@@ -82,6 +83,14 @@ const DEBUG_FILES: [(&str, &str); 4] = [
     (
         "debugSyntax.ts",
         include_str!("../../../kernels/typescript/debugSyntax.ts"),
+    ),
+    (
+        "debugValues.ts",
+        include_str!("../../../kernels/typescript/debugValues.ts"),
+    ),
+    (
+        "debugHelper.ts",
+        include_str!("../../../kernels/typescript/debugHelper.ts"),
     ),
 ];
 const RUNTIME: &str = include_str!("../../../runtimes/typescript/codingpad/index.ts");
@@ -114,10 +123,6 @@ fn write_kernel(directory: &Path, files: &[(&str, &str)]) -> Result<PathBuf, Str
     fs::create_dir(&scratch).map_err(|error| error.to_string())?;
     Ok(scratch)
 }
-
-/// Debugging has no Variables, hover or Evaluate for TypeScript yet (#229).
-pub(crate) const INSPECTION_UNAVAILABLE: &str =
-    "Inspecting values isn't available for TypeScript yet.";
 
 /// The debug bridge and the kernel it will start.
 pub(crate) struct DebugLaunch {
@@ -193,13 +198,13 @@ impl DebugLaunch {
             format_script_frame_name: None,
             continuation_paging: false,
             evaluate_conditions_on_stop: false,
-            line_condition: None,
+            line_condition: Some(typescript_debug_eval::line_condition),
             condition_calls: None,
             capture_runtime_type: false,
             format_variable: None,
             filter_rows: None,
             thread_exit_drain: None,
-            watch_reply: None,
+            watch_reply: Some(typescript_debug_eval::watch_reply),
             line_map: None,
             native_code: false,
         }

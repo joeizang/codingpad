@@ -6,7 +6,8 @@ import { createServer, type Socket } from "node:net";
 import { resolve } from "node:path";
 import { inspectorUrl, withoutBanner } from "./debugBanner.ts";
 import { SourceMap, externalScripts, sameScript } from "./debugSource.ts";
-import { Syntax } from "./debugSyntax.ts";
+import { Syntax, type Declaration } from "./debugSyntax.ts";
+import { Values, type Row, type Variable } from "./debugValues.ts";
 
 const WINDOWS = process.platform === "win32";
 const THREAD = 1;
@@ -37,11 +38,39 @@ type Location = { scriptId: string; lineNumber: number; columnNumber: number };
 /** A breakpoint that Bun has set. */
 type Breakpoint = { breakpointId: string; location: Location };
 
+/** A breakpoint as the editor has it. The supervisor gets it back if its condition fails. */
+type EditorBreakpoint = { line: number; condition?: string };
+
+/** What `typescript::line_condition` sends as the condition of a line, for all of its breakpoints. */
+type LineCondition = { version: number; breakpoints: EditorBreakpoint[] };
+
+/** The breakpoints that go to one place in the generated code. */
+type Wanted = {
+  target: { line: number; column: number };
+  breakpoints: EditorBreakpoint[];
+  version: number;
+};
+
+/** What was asked of Bun for one place, and what it has set there, or null if it refused. */
+type Applied = {
+  id: number;
+  /** Tells apart the breakpoints that it was set for. */
+  key: string;
+  conditional: boolean;
+  breakpoint: Breakpoint | null;
+};
+
+type ExceptionFilter = "none" | "uncaught" | "all";
+
+/** An error that the script is paused on. */
+type Thrown = { type: string; message: string; causes: { type: string; message: string }[] };
+
 type CallFrame = {
   callFrameId: string;
   functionName: string;
   location: Location;
-  scopeChain: { type: string; name?: string; location?: Location }[];
+  scopeChain: { type: string; name?: string; location?: Location; object: { objectId: string } }[];
+  this: Json;
 };
 
 type Scope = {
@@ -53,6 +82,9 @@ type Scope = {
 
 /** The function in debugKernel.ts that pauses before the script is loaded. */
 const PROBE = "probe";
+
+/** The kernel's debugHelper is a global of this name, which no script can guess. */
+const HELPER = `__codingpad_${Buffer.from(crypto.getRandomValues(new Uint8Array(8))).toString("hex")}`;
 
 /** A message to the debug kernel's inspector was refused. */
 class InspectorError extends Error {}
@@ -167,6 +199,8 @@ type Frame = {
   wrapper: boolean;
   /** The closures it can see, from its own, where the script has them. */
   scopes: Scope[];
+  /** Those of the function itself. */
+  own: Scope[];
   source?: string;
   line: number;
   column: number;
@@ -178,6 +212,8 @@ type Script = {
   /** The JavaScript that Bun runs, without the comments that it ends with. */
   lines: string[];
   syntax: Syntax;
+  /** What its top level declares, which Bun leaves out of every scope. */
+  declared: Declaration[];
 };
 
 type Step = {
@@ -202,33 +238,53 @@ type Step = {
   waiting: boolean;
   /** Functions of this step to break on too, should it be interrupted. */
   unwatched: Frame[];
+  /** Whether to pause at every exception, whichever the user wants to see. */
+  catchesAll: boolean;
   repeats: number;
 };
+
+/** The variables of a frame, as they were when they were first read. */
+type FrameScope = { name: string; rows: Row[]; expensive: boolean };
 
 class Bridge {
   #inspector!: Inspector;
   #kernel?: ReturnType<typeof Bun.spawn>;
   #launch!: Launch;
   #sequence = 0;
-  #urls = new Map<string, { url: string; sourceMapURL?: string; map?: SourceMap | null }>();
+  #urls = new Map<string, { url: string; sourceMapURL?: string; map?: SourceMap | null; syntax?: Promise<Syntax> }>();
   #script?: Script;
   /** What Bun counts the positions of scopes from: 1 up to version 1.4, then 0. */
   #scopeBase = 0;
   /** Where the pause before the first statement is, once the script has got there. */
   #firstPause?: Location;
   #paused?: Frame[];
+  /** The error that the script is paused on. */
+  #thrown?: Thrown;
+  #values = new Values((method, params) => this.#inspector.send(method, params), HELPER);
+  /** By frame, until something can have changed them. */
+  #scopes = new Map<number, Promise<FrameScope[]>>();
   #nextFrameId = 1;
   #step?: Step;
   /** Functions seen to run their body as a function of its own. */
   #asyncFunctions = new Set<string>();
 
-  /** The editor lines to break on. */
-  #wanted: number[] = [];
+  /** The breakpoints of the editor, by line. */
+  #wanted = new Map<number, LineCondition>();
   #breakpointIds = new Map<number, number>();
-  /** By generated location, what Bun has set, or null if it refused. */
-  #applied = new Map<string, Breakpoint | null>();
+  /** By generated location. */
+  #applied = new Map<string, Applied>();
+  #nextAppliedId = 1;
   /** What Bun has set for the current step only. */
   #watched: Breakpoint[] = [];
+  /** The conditional breakpoints that the current step pauses at whatever their conditions. */
+  #watchedConditions: number[] = [];
+  /** The exceptions that the user wants to see. */
+  #filter: ExceptionFilter = "none";
+  /** What Bun has been told last. */
+  #exceptionState = "none";
+  #blackboxed = false;
+  /** The last error shown that isn't an object, and so can't be recognized as the same one. */
+  #lastPrimitive: unknown;
   /** The changes to breakpoints still being made. Nothing resumes before them. */
   #applying: Promise<void> = Promise.resolve();
 
@@ -258,12 +314,23 @@ class Bridge {
   async #request(command: string, args: Json): Promise<Json> {
     switch (command) {
       case "initialize":
-        return { supportsConfigurationDoneRequest: true };
+        return {
+          supportsConfigurationDoneRequest: true,
+          supportsConditionalBreakpoints: true,
+          supportsEvaluateForHovers: true,
+          supportsExceptionInfoRequest: true,
+          exceptionBreakpointFilters: [
+            { filter: "uncaught", label: "Uncaught exceptions" },
+            { filter: "all", label: "All exceptions" },
+          ],
+        };
       case "launch":
         await this.#start(args as Launch);
         return {};
       case "setBreakpoints":
         return this.#setBreakpoints(args.breakpoints ?? []);
+      case "setExceptionBreakpoints":
+        return this.#setExceptionBreakpoints(args.filters ?? []);
       case "configurationDone":
         await this.#inspector.send("Inspector.initialized");
         return {};
@@ -271,6 +338,15 @@ class Bridge {
         return { threads: [{ id: THREAD, name: "main" }] };
       case "stackTrace":
         return this.#stackTrace(args);
+      case "scopes":
+        return { scopes: await this.#describeScopes(this.#pausedFrame(args.frameId)) };
+      case "variables":
+        this.#requirePause();
+        return { variables: await this.#values.page(args.variablesReference, args.start, args.count || undefined) };
+      case "evaluate":
+        return this.#evaluate(this.#pausedFrame(args.frameId), args.expression, args.context);
+      case "exceptionInfo":
+        return this.#exceptionInfo();
       case "continue":
         this.#requirePause();
         await this.#endStep();
@@ -307,7 +383,7 @@ class Bridge {
       windowsHide: true,
     });
     this.#kernel = kernel;
-    kernel.stdin.write(JSON.stringify(launch.hello));
+    kernel.stdin.write(JSON.stringify({ ...launch.hello, helper: HELPER }));
     await kernel.stdin.end();
 
     const url = Promise.withResolvers<string>();
@@ -372,16 +448,12 @@ class Bridge {
   // --- Breakpoints ------------------------------------------------------------
 
   async #setBreakpoints(breakpoints: { line: number; condition?: string }[]): Promise<Json> {
-    // Without its condition, a breakpoint would pause where it was told not to.
-    this.#wanted = breakpoints.filter(({ condition }) => !condition).map(({ line }) => line);
+    this.#wanted = new Map(breakpoints.map(({ line, condition }) =>
+      [line, condition ? JSON.parse(condition) as LineCondition : { version: 0, breakpoints: [{ line }] }]));
     this.#applyBreakpoints();
     // A running script can be in a loop that it never answers from.
     if (this.#paused) await this.#applying;
-    return {
-      breakpoints: breakpoints.map(({ line, condition }) => condition
-        ? { id: this.#breakpointId(line), verified: false, message: "Conditions aren't available for TypeScript yet." }
-        : this.#describeBreakpoint(line)),
-    };
+    return { breakpoints: breakpoints.map(({ line }) => this.#describeBreakpoint(line)) };
   }
 
   #breakpointId(line: number) {
@@ -393,7 +465,7 @@ class Bridge {
   #describeBreakpoint(line: number): Json {
     const id = this.#breakpointId(line);
     const target = this.#script?.map.toGenerated(line);
-    const applied = target && this.#applied.get(locationKey(target.line, target.column));
+    const applied = target && this.#applied.get(locationKey(target.line, target.column))?.breakpoint;
     if (!applied) return { id, verified: false, line };
     const bound = this.#script!.map.toEditor(applied.location.lineNumber, applied.location.columnNumber);
     return { id, verified: true, line: bound?.line ?? line };
@@ -409,32 +481,58 @@ class Bridge {
     void this.#changeBreakpoints(async () => {
       const script = this.#script;
       if (!script || !this.#firstPause) return;
-      const wanted = new Map<string, { line: number; column: number }>();
-      for (const line of this.#wanted) {
+      const wanted = new Map<string, Wanted>();
+      for (const [line, { version, breakpoints }] of this.#wanted) {
         const target = script.map.toGenerated(line);
+        if (!target) continue;
         // Several editor lines can share a location, and Bun takes each one once.
-        if (target) wanted.set(locationKey(target.line, target.column), target);
+        const key = locationKey(target.line, target.column);
+        const others = wanted.get(key)?.breakpoints ?? [];
+        wanted.set(key, { target, version, breakpoints: [...others, ...breakpoints] });
       }
       for (const [key, applied] of this.#applied) {
-        if (wanted.has(key)) continue;
+        const breakpoints = wanted.get(key)?.breakpoints;
+        if (breakpoints && applied.key === JSON.stringify(breakpoints)) continue;
         this.#applied.delete(key);
-        if (applied) await this.#inspector.send("Debugger.removeBreakpoint", { breakpointId: applied.breakpointId });
+        const { breakpoint } = applied;
+        if (breakpoint) await this.#inspector.send("Debugger.removeBreakpoint", { breakpointId: breakpoint.breakpointId });
       }
-      for (const [key, target] of wanted) {
+      for (const [key, place] of wanted) {
         // One that was refused may only have been waiting for another to go.
-        if (this.#applied.get(key)) continue;
-        this.#applied.set(key, await this.#setBreakpoint(target) ?? this.#takeWatched(target));
+        if (this.#applied.get(key)?.breakpoint) continue;
+        this.#applied.set(key, await this.#apply(place));
       }
-      for (const line of new Set(this.#wanted)) {
+      for (const line of this.#wanted.keys()) {
         this.#event("breakpoint", { reason: "changed", breakpoint: this.#describeBreakpoint(line) });
       }
     });
   }
 
-  async #setBreakpoint({ line, column }: { line: number; column: number }): Promise<Breakpoint | null> {
+  async #apply(place: Wanted): Promise<Applied> {
+    const { target, breakpoints } = place;
+    const id = this.#nextAppliedId++;
+    const conditional = breakpoints.every(({ condition }) => condition?.trim());
+    const condition = conditional ? conditionFor(id, place) : undefined;
+    let breakpoint = await this.#setBreakpoint(target, condition);
+    if (!breakpoint) {
+      breakpoint = this.#takeWatched(target);
+      if (breakpoint && condition !== undefined) {
+        // The step still has to pause there.
+        await this.#inspector.send("Debugger.removeBreakpoint", { breakpointId: breakpoint.breakpointId });
+        breakpoint = await this.#setBreakpoint(target, condition);
+        await this.#watchConditions([...this.#watchedConditions, id]);
+      }
+    }
+    return { id, key: JSON.stringify(breakpoints), conditional, breakpoint };
+  }
+
+  async #setBreakpoint(
+    { line, column }: { line: number; column: number }, condition?: string,
+  ): Promise<Breakpoint | null> {
     try {
       const { breakpointId, actualLocation } = await this.#inspector.send("Debugger.setBreakpoint", {
         location: { scriptId: this.#script!.id, lineNumber: line, columnNumber: column },
+        ...(condition === undefined ? {} : { options: { condition } }),
       });
       return { breakpointId, location: actualLocation };
     } catch (error) {
@@ -447,7 +545,7 @@ class Bridge {
   /** Keep what a step has set where Bun refused a breakpoint, if that is why. */
   #takeWatched({ line, column }: { line: number; column: number }): Breakpoint | null {
     // Bun moves a breakpoint to the next place that can have one.
-    const next = [...this.#watched, ...this.#applied.values()]
+    const next = [...this.#watched, ...this.#applied.values().map(({ breakpoint }) => breakpoint)]
       .filter((other) => other !== null)
       .filter(({ location }) => location.lineNumber > line || location.lineNumber === line && location.columnNumber >= column)
       .sort(({ location: left }, { location: right }) =>
@@ -456,11 +554,122 @@ class Bridge {
     return index < 0 ? null : this.#watched.splice(index, 1)[0];
   }
 
-  #isBreakpoint({ lineNumber, columnNumber }: Location) {
+  #appliedAt({ lineNumber, columnNumber }: Location): Applied | undefined {
     // Bun pauses after the brace that ends a function, where it has set it before.
     const brace = this.#script!.lines[lineNumber]?.[columnNumber - 1] === "}";
-    return this.#applied.values().some((applied) => applied?.location.lineNumber === lineNumber
-      && (applied.location.columnNumber === columnNumber || brace && applied.location.columnNumber === columnNumber - 1));
+    return this.#applied.values().find(({ breakpoint }) => breakpoint?.location.lineNumber === lineNumber
+      && (breakpoint.location.columnNumber === columnNumber || brace && breakpoint.location.columnNumber === columnNumber - 1));
+  }
+
+  /** Whether the script is at a breakpoint of the user's that it should pause at. */
+  async #hitsBreakpoint(reason: string, { callFrameId, location }: CallFrame): Promise<boolean> {
+    const applied = this.#appliedAt(location);
+    if (!applied) return false;
+    if (!applied.conditional) return true;
+    // Bun checks the condition however it got here, and gives this reason if it held.
+    if (reason !== "Breakpoint") return false;
+    if (!this.#watchedConditions.includes(applied.id)) return true;
+    const { result } = await this.#inspector.send("Debugger.evaluateOnCallFrame", {
+      callFrameId, expression: `${HELPER}.held`, returnByValue: true,
+    });
+    return result.value === true;
+  }
+
+  // --- Exceptions -------------------------------------------------------------
+
+  async #setExceptionBreakpoints(filters: string[]): Promise<Json> {
+    this.#filter = filters.includes("all") ? "all" : filters.includes("uncaught") ? "uncaught" : "none";
+    const applied = this.#applyExceptions();
+    // As for breakpoints.
+    if (this.#paused) await applied;
+    return { breakpoints: filters.map(() => ({ verified: true })) };
+  }
+
+  /** Tell Bun which exceptions to pause at, once the script is known. */
+  async #applyExceptions() {
+    if (!this.#script || !this.#firstPause) return;
+    const state = this.#step?.catchesAll ? "all" : this.#filter;
+    // Bun puts off a pause in blackboxed code, and then no longer has the error.
+    // Stepping into a call needs it, to get to a callback through other code.
+    const blackbox = this.#filter === "none" || this.#step?.action === "stepIn";
+    const changes: Promise<unknown>[] = [];
+    if (state !== this.#exceptionState) {
+      this.#exceptionState = state;
+      changes.push(this.#inspector.send("Debugger.setPauseOnExceptions", { state }));
+    }
+    if (blackbox !== this.#blackboxed) {
+      this.#blackboxed = blackbox;
+      const { url } = this.#urls.get(this.#script.id)!;
+      changes.push(this.#inspector.send("Debugger.setShouldBlackboxURL", {
+        url: externalScripts(url), shouldBlackbox: blackbox, caseSensitive: !WINDOWS, isRegex: true,
+      }));
+    }
+    await Promise.all(changes).catch(ignoreExit);
+  }
+
+  /** Whether to show the user an exception that Bun has paused at. */
+  async #showsException(script: Script, frames: Frame[], error: Json): Promise<boolean> {
+    const stack = frames.filter((frame) => frame.script && !frame.wrapper);
+    // Outside the script, it is on its way through the kernel.
+    if (this.#filter === "none" || !stack.length) return false;
+    if (this.#filter === "all") {
+      // What other code catches itself never gets to the script.
+      for (const { raw: { location } } of frames.slice(0, frames.indexOf(stack[0]))) {
+        if ((await this.#externalSyntax(location.scriptId))?.catches(location.lineNumber, location.columnNumber)) return false;
+      }
+    } else if (this.#exceptionState === "all" && !escapes(script, stack)) {
+      return false;
+    }
+    // An `await` throws again what the function it waits for has thrown.
+    const { lineNumber, columnNumber } = stack[0].raw.location;
+    const throws = frames[0].script && script.syntax.statement(lineNumber, columnNumber).throws;
+    return !await this.#seen(error) || throws;
+  }
+
+  async #seen(error: Json): Promise<boolean> {
+    if (error.objectId && error.type !== "symbol") return (await this.#values.call("seen", error, [], true)).value;
+    const primitive = JSON.stringify([error.type, error.value, error.description]);
+    const seen = this.#lastPrimitive === primitive;
+    this.#lastPrimitive = primitive;
+    return seen;
+  }
+
+  async #externalSyntax(scriptId: string): Promise<Syntax | undefined> {
+    const parsed = this.#urls.get(scriptId);
+    // Native functions have no source.
+    if (!parsed) return undefined;
+    return parsed.syntax ??= this.#inspector.send("Debugger.getScriptSource", { scriptId })
+      .then(({ scriptSource }) => new Syntax(scriptSource));
+  }
+
+  async #describeError(error: Json): Promise<Thrown> {
+    if (error.objectId) {
+      const thrown = await this.#values.call("describe", error, [], true).catch(() => undefined);
+      if (thrown?.value) {
+        const { type, message, causes } = thrown.value as Thrown;
+        // A class that extends Error seldom sets a name.
+        return { type: type === "Error" ? error.className ?? type : type, message, causes };
+      }
+    }
+    const { value } = await this.#values.describe({ name: "", remote: error });
+    return { type: "Thrown value", message: value, causes: [] };
+  }
+
+  #exceptionInfo(): Json {
+    this.#requirePause();
+    if (!this.#thrown) throw new Error("The script isn't paused on an exception.");
+    const { type, message, causes } = this.#thrown;
+    const details = (thrown: { type: string; message: string }, rest: Thrown["causes"]): Json => ({
+      fullTypeName: thrown.type,
+      message: thrown.message,
+      innerException: rest.length ? [details(rest[0], rest.slice(1))] : [],
+    });
+    return {
+      exceptionId: type,
+      description: message,
+      breakMode: this.#filter === "all" ? "always" : "unhandled",
+      details: details({ type, message }, causes),
+    };
   }
 
   // --- Pauses -----------------------------------------------------------------
@@ -468,7 +677,7 @@ class Bridge {
   #inspectorEvent(method: string, params: Json) {
     if (method === "Debugger.scriptParsed") this.#scriptParsed(params);
     else if (method === "Debugger.paused") {
-      this.#onPause(params.reason, params.callFrames).catch((error: unknown) => {
+      this.#onPause(params.reason, params.callFrames, params.data).catch((error: unknown) => {
         if (!(error instanceof InspectorError)) throw error;
       });
     }
@@ -478,23 +687,22 @@ class Bridge {
     this.#urls.set(scriptId, { url, sourceMapURL });
     if (this.#script || !sameScript(url, resolve(this.#launch.script), WINDOWS)) return;
     const map = SourceMap.fromUrl(sourceMapURL);
-    if (map) this.#script = { id: scriptId, map, lines: [], syntax: new Syntax("") };
+    if (map) this.#script = { id: scriptId, map, lines: [], syntax: new Syntax(""), declared: [] };
   }
 
   /** The script has reached the pause that the kernel put before its first statement. */
   async #enterScript(script: Script, location: Location) {
     this.#firstPause = location;
-    const { url } = this.#urls.get(script.id)!;
     const [{ scriptSource }] = await Promise.all([
       this.#inspector.send("Debugger.getScriptSource", { scriptId: script.id }),
-      this.#inspector.send("Debugger.setShouldBlackboxURL", {
-        url: externalScripts(url), shouldBlackbox: true, caseSensitive: !WINDOWS, isRegex: true,
-      }),
+      this.#applyExceptions(),
     ]);
     const lines: string[] = scriptSource.split("\n");
     const end = lines.findLastIndex((line) => line.startsWith("//# sourceMappingURL="));
     script.lines = end < 0 ? lines : lines.slice(0, end);
     script.syntax = new Syntax(script.lines.join("\n"));
+    // Bun adds names of its own, for decorators for example.
+    script.declared = script.syntax.topLevel().filter(({ name }) => script.map.mentions(name));
     this.#applyBreakpoints();
   }
 
@@ -504,7 +712,7 @@ class Bridge {
     if (line !== undefined) this.#scopeBase = line - (location.lineNumber - 1);
   }
 
-  async #onPause(reason: string, callFrames: CallFrame[]) {
+  async #onPause(reason: string, callFrames: CallFrame[], data?: Json) {
     const top = callFrames[0]?.location;
     const script = this.#script;
     if (!script || !this.#firstPause) {
@@ -524,10 +732,16 @@ class Bridge {
       === locationKey(this.#firstPause.lineNumber, this.#firstPause.columnNumber)) return this.#resume("resume");
 
     const inScript = frames[0]?.script;
-    const watched = reason === "Breakpoint" && this.#watched.length > 0 && !this.#isBreakpoint(top);
-    if (inScript && !watched && (reason === "Breakpoint" || this.#isBreakpoint(top))) {
+    if (reason === "exception") {
+      if (data && await this.#showsException(script, frames, data)) {
+        this.#thrown = await this.#describeError(data);
+        return this.#stop("exception", frames);
+      }
+    } else if (inScript && await this.#hitsBreakpoint(reason, callFrames[0])) {
       return this.#stop("breakpoint", frames);
     }
+    const watched = reason === "Breakpoint" && this.#watched.length + this.#watchedConditions.length > 0;
+    if (inScript && reason === "Breakpoint" && !watched) return this.#stop("breakpoint", frames);
     if (inScript && reason === "DebuggerStatement") return this.#stop("pause", frames);
     if (!this.#step) return this.#resume("resume");
     if (watched && !this.#isWatched(this.#step, frames)) {
@@ -545,25 +759,32 @@ class Bridge {
   async #stop(reason: string, frames: Frame[]) {
     await this.#endStep();
     this.#paused = frames;
-    this.#event("stopped", { reason, threadId: THREAD, allThreadsStopped: true });
+    const description = this.#thrown && [this.#thrown.type, this.#thrown.message].filter(Boolean).join(": ");
+    this.#event("stopped", { reason, description, threadId: THREAD, allThreadsStopped: true });
   }
 
   async #resume(command: "resume" | "stepOver" | "stepInto" | "stepOut") {
     // A breakpoint changed while paused counts from here on.
     await this.#applying;
     if (this.#paused) {
-      this.#paused = undefined;
+      this.#paused = this.#thrown = undefined;
+      this.#scopes.clear();
+      void this.#values.release().catch(ignoreExit);
       this.#event("continued", { threadId: THREAD, allThreadsContinued: true });
     }
-    await this.#inspector.send(`Debugger.${command}`).catch((error: unknown) => {
-      // The rest of the script can be over before the answer is out.
-      if (!(error instanceof KernelExited)) throw error;
-    });
+    // The rest of the script can be over before the answer is out.
+    await this.#inspector.send(`Debugger.${command}`).catch(ignoreExit);
   }
 
   #requirePause(): Frame[] {
     if (!this.#paused) throw new Error("The script isn't paused.");
     return this.#paused;
+  }
+
+  #pausedFrame(frameId: number): Frame {
+    const frame = this.#requirePause().find(({ id, script }) => id === frameId && script);
+    if (!frame) throw new Error("That frame isn't part of the current pause.");
+    return frame;
   }
 
   // --- Call stack -------------------------------------------------------------
@@ -589,7 +810,7 @@ class Bridge {
     const key = own ? (own.fields ? "fields " : "") + locationKey(own.location.lineNumber, own.location.columnNumber) : "";
     if (body) this.#asyncFunctions.add(key);
     return {
-      id, raw, key, body, scopes,
+      id, raw, key, body, scopes, own: body ? scopes.slice(0, list + 1) : scopes.slice(0, 1),
       name: raw.functionName === "module code" ? "<top-level>" : raw.functionName || own?.name || "<anonymous>",
       script: inScript,
       wrapper: false,
@@ -599,16 +820,19 @@ class Bridge {
     };
   }
 
+  #scopeLocation({ scriptId, lineNumber, columnNumber }: Location): Location {
+    return { scriptId, lineNumber: lineNumber - this.#scopeBase, columnNumber: columnNumber - this.#scopeBase };
+  }
+
   #closures({ scopeChain }: CallFrame): Scope[] {
     const place = ({ location }: CallFrame["scopeChain"][number]) =>
       location && locationKey(location.lineNumber, location.columnNumber);
     return scopeChain.flatMap((scope, index) => {
       if (scope.type !== "closure" || !scope.location) return [];
       const next = scopeChain[index + 1];
-      const { scriptId, lineNumber, columnNumber } = scope.location;
       return [{
         name: scope.name,
-        location: { scriptId, lineNumber: lineNumber - this.#scopeBase, columnNumber: columnNumber - this.#scopeBase },
+        location: this.#scopeLocation(scope.location),
         // It is said to start where the scope around it does.
         fields: next?.type === "nestedLexical" && place(next) === place(scope),
       }];
@@ -634,10 +858,103 @@ class Bridge {
     };
   }
 
+  // --- Variables --------------------------------------------------------------
+
+  #readScopes(frame: Frame): Promise<FrameScope[]> {
+    let scopes = this.#scopes.get(frame.id);
+    if (!scopes) this.#scopes.set(frame.id, scopes = this.#frameScopes(frame));
+    return scopes;
+  }
+
+  async #frameScopes({ raw, own, key }: Frame): Promise<FrameScope[]> {
+    const inFunction = key !== "";
+    // Only what the module imports, which isn't the script's data, has no location.
+    const chain = raw.scopeChain.filter(({ type, location }) => location && !type.startsWith("global"))
+      .map(({ type, object, location }) => {
+        const { lineNumber, columnNumber } = this.#scopeLocation(location!);
+        return { type, object, place: locationKey(lineNumber, columnNumber) };
+      });
+    const places = new Set(own.map(({ location }) => locationKey(location.lineNumber, location.columnNumber)));
+    const locals = inFunction ? chain.findLastIndex(({ type, place }) => type === "closure" && places.has(place)) + 1 : chain.length;
+    const sections = [new Map<string, Row>(), new Map<string, Row>()];
+    if (inFunction && raw.this.type !== "undefined") sections[0].set("this", { name: "this", remote: raw.this });
+
+    const read = await Promise.all(chain.map(({ object }) => this.#values.properties(object.objectId, () => true)(Infinity)));
+    const declared = new Map(this.#script!.declared.map(({ name, kind }) => [name, kind]));
+    read.forEach((rows, index) => {
+      const section = sections[index < locals ? 0 : 1];
+      const { type, place } = chain[index];
+      for (const row of rows) {
+        // Bun also has numbered variables of its own there, and private names.
+        if (!/^[\p{ID_Start}$_]/u.test(row.name) || row.name === "arguments") continue;
+        // A class at the top level is once more in a scope around its methods.
+        const repeated = type === "nestedLexical" && place === locationKey(0, 0)
+          && row.remote?.subtype === "class" && declared.get(row.name) === "class";
+        if (!repeated && !section.has(row.name)) section.set(row.name, row);
+      }
+    });
+    // Another variable of the same name can't be read from this frame.
+    const names = [...declared.keys()].filter((name) => !sections.some((section) => section.has(name)));
+    const topLevel = await this.#readTopLevel(raw.callFrameId, names);
+    const isData = ({ name }: Row) => declared.get(name) === "variable";
+    return [
+      { name: "Local", rows: [...sections[0].values()], expensive: false },
+      { name: "Closure", rows: [...sections[1].values()], expensive: false },
+      {
+        name: "Top level",
+        rows: [...topLevel.filter(isData), ...topLevel.filter((row) => !isData(row))],
+        // Collapsed at first.
+        expensive: inFunction,
+      },
+    ].filter(({ rows }) => rows.length > 0);
+  }
+
+  /** Read variables by name, without those that have no value yet. */
+  async #readTopLevel(callFrameId: string, names: string[]): Promise<Row[]> {
+    if (!names.length) return [];
+    // The script can declare any name, `Object` and `globalThis` included. So this
+    // uses none but the one being read, which nothing here can hide.
+    const reads = names.map((name, index) => `...(() => { try { return [${index}, ${name}]; } catch { return []; } })()`);
+    const { result, wasThrown } = await this.#values.evaluate(callFrameId, `[${reads.join(", ")}]`);
+    if (wasThrown) throw new Error("CodingPad can't read this frame.");
+    const values = await this.#values.elements(result);
+    return Array.from({ length: values.length / 2 }, (_, index) =>
+      ({ name: names[values[index * 2].value], remote: values[index * 2 + 1] }));
+  }
+
+  async #describeScopes(frame: Frame): Promise<Json[]> {
+    return (await this.#readScopes(frame)).map(({ name, rows, expensive }) => ({
+      name, expensive, variablesReference: this.#values.list(rows), namedVariables: rows.length,
+    }));
+  }
+
+  /** The variable of a name, read without running anything, or the value of an expression. */
+  async #evaluate(frame: Frame, expression: string, context: string): Promise<Json> {
+    const answer = ({ value, ...variable }: Variable) => ({ ...variable, result: value });
+    if (context === "hover") {
+      const row = (await this.#readScopes(frame)).flatMap(({ rows }) => rows).find(({ name }) => name === expression);
+      return row ? answer(await this.#values.describe(row)) : {};
+    }
+    const code = withDump(toJavaScript(expression));
+    const { result, wasThrown } = await this.#values.evaluate(frame.raw.callFrameId, code);
+    // It can have changed anything.
+    this.#scopes.clear();
+    if (wasThrown) {
+      const { type, message } = await this.#describeError(result);
+      throw new Error(message ? `${type}: ${message}` : type);
+    }
+    // One that the script made must still end the run if nothing handles it.
+    if (result.className === "Promise" && code.includes("(")) await this.#values.call("handle", result);
+    return answer(await this.#values.describe({ name: expression, remote: result }));
+  }
+
   // --- Stepping ---------------------------------------------------------------
 
   async #beginStep(action: Step["action"]) {
     const frames = this.#requirePause();
+    // The supervisor first leaves other code that an exception was thrown in. The
+    // exception does so by itself, and then goes on to what catches it.
+    if (action === "stepOut" && !frames[0].script) action = "next";
     const origin = frames.filter((frame) => frame.script && !frame.wrapper);
     const left = action === "stepOut";
     // Nothing of the script comes after its top level.
@@ -653,20 +970,19 @@ class Bridge {
       returned: false,
       // Bun's own steps over a `yield` or out of a generator miss what reads from it.
       leaves: isGenerator(frames) && (left || statement.yields),
-      threw: false,
+      threw: this.#thrown !== undefined,
       awaits: statement.awaits,
       yields: statement.yields,
       waiting: left && origin.length === 1,
       unwatched: [],
+      catchesAll: false,
       repeats: 0,
     };
     // Bun ends a step at an `await` that has to wait. The script then goes on in a
     // microtask, so pause at each of those until it is the one being stepped in.
     await this.#inspector.send("Debugger.setPauseOnMicrotasks", { enabled: true });
     // Leaving an async function by an exception looks the same as an `await`.
-    if (!step.finished && origin[0].body) {
-      await this.#inspector.send("Debugger.setPauseOnExceptions", { state: "all" });
-    }
+    step.catchesAll = !step.finished && origin[0].body;
     if (action !== "stepIn" && !step.leaves) {
       const losing = origin.findIndex((frame) => this.#losesSteps(frame));
       if (losing >= 0 && losing + 1 < origin.length) {
@@ -675,6 +991,7 @@ class Bridge {
       }
     }
     this.#step = step;
+    await this.#applyExceptions();
     if (step.waiting) return this.#resume("resume");
     return this.#resume(step.leaves || action === "stepIn" ? "stepInto" : left ? "stepOut" : "stepOver");
   }
@@ -685,7 +1002,7 @@ class Bridge {
     await Promise.all([
       this.#unwatchFunctions(),
       this.#inspector.send("Debugger.setPauseOnMicrotasks", { enabled: false }),
-      this.#inspector.send("Debugger.setPauseOnExceptions", { state: "none" }),
+      this.#applyExceptions(),
     ]);
   }
 
@@ -710,16 +1027,29 @@ class Bridge {
       end: { scriptId, lineNumber: lines.length, columnNumber: 0 },
     }) as { locations: Location[] };
     await this.#changeBreakpoints(async () => {
+      const isWatched = ({ lineNumber, columnNumber }: Location) =>
+        functions.has(syntax.functionAt(lineNumber, columnNumber));
+      // Bun takes no second breakpoint where a conditional one is.
+      const conditional = this.#applied.values()
+        .filter(({ conditional, breakpoint }) => conditional && breakpoint && isWatched(breakpoint.location));
+      await this.#watchConditions([...this.#watchedConditions, ...conditional.map(({ id }) => id)]);
       const watched = await Promise.all(locations
-        .filter((location) => functions.has(syntax.functionAt(location.lineNumber, location.columnNumber)))
+        .filter(isWatched)
         .map(({ lineNumber: line, columnNumber: column }) => this.#setBreakpoint({ line, column })));
       this.#watched.push(...watched.filter((breakpoint) => breakpoint !== null));
     });
   }
 
+  async #watchConditions(ids: number[]) {
+    if (!ids.length && !this.#watchedConditions.length) return;
+    this.#watchedConditions = ids;
+    await this.#inspector.send("Runtime.evaluate", { expression: `${HELPER}.watch(${JSON.stringify(ids)})` });
+  }
+
   #unwatchFunctions() {
-    if (!this.#watched.length) return this.#applying;
+    if (!this.#watched.length && !this.#watchedConditions.length) return this.#applying;
     return this.#changeBreakpoints(async () => {
+      await this.#watchConditions([]);
       await Promise.all(this.#watched.splice(0).map(({ breakpointId }) =>
         this.#inspector.send("Debugger.removeBreakpoint", { breakpointId })));
     });
@@ -737,7 +1067,8 @@ class Bridge {
     // Uses no name that the script could have declared.
     const expression = "(() => { try { (void 0)(); } catch (error) { return error.stack; } })()";
     const { result } = await this.#inspector.send("Debugger.evaluateOnCallFrame", {
-      callFrameId: frames[0].raw.callFrameId, expression, returnByValue: true,
+      callFrameId: (frames.find((frame) => frame.script) ?? frames[0]).raw.callFrameId, expression, returnByValue: true,
+      doNotPauseOnExceptionsAndMuteConsole: true,
     });
     const stack = typeof result?.value === "string" ? result.value as string : "";
     // "at async name (file:line:column)", or "at async file:line:column".
@@ -826,6 +1157,58 @@ class Bridge {
     return body && !this.#startsWith(script, own, "{")
       && (own.location.lineNumber !== lineNumber || own.location.columnNumber !== columnNumber);
   }
+}
+
+/** Whether an exception leaves the functions it is thrown in, or else is one that an `await` will throw again. */
+function escapes({ syntax }: Script, stack: Frame[]) {
+  for (const { body, raw: { location } } of stack) {
+    if (body || syntax.catches(location.lineNumber, location.columnNumber)) return false;
+  }
+  return true;
+}
+
+const transpiler = new Bun.Transpiler({ loader: "ts", target: "bun", deadCodeElimination: false });
+
+/** An expression without its types, or an error that says what is wrong with it. */
+function toJavaScript(expression: string): string {
+  let code: string;
+  try {
+    // In a function `this` keeps its meaning, and `await` is refused.
+    code = transpiler.transformSync(`(function () { return (${expression.trim().replace(/[;\s]+$/, "")}\n); })`);
+  } catch (error) {
+    const { errors, message } = error as { errors?: { message: string }[]; message: string };
+    throw new Error(`SyntaxError: ${errors?.[0]?.message ?? message}`);
+  }
+  const value = /^\(function\(\) \{\s*return ?([^]*);\s*\}\);\s*$/.exec(code)?.[1];
+  if (value === undefined) throw new Error("SyntaxError: This isn't an expression.");
+  // `return undefined` is printed without its value.
+  return `(${value || "void 0"})`;
+}
+
+/** Let an expression use `dump`, whose import Bun drops if the script doesn't use it. */
+function withDump(code: string) {
+  return /\bdump\b/.test(code)
+    ? `((dump) => ${code})(typeof dump === "undefined" ? ${HELPER}.dump : dump)`
+    : code;
+}
+
+/** What Bun is to check at a breakpoint. The kernel reports a condition that fails, which Bun would ignore. */
+function conditionFor(id: number, { version, breakpoints }: Wanted) {
+  const tests = breakpoints.map(({ condition = "" }) => {
+    let code: string;
+    try {
+      code = toJavaScript(condition);
+    } catch (error) {
+      code = `${HELPER}.invalid(${JSON.stringify((error as Error).message)})`;
+    }
+    return `() => ${code}`;
+  });
+  return `${HELPER}.stops(${id}, [${tests.join(", ")}], () => (${JSON.stringify({ version, breakpoints })}))`;
+}
+
+/** The answer no longer matters once the kernel has exited. */
+function ignoreExit(error: unknown) {
+  if (!(error instanceof KernelExited)) throw error;
 }
 
 /** Whether the function that is running is a generator, resumed by what reads from it. */

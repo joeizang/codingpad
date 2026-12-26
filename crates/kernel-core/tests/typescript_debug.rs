@@ -1,0 +1,1562 @@
+//! Debugging TypeScript scripts with Bun. Skipped when Bun isn't installed, unless
+//! `CODINGPAD_REQUIRE_TYPESCRIPT_DEBUGGER=1`.
+use codingpad_kernel_core::{
+    databases::{Connection, ConnectionStore, DatabaseKind, TlsMode},
+    secrets::{SecretStore, Vault},
+    DebugEvent, DebugStackFrame, KernelEvent, Language, RunResult, Supervisor,
+};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+use tokio::{process::Command, sync::mpsc, task::JoinHandle, time::timeout};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The Bun that a default `Supervisor` finds, looking where it does.
+fn installed_bun() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "bun.exe" } else { "bun" };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    #[allow(deprecated)]
+    let home = std::env::home_dir().map(|home| home.join(".bun/bin"));
+    std::env::split_paths(&path)
+        .chain(home)
+        .map(|directory| directory.join(name))
+        .find(|bun| bun.is_file())
+}
+
+fn skip_without_bun(test_name: &str) -> bool {
+    if installed_bun().is_some() {
+        return false;
+    }
+    assert!(
+        std::env::var("CODINGPAD_REQUIRE_TYPESCRIPT_DEBUGGER").as_deref() != Ok("1"),
+        "{test_name}: Bun was not found"
+    );
+    eprintln!("SKIPPING {test_name}: Bun was not found");
+    true
+}
+
+/// What a kernel has sent so far, in order.
+#[derive(Default)]
+struct Output {
+    stdout: String,
+    stderr: String,
+    dumps: Vec<Value>,
+    /// How often the adapter paused, including any pause that wasn't shown.
+    stops: usize,
+    ok: bool,
+}
+
+impl Output {
+    fn add(&mut self, event: &KernelEvent) {
+        match event.method.as_str() {
+            "stream" => {
+                let text = event.params["text"].as_str().unwrap();
+                match event.params["stream"].as_str() {
+                    Some("stdout") => self.stdout.push_str(text),
+                    _ => self.stderr.push_str(text),
+                }
+            }
+            "dump" => self.dumps.push(event.params["node"].clone()),
+            "dump_update" => {
+                let updated = &event.params["nodeId"];
+                let node = self.dumps.iter_mut().find(|node| node["id"] == *updated);
+                *node.unwrap() = event.params["node"].clone();
+            }
+            _ => {}
+        }
+    }
+
+    /// Take in an event that isn't a pause.
+    fn note(&mut self, event: DebugEvent) {
+        match event {
+            DebugEvent::Kernel { event } => self.add(&event),
+            DebugEvent::Dap { event, .. } if event == "stopped" => self.stops += 1,
+            _ => {}
+        }
+    }
+
+    fn values(&self) -> Vec<Value> {
+        self.dumps.iter().map(|node| node["v"].clone()).collect()
+    }
+}
+
+#[derive(Debug)]
+struct Pause {
+    thread_id: i64,
+    line: Option<u32>,
+    source: Option<String>,
+    reason: String,
+    frames: Vec<DebugStackFrame>,
+    all_frames: Vec<DebugStackFrame>,
+}
+
+impl Pause {
+    /// The script's functions on the call stack, with their lines.
+    fn stack(&self) -> Vec<(&str, u32)> {
+        self.frames
+            .iter()
+            .map(|frame| (frame.name.as_str(), frame.line.unwrap()))
+            .collect()
+    }
+}
+
+/// A debug run in progress.
+struct Session {
+    supervisor: Arc<Supervisor>,
+    id: &'static str,
+    events: mpsc::UnboundedReceiver<DebugEvent>,
+    run: JoinHandle<Result<RunResult, String>>,
+    output: Output,
+}
+
+impl Session {
+    fn start(
+        supervisor: &Arc<Supervisor>,
+        id: &'static str,
+        source: &str,
+        path: Option<&Path>,
+        breakpoints: &[u32],
+    ) -> Self {
+        let (tx, events) = mpsc::unbounded_channel();
+        let run = tokio::spawn({
+            let supervisor = Arc::clone(supervisor);
+            let source = source.to_owned();
+            let path = path.map(|path| path.to_string_lossy().into_owned());
+            let breakpoints = breakpoints.to_vec();
+            async move {
+                let result = supervisor
+                    .debug_language_at_with_data(
+                        id,
+                        &source,
+                        Language::Typescript,
+                        path.as_deref(),
+                        &breakpoints,
+                        None,
+                        move |event| {
+                            let _ = tx.send(event);
+                        },
+                    )
+                    .await;
+                // A run that ends early otherwise only shows as a closed channel.
+                println!("debug run {id} ended: {result:?}");
+                result
+            }
+        });
+        Self {
+            supervisor: Arc::clone(supervisor),
+            id,
+            events,
+            run,
+            output: Output::default(),
+        }
+    }
+
+    /// Wait for the next pause, or return `None` if the run ends first.
+    async fn pause_or_end(&mut self) -> Option<Pause> {
+        timeout(WAIT, async {
+            while let Some(event) = self.events.recv().await {
+                match event {
+                    DebugEvent::Paused {
+                        thread_id,
+                        generation: _,
+                        line,
+                        source,
+                        reason,
+                        frames,
+                        all_frames,
+                        exception: _,
+                    } => {
+                        return Some(Pause {
+                            thread_id,
+                            line,
+                            source,
+                            reason,
+                            frames,
+                            all_frames,
+                        })
+                    }
+                    event => self.output.note(event),
+                }
+            }
+            None
+        })
+        .await
+        .expect("Timed out waiting for a pause")
+    }
+
+    async fn pause(&mut self) -> Pause {
+        match self.pause_or_end().await {
+            Some(pause) => pause,
+            None => panic!(
+                "The debug run ended before pausing. stderr: {}",
+                self.output.stderr
+            ),
+        }
+    }
+
+    /// Wait for the next pause and check its line.
+    async fn pause_at(&mut self, line: u32) -> Pause {
+        let pause = self.pause().await;
+        assert_eq!(pause.line, Some(line), "{pause:?}");
+        pause
+    }
+
+    /// Read output until `ready`, without the run having to continue.
+    async fn wait_for_output(&mut self, ready: impl Fn(&Output) -> bool) {
+        timeout(WAIT, async {
+            while !ready(&self.output) {
+                match self.events.recv().await {
+                    Some(event) => self.output.note(event),
+                    None => panic!("The debug run ended before the expected output"),
+                }
+            }
+        })
+        .await
+        .expect("Timed out waiting for output");
+    }
+
+    async fn resume(&self) {
+        self.supervisor
+            .debug_continue(self.id, None)
+            .await
+            .expect("continue failed");
+    }
+
+    async fn step_over(&self, from: &Pause) {
+        self.supervisor
+            .debug_step_over(self.id, Some(from.thread_id))
+            .await
+            .expect("step over failed");
+    }
+
+    async fn step_into(&self, from: &Pause) {
+        self.supervisor
+            .debug_step_into(self.id, Some(from.thread_id))
+            .await
+            .expect("step into failed");
+    }
+
+    async fn step_out(&self, from: &Pause) {
+        self.supervisor
+            .debug_step_out(self.id, Some(from.thread_id))
+            .await
+            .expect("step out failed");
+    }
+
+    /// Step over and check the line it ends on.
+    async fn step_over_to(&mut self, from: &Pause, line: u32) -> Pause {
+        self.step_over(from).await;
+        self.pause_at(line).await
+    }
+
+    async fn step_into_to(&mut self, from: &Pause, line: u32) -> Pause {
+        self.step_into(from).await;
+        self.pause_at(line).await
+    }
+
+    async fn step_out_to(&mut self, from: &Pause, line: u32) -> Pause {
+        self.step_out(from).await;
+        self.pause_at(line).await
+    }
+
+    async fn set_breakpoints(&self, lines: &[u32]) {
+        let breakpoints: Vec<_> = lines.iter().copied().map(Into::into).collect();
+        self.supervisor
+            .debug_set_breakpoints(self.id, &breakpoints)
+            .await
+            .expect("setting breakpoints failed");
+    }
+
+    /// The run must end by itself, without another pause.
+    async fn finish(mut self) -> Output {
+        if let Some(pause) = self.pause_or_end().await {
+            panic!("Unexpected pause: {pause:?}");
+        }
+        let result = timeout(WAIT, self.run)
+            .await
+            .expect("Timed out waiting for the debug run to end")
+            .expect("debug task panicked")
+            .expect("debug run returned an error");
+        assert!(!result.stopped);
+        self.output.ok = result.ok;
+        self.output
+    }
+
+    async fn finish_ok(self) -> Output {
+        let output = self.finish().await;
+        assert!(output.ok, "stderr: {}", output.stderr);
+        output
+    }
+}
+
+/// An ordinary run in the warm kernel.
+async fn run(supervisor: &Supervisor, id: &str, source: &str, path: Option<&Path>) -> Output {
+    let mut output = Output::default();
+    let path = path.map(|path| path.to_string_lossy().into_owned());
+    let result = timeout(
+        WAIT,
+        supervisor.run_language_at(id, source, Language::Typescript, path.as_deref(), |event| {
+            output.add(&event)
+        }),
+    )
+    .await
+    .expect("run timed out")
+    .expect("run failed");
+    output.ok = result.ok;
+    output
+}
+
+fn save(folder: &Path, name: &str, source: &str) -> std::path::PathBuf {
+    let path = folder.join(name);
+    std::fs::write(&path, source).unwrap();
+    path
+}
+
+/// The line of `text` in `source`, from 1.
+fn line_of(source: &str, text: &str) -> u32 {
+    let index = source.find(text).unwrap_or_else(|| panic!("no {text:?}"));
+    source[..index].matches('\n').count() as u32 + 1
+}
+
+/// Exercises everything that moves lines: a shebang, types that Bun removes, and
+/// a final expression that the kernel wraps.
+const TYPED: &str = r#"#!/usr/bin/env bun
+// A comment
+import { dump } from "codingpad";
+interface Item {
+  name: string;
+  price: number;
+}
+type Names = string[];
+
+const items: Item[] = [{ name: "pen", price: 2 }, { name: "ink", price: 5 }];
+function total(list: Item[]): number {
+  let sum: number = 0;
+  for (const item of list) {
+    sum += item.price;
+  }
+  return sum;
+}
+console.log("before");
+const sum = total(items) as number;
+console.error("after");
+dump(Array.from({ length: 250 }, (_, index) => ({ index })));
+sum * 2
+"#;
+
+#[tokio::test]
+async fn typescript_debug_pauses_at_breakpoints_and_keeps_results() {
+    if skip_without_bun("typescript_debug_pauses_at_breakpoints_and_keeps_results") {
+        return;
+    }
+    // Everything here is special in the pattern that Just My Code uses.
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().join("a+b (1) [x] #é");
+    std::fs::create_dir(&folder).unwrap();
+    // Debug uses the editor's text, not the file's.
+    let path = save(
+        &folder,
+        "two+two %20.ts",
+        "throw new Error('saved copy ran')",
+    );
+    let supervisor = Arc::new(Supervisor::default());
+
+    let first = line_of(TYPED, "const items");
+    let inner = line_of(TYPED, "sum += ");
+    let last = line_of(TYPED, "sum * 2");
+    let mut session = Session::start(
+        &supervisor,
+        "typed",
+        TYPED,
+        Some(&path),
+        &[first, inner, last],
+    );
+    let pause = session.pause_at(first).await;
+    assert_eq!(pause.reason, "breakpoint");
+    assert_eq!(pause.stack(), [("<top-level>", first)]);
+    assert_eq!(pause.source.as_deref(), path.to_str());
+    assert_eq!(session.output.stdout, "");
+    session.resume().await;
+
+    let pause = session.pause_at(inner).await;
+    let call = line_of(TYPED, "const sum = total");
+    assert_eq!(pause.stack(), [("total", inner), ("<top-level>", call)]);
+    // Output from before the pause has arrived.
+    session
+        .wait_for_output(|output| output.stdout == "before\n")
+        .await;
+    session.resume().await;
+    session.pause_at(inner).await;
+    session.resume().await;
+    session.pause_at(last).await;
+    session.resume().await;
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "before\n");
+    assert_eq!(output.stderr, "after\n");
+    assert_eq!(output.stops, 4);
+    assert_eq!(output.dumps[1]["v"], 14);
+
+    // The kernel is kept for its results.
+    let table = &output.dumps[0];
+    assert_eq!(table["rows"].as_array().unwrap().len(), 100);
+    let page = supervisor
+        .expand(
+            "typed",
+            table["handle"].as_str().unwrap(),
+            Some("200"),
+            None,
+        )
+        .await
+        .unwrap()
+        .node;
+    assert_eq!(page["rows"].as_array().unwrap().len(), 50);
+    assert_eq!(page["rows"][0][0]["v"], 200);
+    let export = supervisor
+        .export_page("typed", table["handle"].as_str().unwrap(), None, 100)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(export).unwrap()["total"], 250);
+
+    // Run sends the same, and pauses at nothing.
+    let plain = run(&supervisor, "typed", TYPED, Some(&path)).await;
+    assert!(plain.ok);
+    assert_eq!(plain.stdout, output.stdout);
+    assert_eq!(plain.stderr, output.stderr);
+    assert_eq!(plain.values(), output.values());
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_steps_over_into_and_out_within_the_script() {
+    if skip_without_bun("typescript_debug_steps_over_into_and_out_within_the_script") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"import { dump } from "codingpad";
+type Count = number;
+function leaf(n: Count): Count {
+  const doubled = n * 2;
+  return doubled;
+}
+function middle(n: Count): Count {
+  const value = leaf(n);
+  dump(value);
+  return value + 1;
+}
+console.log("start");
+const first = middle(1);
+const second = [first, 5].map((n) => leaf(n));
+class Point {
+  constructor(readonly x: Count) {
+    console.log(x);
+  }
+  get double(): Count { return leaf(this.x); }
+}
+const point = new Point(second[0]);
+dump(point.double);
+"#;
+    let line = |text| line_of(source, text);
+    let mut session = Session::start(
+        &supervisor,
+        "steps",
+        source,
+        None,
+        &[line("console.log(\"start\")")],
+    );
+    let start = session.pause_at(line("console.log(\"start\")")).await;
+    assert_eq!(start.reason, "breakpoint");
+    // Nothing to step into.
+    let call = session.step_into_to(&start, line("const first")).await;
+    assert_eq!(call.reason, "step");
+
+    let middle = session.step_into_to(&call, line("const value")).await;
+    assert_eq!(
+        middle.stack(),
+        [
+            ("middle", line("const value")),
+            ("<top-level>", line("const first"))
+        ]
+    );
+    let leaf = session.step_into_to(&middle, line("const doubled")).await;
+    assert_eq!(leaf.stack().len(), 3);
+    let leaf = session.step_over_to(&leaf, line("return doubled")).await;
+    // The call has returned, and its result is in `value`.
+    let middle = session.step_out_to(&leaf, line("dump(value)")).await;
+    // `dump` isn't the script's own code.
+    let middle = session.step_into_to(&middle, line("return value")).await;
+    // Stepping on from a function's end goes back to its caller.
+    let top = session.step_over_to(&middle, line("const second")).await;
+    assert_eq!(top.stack(), [("<top-level>", line("const second"))]);
+
+    // Into a callback, though `map` isn't the script's own code.
+    let callback = session.step_into_to(&top, line("const second")).await;
+    assert_eq!(callback.stack().len(), 2, "{callback:?}");
+    let leaf = session.step_into_to(&callback, line("const doubled")).await;
+    assert_eq!(leaf.stack()[0].0, "leaf");
+    session.set_breakpoints(&[line("const point")]).await;
+    session.resume().await;
+
+    let top = session.pause_at(line("const point")).await;
+    // The parameter is also a property, which is a step of its own.
+    let constructor = session.step_into_to(&top, line("constructor(")).await;
+    assert_eq!(constructor.stack()[0].0, "Point");
+    let constructor = session
+        .step_over_to(&constructor, line("console.log(x)"))
+        .await;
+    let top = session
+        .step_out_to(&constructor, line("dump(point.double)"))
+        .await;
+    let getter = session.step_into_to(&top, line("get double")).await;
+    let leaf = session.step_into_to(&getter, line("const doubled")).await;
+    assert_eq!(leaf.stack().len(), 3);
+    session.resume().await;
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "start\n6\n");
+    assert_eq!(output.values(), [2, 12]);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_steps_over_await() {
+    if skip_without_bun("typescript_debug_steps_over_await") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"const noise = setInterval(() => {
+  Math.random();
+}, 1);
+async function inner(n: number): Promise<number> {
+  await Bun.sleep(5);
+  const value = n * 2;
+  return value;
+}
+async function outer(): Promise<number> {
+  const one = await inner(1);
+  const two = await inner(one);
+  return one + two;
+}
+const quick = async (n: number) => n + 1;
+console.log("start");
+await Bun.sleep(5);
+const total = await outer();
+const more = await quick(total);
+const both = await Promise.all([inner(1), inner(2)]);
+for await (const item of [quick(1), quick(2)]) {
+  console.log(item);
+}
+clearInterval(noise);
+[total, more, both.length]
+"#;
+    let line = |text| line_of(source, text);
+    let mut session = Session::start(
+        &supervisor,
+        "await",
+        source,
+        None,
+        &[line("console.log(\"start\")")],
+    );
+    let pause = session.pause_at(line("console.log(\"start\")")).await;
+    let pause = session
+        .step_over_to(&pause, line("await Bun.sleep(5);\nconst total"))
+        .await;
+    let pause = session.step_over_to(&pause, line("const total")).await;
+
+    // Into an async function, over its awaits, and out of its end.
+    let outer = session.step_into_to(&pause, line("const one")).await;
+    assert_eq!(
+        outer.stack(),
+        [
+            ("outer", line("const one")),
+            ("<top-level>", line("const total"))
+        ]
+    );
+    let inner = session
+        .step_into_to(&outer, line("await Bun.sleep(5);\n  const"))
+        .await;
+    assert_eq!(inner.stack().len(), 3, "{inner:?}");
+    let inner = session.step_over_to(&inner, line("const value")).await;
+    // What called it isn't on the stack any more, now that it was resumed.
+    assert_eq!(inner.stack(), [("inner", line("const value"))]);
+    let inner = session.step_over_to(&inner, line("return value")).await;
+    let outer = session.step_over_to(&inner, line("const two")).await;
+    assert_eq!(outer.stack()[0].0, "outer");
+    // Over all of a call that waits.
+    let outer = session.step_over_to(&outer, line("return one")).await;
+    let pause = session.step_over_to(&outer, line("const more")).await;
+    assert_eq!(pause.stack(), [("<top-level>", line("const more"))]);
+    let pause = session.step_over_to(&pause, line("const both")).await;
+    let pause = session.step_over_to(&pause, line("for await")).await;
+    let mut pause = session
+        .step_over_to(&pause, line("console.log(item)"))
+        .await;
+    // The loop's own line may or may not be shown between its rounds.
+    let mut rounds = 1;
+    while pause.line != Some(line("clearInterval")) {
+        session.step_over(&pause).await;
+        pause = session.pause().await;
+        if pause.line == Some(line("console.log(item)")) {
+            rounds += 1;
+        }
+    }
+    assert_eq!(rounds, 2);
+    let pause = session.step_over_to(&pause, line("[total")).await;
+    session.step_over(&pause).await;
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "start\n2\n3\n");
+    assert_eq!(output.dumps[0]["items"][0]["v"], 6);
+    supervisor.shutdown().await;
+}
+
+/// The event loop resumes in the middle of a statement, which can call a function.
+#[tokio::test]
+async fn typescript_debug_steps_through_async_arrow_functions_and_calls_after_an_await() {
+    if skip_without_bun(
+        "typescript_debug_steps_through_async_arrow_functions_and_calls_after_an_await",
+    ) {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"function double(n: number) {
+  return n * 2;
+}
+const load = async (n: number) => {
+  const sum = (await Bun.sleep(1), double(n));
+  return sum;
+};
+const short = async (n: number) => await load(n);
+console.log("start");
+const result = await short(1);
+console.log(result);
+"#;
+    let line = |text| line_of(source, text);
+    let sum = line("const sum");
+    let mut session = Session::start(&supervisor, "arrow", source, None, &[9]);
+    let pause = session.pause_at(9).await;
+    let pause = session.step_over_to(&pause, line("const result")).await;
+    let pause = session.step_into_to(&pause, line("const short")).await;
+    let load = session.step_into_to(&pause, sum).await;
+    let callers = [
+        ("load", sum),
+        ("short", line("const short")),
+        ("<top-level>", line("const result")),
+    ];
+    assert_eq!(load.stack(), callers);
+    let double = session.step_into_to(&load, line("return n * 2")).await;
+    assert_eq!(double.stack(), [("double", 2), ("load", sum)]);
+    session.resume().await;
+    session.finish_ok().await;
+
+    let mut session = Session::start(&supervisor, "arrow", source, None, &[sum]);
+    let load = session.pause_at(sum).await;
+    let load = session.step_over_to(&load, line("return sum")).await;
+    assert_eq!(load.stack(), [("load", line("return sum"))]);
+    let pause = session
+        .step_over_to(&load, line("console.log(result)"))
+        .await;
+    session.step_over(&pause).await;
+    session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_steps_out_of_async_functions() {
+    if skip_without_bun("typescript_debug_steps_out_of_async_functions") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"async function inner(n: number) {
+  const before = n;
+  await Bun.sleep(5);
+  const value = before * 2;
+  return value;
+}
+async function outer() {
+  const one = await inner(1);
+  const two = await inner(one);
+  return one + two;
+}
+const total = await outer();
+console.log(total);
+"#;
+    let line = |text| line_of(source, text);
+    for (breakpoint, stack) in [("const before", 3), ("const value", 1)] {
+        let mut session = Session::start(&supervisor, "out", source, None, &[line(breakpoint)]);
+        let inner = session.pause_at(line(breakpoint)).await;
+        assert_eq!(inner.stack().len(), stack, "{inner:?}");
+        session.set_breakpoints(&[]).await;
+        let outer = session.step_out_to(&inner, line("const two")).await;
+        assert_eq!(outer.stack(), [("outer", line("const two"))]);
+        let top = session.step_out_to(&outer, line("console.log")).await;
+        assert_eq!(top.stack(), [("<top-level>", line("console.log"))]);
+        session.step_out(&top).await;
+        assert_eq!(session.finish_ok().await.stdout, "6\n");
+    }
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_steps_through_async_generators_and_exceptions() {
+    if skip_without_bun("typescript_debug_steps_through_async_generators_and_exceptions") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"async function* numbers() {
+  await Bun.sleep(1);
+  yield 1;
+}
+async function fail() {
+  await Bun.sleep(1);
+  throw new Error("late");
+}
+async function guard() {
+  try {
+    await fail();
+  } catch {
+    console.log("caught");
+  }
+}
+console.log("start");
+for await (const number of numbers()) {
+  console.log(number);
+}
+await guard();
+console.log("end");
+"#;
+    let line = |text| line_of(source, text);
+    let mut session = Session::start(
+        &supervisor,
+        "leave",
+        source,
+        None,
+        &[line("console.log(\"start\")")],
+    );
+    let pause = session.pause_at(line("console.log(\"start\")")).await;
+    let pause = session.step_over_to(&pause, line("for await")).await;
+    let pause = session
+        .step_into_to(&pause, line("await Bun.sleep(1);\n  yield"))
+        .await;
+    // Neither an await nor a yield is mistaken for the other.
+    let pause = session.step_over_to(&pause, line("yield 1")).await;
+    let pause = session
+        .step_over_to(&pause, line("console.log(number)"))
+        .await;
+    let pause = session.step_over_to(&pause, line("for await")).await;
+    let pause = session.step_over_to(&pause, line("await guard()")).await;
+    let pause = session.step_into_to(&pause, line("await fail()")).await;
+    let pause = session
+        .step_into_to(&pause, line("await Bun.sleep(1);\n  throw"))
+        .await;
+    let pause = session.step_over_to(&pause, line("throw new Error")).await;
+    let pause = session.step_over_to(&pause, line("await fail()")).await;
+    assert_eq!(pause.stack(), [("guard", line("await fail()"))]);
+    let pause = session
+        .step_over_to(&pause, line("console.log(\"caught\")"))
+        .await;
+    let pause = session
+        .step_over_to(&pause, line("console.log(\"end\")"))
+        .await;
+    session.step_over(&pause).await;
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "start\n1\ncaught\nend\n");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_steps_through_classes_and_generators() {
+    if skip_without_bun("typescript_debug_steps_through_classes_and_generators") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"class Shape {
+  size = this.measure();
+  static count = 0;
+  measure() {
+    return 4;
+  }
+  area = () => this.size * this.size;
+}
+function* sizes() {
+  yield 1;
+  yield 2;
+}
+console.log("start");
+const shape = new Shape();
+shape.area();
+let total = 0;
+for (const size of sizes()) {
+  total += size;
+}
+console.log(total);
+"#;
+    let line = |text| line_of(source, text);
+    let mut session = Session::start(
+        &supervisor,
+        "class",
+        source,
+        None,
+        &[line("console.log(\"start\")")],
+    );
+    let pause = session.pause_at(line("console.log(\"start\")")).await;
+    let pause = session.step_over_to(&pause, line("const shape")).await;
+    let method = session.step_into_to(&pause, line("return 4")).await;
+    assert_eq!(method.stack()[0].0, "measure");
+    assert_eq!(method.stack().len(), 3, "{method:?}");
+    let pause = session.step_out_to(&method, line("shape.area()")).await;
+    let arrow = session.step_into_to(&pause, line("area = ")).await;
+    let pause = session.step_out_to(&arrow, line("let total")).await;
+    let pause = session.step_over_to(&pause, line("for (const size")).await;
+    let pause = session.step_into_to(&pause, line("yield 1")).await;
+    let pause = session.step_over_to(&pause, line("total += size")).await;
+    let pause = session.step_over_to(&pause, line("for (const size")).await;
+    session.step_into_to(&pause, line("yield 2")).await;
+    session.resume().await;
+    assert_eq!(session.finish_ok().await.stdout, "start\n3\n");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_breakpoints_can_change_while_paused() {
+    if skip_without_bun("typescript_debug_breakpoints_can_change_while_paused") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "let total: number = 0;\n",
+        "for (let i = 0; i < 4; i++) {\n",
+        "  total += i;\n",     // 3 <- set, then cleared
+        "  console.log(i);\n", // 4 <- added, then cleared
+        "}\n",
+        "console.log('done');\n",  // 6 <- added
+        "// Nothing runs here.\n", // 7 <- moves to 9
+        "\n",
+        "console.log('last');\n",
+    );
+    let mut session = Session::start(&supervisor, "toggle", source, None, &[3]);
+    session.pause_at(3).await;
+    session.set_breakpoints(&[3, 4]).await;
+    session.resume().await;
+    session.pause_at(4).await;
+    session.set_breakpoints(&[4]).await;
+    session.resume().await;
+    session.pause_at(4).await;
+    session.set_breakpoints(&[6, 7]).await;
+    session.resume().await;
+    session.pause_at(6).await;
+    session.resume().await;
+    session.pause_at(9).await;
+    // Clearing the breakpoint that a script is paused at doesn't resume it.
+    session.set_breakpoints(&[]).await;
+    session.resume().await;
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "0\n1\n2\n3\ndone\nlast\n");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_binds_breakpoints_changed_while_running() {
+    if skip_without_bun("typescript_debug_binds_breakpoints_changed_while_running") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "let rounds = 0;\n",
+        "console.log('running');\n",
+        "while (rounds < 100_000) {\n",
+        "  await Bun.sleep(5);\n",
+        "  rounds++;\n", // 5
+        "}\n",
+    );
+    let mut session = Session::start(&supervisor, "running", source, None, &[]);
+    session
+        .wait_for_output(|output| output.stdout == "running\n")
+        .await;
+    session.set_breakpoints(&[5]).await;
+    session.pause_at(5).await;
+    supervisor.stop("running").await;
+    assert!(session.run.await.unwrap().unwrap().stopped);
+    supervisor.shutdown().await;
+}
+
+/// Neither a header, a shebang, a byte order mark nor Windows line endings move a
+/// breakpoint, and the first statement can have one.
+#[tokio::test]
+async fn typescript_debug_breaks_on_the_first_statement_whatever_comes_before_it() {
+    if skip_without_bun("typescript_debug_breaks_on_the_first_statement_whatever_comes_before_it") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    for (source, line, column) in [
+        ("console.log(1);\n", 1, 1),
+        ("\u{feff}console.log(1);\n", 1, 1),
+        ("#!/usr/bin/env bun\nconsole.log(1);\n", 2, 1),
+        ("#!/usr/bin/env bun\r\nconsole.log(1);\r\n", 2, 1),
+        (
+            "#!/usr/bin/env bun\n// codingpad: tag=test\ntype A = 1;\n\n  console.log(1);\n",
+            5,
+            3,
+        ),
+        (
+            "import type { A } from './a.ts';\nconsole.log(1 as A);",
+            2,
+            1,
+        ),
+        ("'use strict';\nconsole.log(1);", 2, 1),
+        ("/* a */ console.log(1);", 1, 9),
+        ("await 0;\nconsole.log(1)", 2, 1),
+        ("const fs = require('node:fs');\nconsole.log(1)", 2, 1),
+        ("import fs = require('node:fs');\nfs;\nconsole.log(1)", 3, 1),
+        ("console.log(1); module;", 1, 1),
+    ] {
+        let mut session = Session::start(&supervisor, "first", source, None, &[line]);
+        let pause = session.pause_at(line).await;
+        assert_eq!(pause.frames[0].column, Some(column), "{source:?}");
+        assert_eq!(session.output.stdout, "", "{source:?}");
+        session.resume().await;
+        let output = session.finish().await;
+        assert_eq!(output.stdout, "1\n", "{source:?} {}", output.stderr);
+        assert_eq!(output.stops, 1, "{source:?}");
+    }
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_errors_and_exits_match_run() {
+    if skip_without_bun("typescript_debug_errors_and_exits_match_run") {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = save(folder.path(), "script.ts", "");
+    let supervisor = Arc::new(Supervisor::default());
+    for source in [
+        "",
+        "#!/usr/bin/env bun",
+        "// nothing\n",
+        "type A = 1;",
+        "export {};",
+        "const = 1;",
+        "import { missing } from './missing.ts';\nmissing;",
+        "import { missing } from 'node:fs';\nmissing;",
+        "throw new Error('boom', { cause: 1 });",
+        "console.log(1);\nawait Promise.reject(new TypeError('no'));",
+        "setTimeout(() => { throw new Error('timer') });\nawait Bun.sleep(1_000);",
+        "Promise.reject('rejected');\nawait Bun.sleep(1_000);",
+        "Promise.reject(new Error('after'));\n1",
+        "console.log('before');\nprocess.exit(3);",
+        "process.exitCode = 4;\nconsole.error('x')",
+    ] {
+        let plain = run(&supervisor, "plain", source, Some(&path)).await;
+        let mut debug = Session::start(&supervisor, "debugged", source, Some(&path), &[1, 2, 3]);
+        while debug.pause_or_end().await.is_some() {
+            debug.resume().await;
+        }
+        let debug = debug.finish().await;
+        assert_eq!(debug.ok, plain.ok, "{source:?}");
+        assert_eq!(debug.stdout, plain.stdout, "{source:?}");
+        assert_eq!(debug.stderr, plain.stderr, "{source:?}");
+        assert_eq!(debug.dumps.len(), plain.dumps.len(), "{source:?}");
+        for (debug, plain) in debug.dumps.iter().zip(&plain.dumps) {
+            assert_eq!(debug["message"], plain["message"], "{source:?}");
+            assert_eq!(debug["type"], plain["type"], "{source:?}");
+            // Whatever else is on the stack belongs to the kernel.
+            let frames = |node: &Value| {
+                let mut frames = node["traceback"].as_array().cloned().unwrap_or_default();
+                frames.retain(|frame| frame["script"] == true);
+                frames
+            };
+            assert_eq!(frames(debug), frames(plain), "{source:?}");
+        }
+    }
+    supervisor.shutdown().await;
+}
+
+/// Its imports and the kernel's own frames are on the stack, but aren't the script's.
+#[tokio::test]
+async fn typescript_debug_shows_only_the_scripts_frames_as_its_own() {
+    if skip_without_bun("typescript_debug_shows_only_the_scripts_frames_as_its_own") {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    // As a pattern, this name would match other files and not itself.
+    let folder = folder.path().join("a+b");
+    std::fs::create_dir(&folder).unwrap();
+    let helper = "export function twice<T>(run: (n: number) => T) {\n  run(1);\n  debugger;\n  return run(2);\n}\n";
+    save(&folder, "helper.ts", helper);
+    let source = r#"import { twice } from "./helper.ts";
+const result = twice((n) => {
+  return n * 2;
+});
+console.log(result);
+"#;
+    let path = save(&folder, "script+.ts", source);
+    let supervisor = Arc::new(Supervisor::default());
+    let mut session = Session::start(&supervisor, "frames", source, Some(&path), &[2]);
+    let pause = session.pause_at(2).await;
+    // Past the helper's own `debugger` and lines, to what it calls.
+    let pause = session.step_into_to(&pause, 3).await;
+    assert_eq!(pause.stack(), [("<anonymous>", 3), ("<top-level>", 2)]);
+    let names: Vec<_> = pause
+        .all_frames
+        .iter()
+        .map(|frame| (frame.name.as_str(), frame.line, frame.script))
+        .take(3)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("<anonymous>", Some(3), true),
+            ("twice", Some(2), false),
+            ("<top-level>", Some(2), true)
+        ]
+    );
+    assert_eq!(
+        pause.all_frames[1].source.as_deref(),
+        folder.join("helper.ts").to_str()
+    );
+    let pause = session.step_into_to(&pause, 3).await;
+    session.step_out_to(&pause, 5).await;
+    session.resume().await;
+    assert_eq!(session.finish_ok().await.stdout, "4\n");
+    supervisor.shutdown().await;
+}
+
+/// Results are read by running the script's code again, long after its breakpoints.
+#[tokio::test]
+async fn typescript_debug_expanding_results_never_pauses() {
+    if skip_without_bun("typescript_debug_expanding_results_never_pauses") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"import { dump } from "codingpad";
+function* rows() {
+  for (let i = 0; i < 1000; i++) {
+    if (i >= 100) debugger;
+    yield { i };
+  }
+}
+dump(rows());
+"#;
+    let plain = run(&supervisor, "rows", source, None).await;
+    let line = line_of(source, "yield");
+    let mut session = Session::start(&supervisor, "rows", source, None, &[line]);
+    let pause = session.pause_at(line).await;
+    assert_eq!(pause.stack(), [("rows", line), ("<top-level>", 8)]);
+    // Left set, as when somebody continues past the last pause of the run.
+    for _ in 1..100 {
+        session.resume().await;
+        session.pause_at(line).await;
+    }
+    session.resume().await;
+    let output = session.finish_ok().await;
+    let table = &output.dumps[0];
+    assert_eq!(table["rows"].as_array().unwrap().len(), 100);
+    assert_eq!(
+        table["rows"][99][0]["v"],
+        plain.dumps[0]["rows"][99][0]["v"]
+    );
+    let handle = table["handle"].as_str().unwrap();
+    for start in [100, 200] {
+        let page = timeout(
+            WAIT,
+            supervisor.expand("rows", handle, Some(&start.to_string()), None),
+        )
+        .await
+        .expect("Expanding a result paused")
+        .unwrap()
+        .node;
+        assert_eq!(page["rows"].as_array().unwrap().len(), 100);
+        assert_eq!(page["rows"][0][0]["v"], start);
+    }
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_neither_reads_nor_writes_the_cache_of_run() {
+    if skip_without_bun("typescript_debug_neither_reads_nor_writes_the_cache_of_run") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = |value: &str| {
+        format!(
+            "import {{ cache }} from 'codingpad';\n\
+             cache('answer', () => '{value}') + cache('answer', () => 'again')"
+        )
+    };
+    let warm = run(&supervisor, "cache", &source("run"), None).await;
+    assert_eq!(warm.values(), ["runrun"]);
+    for value in ["debug", "later"] {
+        let output = Session::start(&supervisor, "cache", &source(value), None, &[])
+            .finish_ok()
+            .await;
+        // As in a run, the second call finds what the first one stored.
+        assert_eq!(output.values(), [format!("{value}{value}")]);
+    }
+    let warm = run(&supervisor, "cache", &source("after"), None).await;
+    assert_eq!(warm.values(), ["runrun"]);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_reads_secrets_and_connections_and_binds_breakpoints_set_while_starting() {
+    if skip_without_bun(
+        "typescript_debug_reads_secrets_and_connections_and_binds_breakpoints_set_while_starting",
+    ) {
+        return;
+    }
+
+    struct GatedVault {
+        entered: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl Vault for GatedVault {
+        fn get(&self, key: &str) -> Result<Option<String>, String> {
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
+            if let Some(release) = self.release.lock().unwrap().take() {
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(Some(format!("value of {key}")))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("secrets.json"), "[\"api_key\"]").unwrap();
+    let database = folder.path().join("sample.sqlite");
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("CREATE TABLE items(name TEXT); INSERT INTO items VALUES ('Ada');")
+        .unwrap();
+    let connections = Arc::new(ConnectionStore::new(folder.path()));
+    connections
+        .save(Connection {
+            id: String::new(),
+            name: "sample".into(),
+            kind: DatabaseKind::Sqlite,
+            path: Some(database.to_string_lossy().into()),
+            host: None,
+            port: None,
+            database: None,
+            user: None,
+            secret: None,
+            tls: TlsMode::Prefer,
+            trust_server_certificate: false,
+        })
+        .unwrap();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let vault = Arc::new(GatedVault {
+        entered: StdMutex::new(Some(entered_tx)),
+        release: StdMutex::new(Some(release_rx)),
+    });
+    let supervisor = Arc::new(
+        Supervisor::with_data_dir_and_secrets(
+            folder.path().into(),
+            Arc::new(SecretStore::with_vault(folder.path(), vault)),
+        )
+        .with_connections(connections),
+    );
+
+    let source = concat!(
+        "// codingpad: connection=sample\n",
+        "import { db, dump, secret } from 'codingpad';\n",
+        "const key = secret('api_key');\n",
+        "dump(key);\n", // 4 <- set while starting
+        "const rows = await db.query('select name from items');\n",
+        "dump(rows);\n",
+        "globalThis.db === db && globalThis.secret('api_key') === key\n",
+    );
+    let mut session = Session::start(&supervisor, "inputs", source, None, &[]);
+    tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("The debug run never read its secrets");
+    session.set_breakpoints(&[4]).await;
+    release.send(()).unwrap();
+
+    let pause = session.pause_at(4).await;
+    let pause = session.step_over_to(&pause, 5).await;
+    session.step_over_to(&pause, 6).await;
+    session.resume().await;
+    let output = session.finish_ok().await;
+    assert_eq!(output.dumps[0]["v"], "value of api_key");
+    assert_eq!(output.dumps[1]["kind"], "table");
+    assert_eq!(output.dumps[1]["rows"][0][0]["v"], "Ada");
+    assert_eq!(output.dumps[2]["v"], true);
+    supervisor.shutdown().await;
+}
+
+/// A script that reports its processes and then waits.
+const WAITING: &str = r#"import { dump } from "codingpad";
+const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+dump(process.pid);
+dump(child.pid);
+while (true) await Bun.sleep(600_000);
+"#;
+
+struct Processes(Vec<(&'static str, u32, u32)>);
+
+impl Processes {
+    async fn assert_exited(self) {
+        for (name, pid, parent) in self.0 {
+            let found = parent_process_id(pid).await;
+            // Windows soon gives a PID to another process, such as one of
+            // another test. One that survived would still have the same parent.
+            let exited = found.is_none() || (cfg!(windows) && found != Some(parent));
+            assert!(exited, "{name} (PID {pid}) survived the debug session");
+        }
+    }
+}
+
+async fn parent_process_id(pid: u32) -> Option<u32> {
+    #[cfg(unix)]
+    let mut command = Command::new("ps");
+    #[cfg(unix)]
+    command.args(["-o", "ppid=", "-p", &pid.to_string()]);
+    #[cfg(windows)]
+    let mut command = Command::new("powershell.exe");
+    #[cfg(windows)]
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').ParentProcessId"),
+    ]);
+    let output = command
+        .output()
+        .await
+        .expect("Could not query process tree");
+    let parent = std::str::from_utf8(&output.stdout).unwrap().trim();
+    #[cfg(unix)]
+    if !output.status.success() {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(parent.is_empty() && output.stderr.is_empty());
+    }
+    #[cfg(windows)]
+    assert!(output.status.success(), "{:?}", output.stderr);
+    (!parent.is_empty()).then(|| parent.parse().expect("Invalid parent process ID"))
+}
+
+/// Start `WAITING`, which then either waits or is paused.
+async fn start_waiting(
+    supervisor: &Arc<Supervisor>,
+    id: &'static str,
+    paused: bool,
+) -> (Session, Processes) {
+    let breakpoints: &[u32] = if paused { &[5] } else { &[] };
+    let mut session = Session::start(supervisor, id, WAITING, None, breakpoints);
+    if paused {
+        session.pause_at(5).await;
+    }
+    session
+        .wait_for_output(|output| output.dumps.len() == 2)
+        .await;
+    let pid = |index: usize| session.output.dumps[index]["v"].as_u64().unwrap() as u32;
+    let (kernel, child) = (pid(0), pid(1));
+    let bridge = parent_process_id(kernel).await.unwrap();
+    assert_eq!(parent_process_id(bridge).await, Some(std::process::id()));
+    assert_eq!(parent_process_id(child).await, Some(kernel));
+    let processes = Processes(vec![
+        ("script's child", child, kernel),
+        ("kernel", kernel, bridge),
+        ("bridge", bridge, std::process::id()),
+    ]);
+    (session, processes)
+}
+
+async fn assert_stop_keeps_warm_kernel_intact(paused: bool) {
+    let supervisor = Arc::new(Supervisor::default());
+    let source =
+        "import { cache } from 'codingpad';\n[process.pid, cache('pid', () => process.pid)]";
+    let warm = run(&supervisor, "warm", source, None).await;
+    let (session, processes) = start_waiting(&supervisor, "warm", paused).await;
+    // One deadline covers Stop and the debug run returning to the tab.
+    let result = timeout(Duration::from_secs(2), async {
+        supervisor.stop("warm").await;
+        session.run.await.unwrap().unwrap()
+    })
+    .await
+    .expect("The debug run did not return within 2 seconds of Stop");
+    assert!(result.stopped);
+    assert!(!result.ok);
+    assert!(!result.cache_cleared);
+    processes.assert_exited().await;
+
+    let after = run(&supervisor, "warm", source, None).await;
+    for index in 0..2 {
+        let pid = |output: &Output| output.dumps[0]["items"][index]["v"].clone();
+        assert_eq!(pid(&after), pid(&warm));
+    }
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_stop_while_paused_ends_every_process() {
+    if skip_without_bun("typescript_debug_stop_while_paused_ends_every_process") {
+        return;
+    }
+    assert_stop_keeps_warm_kernel_intact(true).await;
+}
+
+#[tokio::test]
+async fn typescript_debug_stop_while_running_ends_every_process() {
+    if skip_without_bun("typescript_debug_stop_while_running_ends_every_process") {
+        return;
+    }
+    assert_stop_keeps_warm_kernel_intact(false).await;
+}
+
+/// Neither the kernel nor its inspector can answer meanwhile.
+#[tokio::test]
+async fn typescript_debug_stop_ends_a_script_that_never_yields() {
+    if skip_without_bun("typescript_debug_stop_ends_a_script_that_never_yields") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = "console.log(process.pid);\nwhile (true);\n";
+    let mut session = Session::start(&supervisor, "busy", source, None, &[1]);
+    let pause = session.pause_at(1).await;
+    session.step_over(&pause).await;
+    let pause = session.pause_at(2).await;
+    session
+        .wait_for_output(|output| !output.stdout.is_empty())
+        .await;
+    let kernel = session.output.stdout.trim().parse().unwrap();
+    let bridge = parent_process_id(kernel).await.unwrap();
+    session.step_over(&pause).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    timeout(Duration::from_secs(2), async {
+        supervisor.stop("busy").await;
+        assert!(session.run.await.unwrap().unwrap().stopped);
+    })
+    .await
+    .expect("Stop hung");
+    Processes(vec![("kernel", kernel, bridge)])
+        .assert_exited()
+        .await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_close_while_paused_ends_its_processes() {
+    if skip_without_bun("typescript_debug_close_while_paused_ends_its_processes") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let (session, processes) = start_waiting(&supervisor, "close", true).await;
+    let result = timeout(Duration::from_secs(2), async {
+        supervisor.close("close").await;
+        session.run.await.unwrap()
+    })
+    .await
+    .expect("Closing the paused tab hung");
+    assert_eq!(result.unwrap_err(), "Script was closed");
+    processes.assert_exited().await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_shutdown_ends_active_and_retained_processes() {
+    if skip_without_bun("typescript_debug_shutdown_ends_active_and_retained_processes") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let retained = Session::start(
+        &supervisor,
+        "retained",
+        "[process.pid, process.ppid, { a: [{}] }]",
+        None,
+        &[],
+    )
+    .finish_ok()
+    .await;
+    let pid = |index: usize| retained.dumps[0]["items"][index]["v"].as_u64().unwrap() as u32;
+    let (retained, retained_bridge) = (pid(0), pid(1));
+    assert_eq!(parent_process_id(retained).await, Some(retained_bridge));
+
+    let (paused, paused_processes) = start_waiting(&supervisor, "paused", true).await;
+    let (running, running_processes) = start_waiting(&supervisor, "running", false).await;
+    timeout(Duration::from_secs(2), async {
+        supervisor.shutdown().await;
+        assert!(paused.run.await.unwrap().unwrap().stopped);
+        assert!(running.run.await.unwrap().unwrap().stopped);
+    })
+    .await
+    .expect("Shutting down with active debug sessions hung");
+    paused_processes.assert_exited().await;
+    running_processes.assert_exited().await;
+    Processes(vec![
+        ("retained kernel", retained, retained_bridge),
+        ("retained bridge", retained_bridge, std::process::id()),
+    ])
+    .assert_exited()
+    .await;
+}
+
+/// The command lines of running processes that contain `text`.
+#[cfg(target_os = "linux")]
+async fn commands_containing(text: &str) -> Vec<String> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|process| std::fs::read(process.path().join("cmdline")).ok())
+        .map(|command| String::from_utf8_lossy(&command).replace('\0', " "))
+        .filter(|command| command.contains(text))
+        .collect()
+}
+
+#[cfg(windows)]
+async fn commands_containing(text: &str) -> Vec<String> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance Win32_Process).CommandLine",
+        ])
+        .output()
+        .await
+        .expect("Could not list processes");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|command| command.contains(text))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Stop has to work at every point of the startup, including after the bridge has
+/// started the kernel but before it is attached to it.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn typescript_debug_stop_while_starting_leaves_no_processes() {
+    if skip_without_bun("typescript_debug_stop_while_starting_leaves_no_processes") {
+        return;
+    }
+    // A copy of Bun that no other test uses identifies the processes.
+    let folder = tempfile::Builder::new()
+        .prefix("codingpad-starting-")
+        .tempdir()
+        .unwrap();
+    let name = folder.path().file_name().unwrap().to_str().unwrap();
+    let installed = installed_bun().unwrap();
+    let bun = folder.path().join(installed.file_name().unwrap());
+    std::fs::copy(&installed, &bun).unwrap();
+    // A process that another test was just starting can still have the copy open,
+    // and Linux doesn't run a file that is open for writing.
+    timeout(WAIT, async {
+        while Command::new(&bun).arg("--version").output().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("The copy of Bun can't be run");
+
+    let supervisor = Arc::new(Supervisor::with_bun(bun));
+    let source = "await Bun.sleep(600_000);\n";
+    let mut most = 0;
+    for delay in (0..200).step_by(5) {
+        let session = Session::start(&supervisor, "starting", source, None, &[]);
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        if cfg!(target_os = "linux") {
+            // Listing processes takes too long on Windows to do it here.
+            most = most.max(commands_containing(name).await.len());
+        }
+        let result = timeout(Duration::from_secs(3), async {
+            supervisor.stop("starting").await;
+            session.run.await.unwrap().unwrap()
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Stop after {delay} ms hung"));
+        assert!(result.stopped, "after {delay} ms");
+        assert_eq!(
+            commands_containing(name).await,
+            Vec::<String>::new(),
+            "after {delay} ms"
+        );
+    }
+    if cfg!(windows) {
+        let session = Session::start(&supervisor, "starting", source, None, &[]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        most = commands_containing(name).await.len();
+        supervisor.stop("starting").await;
+        assert!(session.run.await.unwrap().unwrap().stopped);
+    }
+    assert_eq!(most, 2, "The bridge and the kernel must have started");
+    supervisor.shutdown().await;
+}
+
+/// Whoever reaches the inspector can run code as the user, so nothing that other
+/// users of the machine can read may lead them to it (D65).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn typescript_debug_inspector_is_only_reachable_by_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+    if skip_without_bun("typescript_debug_inspector_is_only_reachable_by_the_user") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = "console.log(process.pid);\n1";
+    let mut session = Session::start(&supervisor, "private", source, None, &[2]);
+    session.pause_at(2).await;
+    session
+        .wait_for_output(|output| !output.stdout.is_empty())
+        .await;
+    let kernel = session.output.stdout.trim().parse().unwrap();
+    let bridge = parent_process_id(kernel).await.unwrap();
+    let arguments = |pid: u32| {
+        let command = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap();
+        command
+            .trim_end_matches('\0')
+            .split('\0')
+            .skip(1)
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let bridge = arguments(bridge);
+    assert_eq!(bridge.len(), 3, "{bridge:?}");
+    let files = bridge[2].strip_suffix("/debugBridge.ts").unwrap();
+    let socket = format!("{files}/inspector/bun.sock");
+    assert_eq!(
+        bridge[..2],
+        ["--no-env-file".to_owned(), format!("--cwd={files}/scratch")]
+    );
+    assert_eq!(
+        arguments(kernel),
+        [
+            "--no-env-file".to_owned(),
+            format!("--inspect-wait=unix://{socket}"),
+            format!("{files}/debugKernel.ts"),
+        ]
+    );
+    let socket = Path::new(&socket);
+    let folder = std::fs::metadata(socket.parent().unwrap()).unwrap();
+    assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+    // The bridge stops listening as soon as the kernel has connected.
+    assert!(!socket.exists());
+    session.resume().await;
+    session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_reports_a_missing_bun_like_run() {
+    let folder = tempfile::tempdir().unwrap();
+    let supervisor = Arc::new(Supervisor::with_bun(folder.path().join("bun")));
+    let run = supervisor
+        .run_language_at("missing", "1", Language::Typescript, None, |_| {})
+        .await
+        .unwrap_err();
+    let session = Session::start(&supervisor, "missing", "1", None, &[]);
+    assert_eq!(session.run.await.unwrap().unwrap_err(), run);
+    assert!(run.starts_with("Bun was not found."), "{run}");
+}

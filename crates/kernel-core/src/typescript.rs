@@ -1,4 +1,5 @@
 use crate::{
+    dap::DapAdapterLaunch,
     databases::DatabaseKind,
     shadow::{ShadowProject, ShadowProjects},
 };
@@ -14,7 +15,9 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    env, fs, io,
+    env,
+    ffi::OsString,
+    fs, io,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Stdio,
@@ -29,14 +32,50 @@ use tokio::{
     time::timeout,
 };
 
-const KERNEL: &str = include_str!("../../../kernels/typescript/kernel.ts");
-const RUN: &str = include_str!("../../../kernels/typescript/run.ts");
-const DUMP: &str = include_str!("../../../kernels/typescript/dump.ts");
-const DUMP_STRING: &str = include_str!("../../../kernels/typescript/dumpString.ts");
-const DATABASE: &str = include_str!("../../../kernels/typescript/database.ts");
-const ERRORS: &str = include_str!("../../../kernels/typescript/errors.ts");
-const MESSAGE: &str = include_str!("../../../kernels/typescript/message.ts");
-const DEBUG_SOURCE: &str = include_str!("../../../kernels/typescript/debugSource.ts");
+/// The kernel and what it imports, by file name.
+const KERNEL_FILES: [(&str, &str); 9] = [
+    (
+        "kernel.ts",
+        include_str!("../../../kernels/typescript/kernel.ts"),
+    ),
+    ("run.ts", include_str!("../../../kernels/typescript/run.ts")),
+    (
+        "dump.ts",
+        include_str!("../../../kernels/typescript/dump.ts"),
+    ),
+    (
+        "dumpString.ts",
+        include_str!("../../../kernels/typescript/dumpString.ts"),
+    ),
+    (
+        "database.ts",
+        include_str!("../../../kernels/typescript/database.ts"),
+    ),
+    (
+        "errors.ts",
+        include_str!("../../../kernels/typescript/errors.ts"),
+    ),
+    (
+        "message.ts",
+        include_str!("../../../kernels/typescript/message.ts"),
+    ),
+    (
+        "debugSource.ts",
+        include_str!("../../../kernels/typescript/debugSource.ts"),
+    ),
+    ("runtime.ts", RUNTIME),
+];
+/// What only Debug needs besides.
+const DEBUG_FILES: [(&str, &str); 2] = [
+    (
+        "debugKernel.ts",
+        include_str!("../../../kernels/typescript/debugKernel.ts"),
+    ),
+    (
+        "debugBridge.ts",
+        include_str!("../../../kernels/typescript/debugBridge.ts"),
+    ),
+];
 const RUNTIME: &str = include_str!("../../../runtimes/typescript/codingpad/index.ts");
 const CODINGPAD_TYPES: &str = include_str!("../../../runtimes/typescript/codingpad/index.d.ts");
 const FALLBACK_GLOBALS: &str = include_str!("../../../runtimes/typescript/codingpad/globals.d.ts");
@@ -46,40 +85,149 @@ const BUN_TYPES_VERSION: &str = crate::toolchains::BUN_VERSION;
 
 pub(crate) fn command(bun: &Path, project: &Project) -> Result<(Command, Arc<TempDir>), String> {
     let files = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let kernel = files.path().join("kernel.ts");
-    std::fs::write(&kernel, KERNEL).map_err(|error| error.to_string())?;
-    std::fs::write(files.path().join("runtime.ts"), RUNTIME).map_err(|error| error.to_string())?;
-    std::fs::write(files.path().join("run.ts"), RUN).map_err(|error| error.to_string())?;
-    std::fs::write(files.path().join("dump.ts"), DUMP).map_err(|error| error.to_string())?;
-    std::fs::write(files.path().join("dumpString.ts"), DUMP_STRING)
-        .map_err(|error| error.to_string())?;
-    std::fs::write(files.path().join("database.ts"), DATABASE)
-        .map_err(|error| error.to_string())?;
-    std::fs::write(files.path().join("errors.ts"), ERRORS).map_err(|error| error.to_string())?;
-    std::fs::write(files.path().join("message.ts"), MESSAGE).map_err(|error| error.to_string())?;
-    std::fs::write(files.path().join("debugSource.ts"), DEBUG_SOURCE)
-        .map_err(|error| error.to_string())?;
-    let scratch = files.path().join("scratch");
-    std::fs::create_dir(&scratch).map_err(|error| error.to_string())?;
+    let scratch = write_kernel(files.path(), &KERNEL_FILES)?;
     let mut command = Command::new(bun);
     command
         .current_dir(scratch)
         .arg("--no-env-file")
-        .arg(kernel);
-    if !project.imports.0.is_empty() {
-        // Bun's worker resolver can load installed packages from NODE_PATH
-        // even when the editor snapshot lives outside the shadow project.
-        let inherited = env::var_os("NODE_PATH").unwrap_or_default();
-        let paths = std::iter::once(project.shadow.root().join("node_modules"))
-            .chain(env::split_paths(&inherited).filter(|path| !path.as_os_str().is_empty()));
-        command.env(
-            "NODE_PATH",
-            env::join_paths(paths).map_err(|error| {
-                format!("Could not set the TypeScript package search path: {error}")
-            })?,
-        );
+        .arg(files.path().join("kernel.ts"));
+    if let Some(paths) = project.package_paths()? {
+        command.env("NODE_PATH", paths);
     }
     Ok((command, Arc::new(files)))
+}
+
+/// Write the kernel to `directory`, and return the empty folder to run it in.
+fn write_kernel(directory: &Path, files: &[(&str, &str)]) -> Result<PathBuf, String> {
+    for (name, contents) in files {
+        fs::write(directory.join(name), contents).map_err(|error| error.to_string())?;
+    }
+    let scratch = directory.join("scratch");
+    fs::create_dir(&scratch).map_err(|error| error.to_string())?;
+    Ok(scratch)
+}
+
+/// Debugging has no Variables, hover or Evaluate for TypeScript yet (#229).
+pub(crate) const INSPECTION_UNAVAILABLE: &str =
+    "Inspecting values isn't available for TypeScript yet.";
+
+/// The debug bridge and the kernel it will start.
+pub(crate) struct DebugLaunch {
+    pub(crate) files: Arc<TempDir>,
+    pub(crate) run: PreparedRun,
+    bun: PathBuf,
+    scratch: PathBuf,
+    /// Where the bridge listens for the kernel's inspector.
+    socket: Option<PathBuf>,
+    lines: usize,
+    package_paths: Option<OsString>,
+}
+
+impl DebugLaunch {
+    pub(crate) fn prepare(bun: PathBuf, run: PreparedRun, source: &str) -> Result<Self, String> {
+        // The bridge would only report that it couldn't be started.
+        if !bun.is_file() {
+            return Err(BUN_NOT_FOUND.into());
+        }
+        let files = debug_directory().map_err(|error| error.to_string())?;
+        let scratch = write_kernel(files.path(), &[&KERNEL_FILES[..], &DEBUG_FILES].concat())?;
+        Ok(Self {
+            socket: inspector_socket(files.path()).map_err(|error| {
+                format!("Could not create a folder for Bun's inspector: {error}")
+            })?,
+            lines: line_count(source),
+            package_paths: run.project.package_paths()?,
+            files: Arc::new(files),
+            run,
+            bun,
+            scratch,
+        })
+    }
+
+    /// Where an unsaved script is taken to be, as in a run.
+    pub(crate) fn unsaved_path(&self) -> Result<PathBuf, String> {
+        crate::canonical_script_path(&self.scratch.join("scratch.ts"))
+    }
+
+    pub(crate) fn adapter(
+        &self,
+        source_path: &str,
+        port: u16,
+        token_hex: &str,
+    ) -> DapAdapterLaunch {
+        let mut environment = serde_json::Map::new();
+        if let Some(paths) = &self.package_paths {
+            environment.insert("NODE_PATH".into(), json!(paths.to_string_lossy()));
+        }
+        DapAdapterLaunch {
+            program: self.bun.clone(),
+            args: vec![
+                "--no-env-file".into(),
+                // Not the app's folder, where a bunfig.toml could change the bridge.
+                format!("--cwd={}", self.scratch.display()),
+                self.files
+                    .path()
+                    .join("debugBridge.ts")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            adapter_id: "bun".into(),
+            // Sent over stdin, so that no secret is on a command line.
+            launch_arguments: json!({
+                "kernel": self.files.path().join("debugKernel.ts"),
+                "script": source_path,
+                "lines": self.lines,
+                "cwd": self.scratch,
+                "env": environment,
+                "hello": { "port": port, "token": token_hex },
+                "socket": self.socket,
+            }),
+            format_script_frame_name: None,
+            continuation_paging: false,
+            evaluate_conditions_on_stop: false,
+            line_condition: None,
+            condition_calls: None,
+            capture_runtime_type: false,
+            format_variable: None,
+            filter_rows: None,
+            thread_exit_drain: None,
+            watch_reply: None,
+            line_map: None,
+            native_code: false,
+        }
+    }
+}
+
+/// A Unix socket's path is limited to about 100 bytes, which a long `TMPDIR` can
+/// use up by itself.
+fn debug_directory() -> io::Result<TempDir> {
+    const MAX_DIRECTORY: usize = 60;
+    if cfg!(unix) && env::temp_dir().as_os_str().len() > MAX_DIRECTORY {
+        return tempfile::tempdir_in("/tmp");
+    }
+    tempfile::tempdir()
+}
+
+/// Whoever can reach Bun's inspector can run code as the user, and D65 doesn't
+/// trust the machine's other users. They can read a command line, so on Unix the
+/// inspector uses a socket in a folder that only this user can open.
+#[cfg(unix)]
+fn inspector_socket(directory: &Path) -> io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::DirBuilderExt;
+    let folder = directory.join("inspector");
+    fs::DirBuilder::new().mode(0o700).create(&folder)?;
+    Ok(Some(folder.join("bun.sock")))
+}
+
+/// On Windows it uses a WebSocket on loopback, with a random path.
+#[cfg(not(unix))]
+fn inspector_socket(_: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+/// How many lines the editor shows for a script.
+fn line_count(source: &str) -> usize {
+    source.replace("\r\n", "\n").split(['\n', '\r']).count()
 }
 
 pub(crate) struct Project {
@@ -120,6 +268,20 @@ pub(crate) async fn prepare_run(
 }
 
 impl Project {
+    /// `NODE_PATH` for a kernel that uses this project's packages. Bun's resolver
+    /// finds them there even when the script lives outside the shadow project.
+    fn package_paths(&self) -> Result<Option<OsString>, String> {
+        if self.imports.0.is_empty() {
+            return Ok(None);
+        }
+        let inherited = env::var_os("NODE_PATH").unwrap_or_default();
+        let paths = std::iter::once(self.shadow.root().join("node_modules"))
+            .chain(env::split_paths(&inherited).filter(|path| !path.as_os_str().is_empty()));
+        env::join_paths(paths)
+            .map(Some)
+            .map_err(|error| format!("Could not set the TypeScript package search path: {error}"))
+    }
+
     pub(crate) async fn prepare(
         bun: &Path,
         imports: Imports,
@@ -488,7 +650,7 @@ fn final_expression(source: &str, program: &oxc_ast::ast::Program<'_>) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{lsp::LanguageServers, Language, Supervisor};
+    use crate::{lsp::LanguageServers, DebugEvent, Language, Supervisor};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     async fn fixture_registry() -> (String, tokio::task::JoinHandle<()>) {
@@ -655,6 +817,41 @@ answer + imported
             assert_eq!(fs::read_to_string(&document).unwrap(), source);
             supervisor.reset("packages").await.unwrap();
         }
+
+        // Debug finds the same packages in a kernel of its own.
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let debug = supervisor.debug_language_at_with_data(
+            "packages",
+            source,
+            Language::Typescript,
+            script.to_str(),
+            &[4],
+            None,
+            move |event| events.send(event).unwrap(),
+        );
+        let answer = async {
+            let mut paused_at = None;
+            while let Some(event) = received.recv().await {
+                match event {
+                    DebugEvent::Paused { line, .. } => {
+                        paused_at = line;
+                        supervisor.debug_continue("packages", None).await.unwrap();
+                    }
+                    DebugEvent::Kernel { event } if event.method == "dump" => {
+                        return (paused_at, event.params["node"]["v"].clone());
+                    }
+                    _ => {}
+                }
+            }
+            panic!("The debug run dumped nothing");
+        };
+        let (result, answer) = timeout(Duration::from_secs(20), async {
+            tokio::join!(debug, answer)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap().ok);
+        assert_eq!(answer, (Some(4), json!(84)));
         supervisor.close("packages").await;
         assert!(!document.exists());
         assert_eq!(
@@ -662,6 +859,62 @@ answer + imported
             "throw new Error('saved copy ran')"
         );
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn debug_secrets_are_only_in_what_the_bridge_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let bun = directory.path().join("bun");
+        fs::write(&bun, "").unwrap();
+        let projects = ShadowProjects::default();
+        let source = "let a = 1;\n";
+        let run = prepare_run(&projects, "debug", source, None, None, |_| {})
+            .await
+            .unwrap();
+        let launch = DebugLaunch::prepare(bun.clone(), run, source).unwrap();
+        let files = launch.files.path();
+        for (name, _) in KERNEL_FILES.iter().chain(&DEBUG_FILES) {
+            assert!(files.join(name).is_file(), "{name}");
+        }
+
+        let adapter = launch.adapter("/a+b/script.ts", 1234, "abcd");
+        assert_eq!(adapter.program, bun);
+        assert_eq!(
+            adapter.args,
+            [
+                "--no-env-file".to_owned(),
+                format!("--cwd={}", files.join("scratch").display()),
+                files.join("debugBridge.ts").to_string_lossy().into_owned(),
+            ]
+        );
+        let arguments = adapter.launch_arguments;
+        assert_eq!(arguments["script"], "/a+b/script.ts");
+        assert_eq!(arguments["lines"], 2);
+        assert_eq!(arguments["hello"], json!({"port": 1234, "token": "abcd"}));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let socket = Path::new(arguments["socket"].as_str().unwrap());
+            // The limit on Linux is 108 bytes, and one less for the zero after it.
+            assert!(socket.as_os_str().len() < 108, "{socket:?}");
+            let folder = fs::metadata(socket.parent().unwrap()).unwrap();
+            assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+        }
+        #[cfg(windows)]
+        assert!(arguments["socket"].is_null());
+    }
+
+    #[test]
+    fn counts_lines_as_the_editor_does() {
+        for (source, lines) in [
+            ("", 1),
+            ("a", 1),
+            ("a\n", 2),
+            ("a\r\nb", 2),
+            ("a\rb\n\nc", 4),
+        ] {
+            assert_eq!(line_count(source), lines, "{source:?}");
+        }
     }
 
     #[test]

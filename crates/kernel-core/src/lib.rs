@@ -606,6 +606,8 @@ enum KernelDebugAdapter {
     Csharp(CsharpDebugAdapter),
     /// The debugpy package.
     Python(PathBuf),
+    /// Bun runs CodingPad's own bridge.
+    Typescript,
 }
 
 impl From<KernelDebugAdapter> for DebugAdapter {
@@ -618,6 +620,7 @@ impl From<KernelDebugAdapter> for DebugAdapter {
 enum DebugTarget<'a> {
     Csharp(&'a CsharpDebugAdapter, csharp::PreparedLaunch),
     Python(&'a Path, PythonLaunch),
+    Typescript(typescript::DebugLaunch),
 }
 
 impl DebugTarget<'_> {
@@ -635,14 +638,44 @@ impl DebugTarget<'_> {
             Self::Python(debugpy, launch) => {
                 python::debug_launch(debugpy, launch, source_path, port, token_hex, cwd)
             }
+            // A run's working directory is the kernel's own, not the app's.
+            Self::Typescript(launch) => launch.adapter(source_path, port, token_hex),
         }
     }
 
-    /// The kernel's own files, which must outlive its process.
-    fn into_files(self) -> Arc<TempDir> {
+    fn source(
+        &self,
+        language: Language,
+        source: &str,
+        path: Option<&str>,
+    ) -> Result<DebugSource, String> {
+        let Self::Typescript(launch) = self else {
+            return DebugSource::resolve(language, source, path);
+        };
+        // The bridge reports the script under the path it is given, so leave that
+        // as it is in a run.
+        let saved = path
+            .filter(|saved| !saved.trim().is_empty())
+            .map(ToOwned::to_owned);
+        let unsaved = match saved {
+            Some(_) => None,
+            None => Some(launch.unsaved_path()?.to_string_lossy().into_owned()),
+        };
+        Ok(DebugSource {
+            dap_path: saved.clone().or(unsaved.clone()).unwrap_or_default(),
+            path: saved,
+            source_path: unsaved,
+            scratch_dir: None,
+        })
+    }
+
+    /// What must outlive the kernel's process: its own files, and the packages
+    /// that a script can still load from while its results are expanded.
+    fn into_files(self) -> (Arc<TempDir>, Option<Arc<typescript::Project>>) {
         match self {
-            Self::Csharp(_, prepared) => prepared.files,
-            Self::Python(_, launch) => launch.files,
+            Self::Csharp(_, prepared) => (prepared.files, None),
+            Self::Python(_, launch) => (launch.files, None),
+            Self::Typescript(launch) => (launch.files, Some(launch.run.project)),
         }
     }
 }
@@ -1475,11 +1508,7 @@ impl Supervisor {
                 data_dir,
                 resource_dir,
             )?),
-            Language::Typescript => {
-                return Err(
-                    "Debugging is currently available for Python, C# and Rust scripts.".into(),
-                );
-            }
+            Language::Typescript => KernelDebugAdapter::Typescript.into(),
         };
 
         let active = Arc::new(ActiveDebug::new(language, breakpoints, exception_filters));
@@ -1525,8 +1554,11 @@ impl Supervisor {
         let active = &reservation.active;
         let outcome = match &reservation.adapter {
             DebugAdapter::Kernel(adapter) => {
-                self.run_debug_session(&slot, active, adapter, source, path, data, &mut emit)
-                    .await
+                let script_id = &reservation.script_id;
+                self.run_debug_session(
+                    &slot, active, adapter, script_id, source, path, data, &mut emit,
+                )
+                .await
             }
             DebugAdapter::Rust(adapter) => {
                 let adapter = adapter.clone();
@@ -1618,6 +1650,7 @@ impl Supervisor {
         slot: &SharedSlot,
         active: &Arc<ActiveDebug>,
         adapter: &KernelDebugAdapter,
+        script_id: &str,
         source: &str,
         path: Option<&str>,
         data: Option<DataContextRun>,
@@ -1637,6 +1670,14 @@ impl Supervisor {
         }
 
         let language = active.language;
+        let mut typescript_script = match adapter {
+            KernelDebugAdapter::Typescript => typescript::parse(source)?,
+            _ => None,
+        };
+        // As in a run, since a script loaded by require() can use secret() too.
+        let uses_require = typescript_script
+            .as_ref()
+            .is_some_and(|script| script.uses_require);
         let data_kind = data.as_ref().map(|data| data.connection.kind.clone());
         let prepared_inputs = {
             let mut cancel = RunCancel {
@@ -1645,7 +1686,7 @@ impl Supervisor {
                 debug_stop: Some(&mut stop_rx),
             };
             match self
-                .prepare_run_inputs(source, false, data, &mut cancel)
+                .prepare_run_inputs(source, uses_require, data, &mut cancel)
                 .await?
             {
                 PrepareOutcome::Ready(inputs) => inputs,
@@ -1699,9 +1740,29 @@ impl Supervisor {
                     .await
                     .map(|launch| DebugTarget::Python(debugpy, launch))
                 }
+                KernelDebugAdapter::Typescript => {
+                    let run = typescript::prepare_run(
+                        &self.shadow_projects,
+                        script_id,
+                        source,
+                        typescript_script.take(),
+                        connection_kind,
+                        |text| {
+                            emit(DebugEvent::Kernel {
+                                event: KernelEvent {
+                                    method: "stream".into(),
+                                    params: json!({"runId": 0, "stream": "stderr", "text": format!("{text}\n")}),
+                                },
+                            });
+                        },
+                    )
+                    .await?;
+                    typescript::DebugLaunch::prepare(self.bun_path(), run, source)
+                        .map(DebugTarget::Typescript)
+                }
             }
         };
-        let target = tokio::select! {
+        let mut target = tokio::select! {
             biased;
             _ = closed.changed() => return Err("Script was closed".into()),
             _ = stop_rx.changed() => {
@@ -1715,7 +1776,7 @@ impl Supervisor {
         let cwd = std::env::current_dir()
             .map_err(|error| format!("Could not determine current working directory: {error}"))?;
 
-        let debug_source = DebugSource::resolve(language, source, path)?;
+        let debug_source = target.source(language, source, path)?;
 
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -1746,6 +1807,11 @@ impl Supervisor {
                     stopped: true,
                     cache_cleared: false,
                 });
+            }
+            Err(error) if language == Language::Typescript => {
+                return Err(self
+                    .recover_typescript_start_error(&self.bun_path(), error)
+                    .await);
             }
             Err(error) => return Err(error),
         };
@@ -1811,14 +1877,24 @@ impl Supervisor {
 
         let (tcp_read, mut tcp_write) = stream.into_split();
         let mut kernel_lines = BufReader::new(tcp_read).lines();
-        let params = prepared_inputs.into_params(
+        let (final_expression, sql_server_driver) = match &mut target {
+            DebugTarget::Typescript(launch) => (
+                launch.run.final_expression.take(),
+                launch.run.sql_server_driver.take(),
+            ),
+            _ => (None, None),
+        };
+        let mut params = prepared_inputs.into_params(
             source,
             debug_source.path.as_deref(),
             debug_source.source_path.as_deref(),
             self.eager_dumps,
-            None,
-            None,
+            final_expression,
+            sql_server_driver,
         );
+        if language == Language::Typescript {
+            params["debug"] = json!({ "uses_require": uses_require });
+        }
         let run_request = format!(
             "{}\n",
             json!({"jsonrpc": "2.0", "id": 1, "method": "run", "params": params})
@@ -2107,6 +2183,7 @@ impl Supervisor {
         let (session, language) = self.inspected_session(script_id).await?;
         match language {
             Language::Python => python_debug_eval::scopes(&session, generation, frame_id).await,
+            Language::Typescript => Err(typescript::INSPECTION_UNAVAILABLE.into()),
             _ => session.scopes(generation, frame_id).await,
         }
     }
@@ -2125,6 +2202,7 @@ impl Supervisor {
             Language::Python => {
                 python_debug_eval::variables(&session, generation, reference, start, count).await
             }
+            Language::Typescript => Err(typescript::INSPECTION_UNAVAILABLE.into()),
             _ => session.variables(generation, reference, start, count).await,
         }
     }
@@ -2150,6 +2228,7 @@ impl Supervisor {
             Language::Rust => {
                 rust::debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
             }
+            Language::Typescript => Err(typescript::INSPECTION_UNAVAILABLE.into()),
             _ => {
                 csharp_debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
             }
@@ -2174,6 +2253,7 @@ impl Supervisor {
                     .await
             }
             Language::Rust => Ok(csharp_debug_eval::error("That result cannot be expanded.")),
+            Language::Typescript => Err(typescript::INSPECTION_UNAVAILABLE.into()),
             _ => {
                 csharp_debug_eval::expand(&session, generation, frame_id, handle, cursor, limit)
                     .await
@@ -2506,7 +2586,7 @@ struct DebugKernel {
     transport: Option<DebugTransport>,
     next_id: u64,
     session: Option<Arc<dap::DapSession>>,
-    _files: Arc<TempDir>,
+    _files: (Arc<TempDir>, Option<Arc<typescript::Project>>),
     _scratch_dir: Option<TempDir>,
 }
 

@@ -136,3 +136,62 @@ test("finds the innermost function, from its parameters on, and whether it is as
     .toEqual([true, true, false, true, false, true, undefined, true]);
   expect(at("first")).toBe(at("second"));
 });
+
+describe("the top level", () => {
+  const declared = (script: string) => new Syntax(script).topLevel().map(({ name, kind }) => `${kind} ${name}`);
+
+  test.each([
+    ["let a, b = 1, c;", ["variable a", "variable b", "variable c"]],
+    ["const { a, b: c, d = x ? y : z, ...e } = f, [g, , [h] = [i], ...j] = k;", "acdeghj".split("").map((name) => `variable ${name}`)],
+    ["const { [key()]: a, \"b c\": { d } } = e;", ["variable a", "variable d"]],
+    ["let a = (b, c) => b, d = { e: 1, f() {} };", ["variable a", "variable d"]],
+    ["function a() {\n  let b;\n  var c;\n}\nasync function* d(e) {}", ["function a", "function d"]],
+    ["class A extends B {\n  static {\n    var c;\n  }\n}\nlet D = class E {\n};", ["class A", "variable D"]],
+    ["export const a = 1;\nexport default function b() {}\nexport default class extends C {\n}", ["variable a", "function b"]],
+    // `var` belongs to the module wherever it is, and the others to their block.
+    ["for (var i = 0, n = 2; i < n; i++) {\n  let a;\n  var b;\n}", ["variable i", "variable n", "variable b"]],
+    ["for (const a of b) {\n  const c = a;\n}", []],
+    ["await using a = b();\nusing c = d;", ["variable a", "variable c"]],
+    ['const s = "let a;", t = `const b ${1}`; // let c;', ["variable s", "variable t"]],
+    ["const o = { let: 1, class: 2 };\no.const = o.function;", ["variable o"]],
+    ["let $a, \\u{e9}t\\u{e9}, _b;", ["variable $a", "variable été", "variable _b"]],
+  ])("of %j", (script, names) => {
+    expect(declared(script)).toEqual(names);
+  });
+});
+
+test("knows where a function catches what is thrown", () => {
+  const script = [
+    "try {",
+    "  first();",
+    "  list.map(() => second());",
+    "} catch {",
+    "  third();",
+    "}",
+    "try {",
+    "  fourth();",
+    "} finally {",
+    "  fifth();",
+    "}",
+    "function f() {",
+    "  try {",
+    "    try {",
+    "      sixth();",
+    "    } finally {",
+    "    }",
+    "  } catch (error) {",
+    "  }",
+    "}",
+  ].join("\n");
+  const syntax = new Syntax(script);
+  const caught = ["first", "second", "third", "fourth", "fifth", "sixth"].filter((name) => {
+    const before = script.slice(0, script.indexOf(name)).split("\n");
+    return syntax.catches(before.length - 1, before.at(-1)!.length);
+  });
+  expect(caught).toEqual(["first", "sixth"]);
+});
+
+test("tells a `throw` from other statements", () => {
+  expect(statement('throw new Error("x");', "throw").throws).toBe(true);
+  expect(statement("f(() => {\n  throw 1;\n});", "f(").throws).toBe(false);
+});

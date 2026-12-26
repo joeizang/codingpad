@@ -23,8 +23,8 @@ export type Statement = {
 type Open = {
   text: "(" | "[" | "{" | "${" | "=>";
   start: number;
-  /** Of a parenthesis: whether it belongs to a statement such as `if`, not to a call or a function. */
-  control: boolean;
+  /** Of a parenthesis: the statement that it belongs to, such as `if`, unless it is a call's or a function's. */
+  control?: string;
   /** The word before a brace, if it is one. */
   word?: string;
   body?: FunctionCode;
@@ -40,6 +40,8 @@ const OPERATORS = new Set([
 ]);
 /** What has parentheses before a block that isn't a function's body. `await` is that of `for await`. */
 const CONTROLS = new Set(["await", "catch", "for", "if", "switch", "while", "with"]);
+/** Those whose parentheses a statement can follow. */
+const BODIES = new Set(["for", "if", "while", "with"]);
 const HEAD = /(?:[\p{ID_Continue}$]+: )?(?:for await|if|for|while|do|switch|try|else|catch|finally)\b/uy;
 
 /** Bun prints any other character than ASCII in a name as an escape. */
@@ -253,7 +255,7 @@ export class Syntax {
       }
       if (script[end] === "$") {
         blank(end + 1);
-        open.push({ text: "${", start: index, control: false, conditions: 0 });
+        open.push({ text: "${", start: index, conditions: 0 });
         keep(1, false);
       } else {
         blank(Math.min(end + 1, script.length));
@@ -292,7 +294,7 @@ export class Syntax {
         continue;
       }
       if (last === "=>" && character !== "{") {
-        open.push({ text: "=>", start: index, control: false, body: startBody(), conditions: 0 });
+        open.push({ text: "=>", start: index, body: startBody(), conditions: 0 });
         last = "";
         continue;
       }
@@ -324,14 +326,14 @@ export class Syntax {
       }
       if (character === "(" || character === "[") {
         // A method can have such a name too, which Bun prints without a space.
-        const control = CONTROLS.has(last) && script[index - 1] === " ";
+        const control = CONTROLS.has(last) && script[index - 1] === " " ? last : undefined;
         open.push({ text: character, start: index, control, conditions: 0 });
         keep(1, false);
         continue;
       }
       if (character === "{") {
         const body = last === "=>" || last === ")" && !closed?.control ? startBody() : undefined;
-        open.push({ text: "{", start: index, control: false, word: last, body, conditions: 0 });
+        open.push({ text: "{", start: index, word: last, body, conditions: 0 });
         keep(1, false);
         continue;
       }
@@ -350,7 +352,8 @@ export class Syntax {
         else if (opened?.word === "try" && /^\s*catch\b/.test(script.slice(index + 1, index + 100))) this.#tries.push(block);
         if (character === ")") closed = opened;
         // Bun starts a new line after a block, but not to divide an object.
-        keep(1, character !== "}" || script[index + 1] !== "\n");
+        const ends = character === "}" ? script[index + 1] === "\n" : BODIES.has(opened?.control ?? "");
+        keep(1, !ends);
         continue;
       }
       const pair = script.slice(index, index + 2);
@@ -362,7 +365,8 @@ export class Syntax {
       else if (pair === "++" || pair === "--") keep(2, value);
       else {
         if (top?.text === "=>" && character === "?") top.conditions++;
-        keep(1, false);
+        // The desktop also reads TypeScript, where `!` can follow a value.
+        keep(1, character === "!" && value && script[index + 1] !== "=");
       }
     }
     endExpressions();

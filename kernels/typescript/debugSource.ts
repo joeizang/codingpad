@@ -193,7 +193,8 @@ export class SourceMap {
 
   /** Whether the script has a name, which Bun would otherwise have made up. */
   mentions(name: string) {
-    return this.contents.includes(name);
+    const word = `(?<![\\p{ID_Continue}$])${escapeRegExp(name)}(?![\\p{ID_Continue}$])`;
+    return new RegExp(word, "u").test(this.contents);
   }
 
   /** The editor position of generated code. */

@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
@@ -301,6 +302,12 @@ const MIN_SPLIT = 0.2;
 const MAX_SPLIT = 0.85;
 const MIN_PANE_PX = 120;
 const SPLITTER_LAYOUT_PX = 1;
+const DEBUG_WIDTH_KEY = "codingpad.debugPanelWidth";
+const DEFAULT_DEBUG_WIDTH = 300;
+const MIN_DEBUG_WIDTH = 200;
+const MAX_DEBUG_WIDTH = 640;
+const MIN_DEBUG_EDITOR_WIDTH = 280;
+const DEBUG_WIDTH_STEP = 20;
 const LAST_CONNECTION_KEY = "codingpad.lastConnection";
 const SIDEBAR_COLLAPSED_KEY = "codingpad.sidebarCollapsed";
 const SIDEBAR_ID = "library-sidebar";
@@ -327,6 +334,38 @@ export function splitBoundsForAxis(axisLength: number): {
   }
   return { min, max };
 }
+
+// Pixel widths for the debug panel that leave the editor beside it usable.
+export function debugWidthBounds(axisLength: number): {
+  min: number;
+  max: number;
+} {
+  if (!Number.isFinite(axisLength) || axisLength <= 0) {
+    return { min: MIN_DEBUG_WIDTH, max: MAX_DEBUG_WIDTH };
+  }
+  const available = axisLength - SPLITTER_LAYOUT_PX;
+  const max = Math.floor(available - MIN_DEBUG_EDITOR_WIDTH);
+  if (max < MIN_DEBUG_WIDTH) {
+    // Too narrow for both minimums: share the space in the same proportion.
+    const shared = Math.max(
+      0,
+      Math.floor(
+        (available * MIN_DEBUG_WIDTH) /
+          (MIN_DEBUG_WIDTH + MIN_DEBUG_EDITOR_WIDTH),
+      ),
+    );
+    return { min: shared, max: shared };
+  }
+  return { min: MIN_DEBUG_WIDTH, max: Math.min(MAX_DEBUG_WIDTH, max) };
+}
+
+const clampDebugWidth = (
+  value: number,
+  bounds: { min: number; max: number } = {
+    min: MIN_DEBUG_WIDTH,
+    max: MAX_DEBUG_WIDTH,
+  },
+) => Math.min(bounds.max, Math.max(bounds.min, Math.round(value)));
 
 const clampSplit = (
   value: number,
@@ -517,6 +556,12 @@ export default function App() {
     return Number.isFinite(stored) && stored > 0
       ? clampSplit(stored)
       : DEFAULT_SPLIT;
+  });
+  const [debugWidth, setDebugWidth] = useState(() => {
+    const stored = Number(readStored(DEBUG_WIDTH_KEY));
+    return Number.isFinite(stored) && stored > 0
+      ? clampDebugWidth(stored)
+      : DEFAULT_DEBUG_WIDTH;
   });
   const [workspaceSize, setWorkspaceSize] = useState({ width: 0, height: 0 });
   const [copyFeedback, setCopyFeedback] = useState<{
@@ -1343,6 +1388,15 @@ export default function App() {
     writeStored(SPLIT_KEY, value.toFixed(3));
   }
 
+  // Clamped for display only, so a wider window brings back the chosen width.
+  const debugBounds = debugWidthBounds(workspaceSize.width);
+  const effectiveDebugWidth = clampDebugWidth(debugWidth, debugBounds);
+
+  function chooseDebugWidth(value: number) {
+    setDebugWidth(value);
+    writeStored(DEBUG_WIDTH_KEY, String(value));
+  }
+
   function recordTablePage(
     scriptId: string,
     version: number,
@@ -1429,21 +1483,13 @@ export default function App() {
     }));
   }
 
-  function startResize(event: ReactPointerEvent<HTMLDivElement>) {
-    const area = workspace.current;
-    if (!area) return;
+  function trackPointer(
+    event: ReactPointerEvent<HTMLDivElement>,
+    move: (moved: PointerEvent) => void,
+  ) {
     event.preventDefault();
     const handle = event.currentTarget;
     handle.setPointerCapture?.(event.pointerId);
-    const move = (moved: PointerEvent) => {
-      const rect = area.getBoundingClientRect();
-      if (rect.height > 0) {
-        resizeTo(
-          (moved.clientY - rect.top) / rect.height,
-          splitBoundsForAxis(rect.height),
-        );
-      }
-    };
     const stop = () => {
       handle.removeEventListener("pointermove", move);
       handle.removeEventListener("pointerup", stop);
@@ -1452,6 +1498,35 @@ export default function App() {
     handle.addEventListener("pointermove", move);
     handle.addEventListener("pointerup", stop);
     handle.addEventListener("pointercancel", stop);
+  }
+
+  function startResize(event: ReactPointerEvent<HTMLDivElement>) {
+    const area = workspace.current;
+    if (!area) return;
+    trackPointer(event, (moved) => {
+      const rect = area.getBoundingClientRect();
+      if (rect.height > 0) {
+        resizeTo(
+          (moved.clientY - rect.top) / rect.height,
+          splitBoundsForAxis(rect.height),
+        );
+      }
+    });
+  }
+
+  function startDebugResize(event: ReactPointerEvent<HTMLDivElement>) {
+    const area = workspace.current;
+    if (!area) return;
+    const startX = event.clientX;
+    const startWidth = effectiveDebugWidth;
+    trackPointer(event, (moved) => {
+      chooseDebugWidth(
+        clampDebugWidth(
+          startWidth + startX - moved.clientX,
+          debugWidthBounds(area.getBoundingClientRect().width),
+        ),
+      );
+    });
   }
 
   async function closeScript(script: Script) {
@@ -2269,7 +2344,12 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className={`editor-body ${active.debug ? "has-debug-panel" : ""}`}>
+            <div
+              className={`editor-body ${active.debug ? "has-debug-panel" : ""}`}
+              style={
+                { "--debug-panel-width": `${effectiveDebugWidth}px` } as CSSProperties
+              }
+            >
               <div className="editor">
                 <CodeEditor
                   key={`${active.id}:${language}`}
@@ -2307,6 +2387,31 @@ export default function App() {
                   }}
                 />
               </div>
+              {active.debug && (
+                <div
+                  className="splitter debug-splitter"
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Resize editor and debug panel"
+                  aria-valuemin={debugBounds.min}
+                  aria-valuemax={debugBounds.max}
+                  aria-valuenow={effectiveDebugWidth}
+                  tabIndex={0}
+                  onPointerDown={startDebugResize}
+                  onDoubleClick={() => chooseDebugWidth(DEFAULT_DEBUG_WIDTH)}
+                  onKeyDown={(event) => {
+                    const next = {
+                      ArrowLeft: effectiveDebugWidth + DEBUG_WIDTH_STEP,
+                      ArrowRight: effectiveDebugWidth - DEBUG_WIDTH_STEP,
+                      Home: debugBounds.min,
+                      End: debugBounds.max,
+                    }[event.key];
+                    if (next === undefined) return;
+                    event.preventDefault();
+                    chooseDebugWidth(clampDebugWidth(next, debugBounds));
+                  }}
+                />
+              )}
               {active.debug && (
                 <DebugSidePanel
                   // What is typed in the panel belongs to the tab.

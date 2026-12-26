@@ -1209,14 +1209,13 @@ kbd {
   background: var(--ink);
 }
 .debug-side-panel {
-  width: clamp(220px, 28%, 320px);
+  width: var(--debug-panel-width);
   flex: 0 0 auto;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--chrome);
-  border-left: 1px solid var(--rule);
   overflow: hidden;
   font-size: 12.5px;
 }
@@ -1650,6 +1649,24 @@ kbd {
   background: var(--rule-strong);
   transform: translateX(-50%);
   opacity: 0.65;
+}
+.debug-splitter {
+  margin: 0 -3px;
+  /* Above Monaco's scrollbar (11), which it overlaps; below popups (25). */
+  z-index: 12;
+  cursor: col-resize;
+}
+.debug-splitter::before {
+  inset: 0 auto 0 3px;
+  width: 1px;
+  height: auto;
+}
+.debug-splitter::after {
+  left: 2px;
+  top: 50%;
+  width: 3px;
+  height: 36px;
+  transform: translateY(-50%);
 }
 .splitter:hover::before,
 .splitter:focus-visible::before {
@@ -2104,18 +2121,18 @@ summary {
   .debug-step-button kbd {
     display: none;
   }
-  .debug-side-panel {
-    width: clamp(190px, 32%, 260px);
-  }
 }
 @media (max-width: 640px) {
   .editor-body.has-debug-panel {
     flex-direction: column;
   }
+  /* The panel is stacked below the editor here, so there is no width to drag. */
+  .debug-splitter {
+    display: none;
+  }
   .debug-side-panel {
     width: 100%;
     max-height: 44%;
-    border-left: 0;
     border-top: 1px solid var(--rule);
   }
 }

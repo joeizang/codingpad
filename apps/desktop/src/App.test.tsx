@@ -6,7 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import App from "./App";
 import { resetPendingCrashForTests } from "./crash";
 import type { DebugEvent, EditorBreakpoint, KernelEvent } from "./protocol";
@@ -2528,6 +2528,163 @@ test("a paused Python script can be inspected like a C# one", async () => {
   await waitFor(() =>
     expect(invoke).toHaveBeenCalledWith("debug_step_over", expect.objectContaining({ threadId: 1 })),
   );
+});
+
+const DEBUG_WIDTH_KEY = "codingpad.debugPanelWidth";
+const debugSplitterName = { name: "Resize editor and debug panel" };
+
+// Renders the app in a workspace of the given width; jsdom itself measures 0.
+async function startDebuggingAt(width: number) {
+  const size = { width };
+  const rectSpy = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("workspace")
+        ? new DOMRect(252, 52, size.width, 700)
+        : new DOMRect(0, 0, 0, 0);
+    });
+  onTestFinished(() => rectSpy.mockRestore());
+  let finish: (() => void) | undefined;
+  invoke.mockImplementation(async (command: string) => {
+    if (command !== "debug_script") return undefined;
+    return await new Promise((resolve) => {
+      finish = () => resolve({ ok: true });
+    });
+  });
+  render(<App />);
+  expect(screen.queryByRole("separator", debugSplitterName)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  const splitter = await screen.findByRole("separator", debugSplitterName);
+  await waitFor(() => expect(finish).toBeDefined());
+  return {
+    splitter,
+    finish: () => act(async () => finish!()),
+    resizeWindow: (next: number) => {
+      size.width = next;
+      fireEvent(window, new Event("resize"));
+    },
+  };
+}
+
+function expectDebugWidth(splitter: HTMLElement, width: number) {
+  expect(splitter).toHaveAttribute("aria-valuenow", String(width));
+  expect(
+    splitter.parentElement!.style.getPropertyValue("--debug-panel-width"),
+  ).toBe(`${width}px`);
+}
+
+test("the debug panel splitter sits between editor and panel only while debugging", async () => {
+  const { splitter, finish } = await startDebuggingAt(1000);
+  expect(splitter).toHaveAttribute("aria-orientation", "vertical");
+  expect(splitter).toHaveAttribute("tabindex", "0");
+  expect(splitter.previousElementSibling).toHaveClass("editor");
+  expect(splitter.nextElementSibling).toBe(
+    screen.getByRole("complementary", { name: "Debugger" }),
+  );
+  expectDebugWidth(splitter, 300);
+
+  await finish();
+  expect(screen.queryByRole("separator", debugSplitterName)).not.toBeInTheDocument();
+  expect(screen.getByRole("separator", { name: "Resize editor and results" })).toBeInTheDocument();
+});
+
+test("dragging the debug panel splitter resizes the panel and persists its width", async () => {
+  const { splitter } = await startDebuggingAt(1000);
+  const capture = vi.fn();
+  splitter.setPointerCapture = capture;
+
+  fireEvent.pointerDown(splitter, { pointerId: 7, clientX: 950 });
+  expect(capture).toHaveBeenCalledWith(7);
+  expectDebugWidth(splitter, 300);
+  // Left widens, right narrows.
+  fireEvent.pointerMove(splitter, { pointerId: 7, clientX: 830 });
+  expectDebugWidth(splitter, 420);
+  expect(localStorage.getItem(DEBUG_WIDTH_KEY)).toBe("420");
+  fireEvent.pointerMove(splitter, { pointerId: 7, clientX: 1000 });
+  expectDebugWidth(splitter, 250);
+  // Neither side can be dragged away.
+  fireEvent.pointerMove(splitter, { pointerId: 7, clientX: 5000 });
+  expectDebugWidth(splitter, 200);
+  fireEvent.pointerMove(splitter, { pointerId: 7, clientX: -5000 });
+  expectDebugWidth(splitter, 640);
+
+  fireEvent.pointerUp(splitter, { pointerId: 7 });
+  fireEvent.pointerMove(splitter, { pointerId: 7, clientX: 900 });
+  expectDebugWidth(splitter, 640);
+  expect(localStorage.getItem(DEBUG_WIDTH_KEY)).toBe("640");
+  // The editor/results split is separate.
+  expect(localStorage.getItem("codingpad.editorSplit")).toBeNull();
+});
+
+test("arrow keys, Home, End, and double-click resize the debug panel", async () => {
+  localStorage.setItem(DEBUG_WIDTH_KEY, "360");
+  const { splitter } = await startDebuggingAt(1000);
+  expectDebugWidth(splitter, 360);
+
+  fireEvent.keyDown(splitter, { key: "ArrowLeft" });
+  expectDebugWidth(splitter, 380);
+  expect(localStorage.getItem(DEBUG_WIDTH_KEY)).toBe("380");
+  fireEvent.keyDown(splitter, { key: "ArrowRight" });
+  fireEvent.keyDown(splitter, { key: "ArrowRight" });
+  expectDebugWidth(splitter, 340);
+  // Up/Down do nothing on a vertical splitter.
+  fireEvent.keyDown(splitter, { key: "ArrowUp" });
+  expectDebugWidth(splitter, 340);
+
+  fireEvent.keyDown(splitter, { key: "Home" });
+  expectDebugWidth(splitter, 200);
+  fireEvent.keyDown(splitter, { key: "ArrowRight" });
+  expectDebugWidth(splitter, 200);
+  fireEvent.keyDown(splitter, { key: "End" });
+  expectDebugWidth(splitter, 640);
+  fireEvent.keyDown(splitter, { key: "ArrowLeft" });
+  expectDebugWidth(splitter, 640);
+
+  fireEvent.doubleClick(splitter);
+  expectDebugWidth(splitter, 300);
+  expect(localStorage.getItem(DEBUG_WIDTH_KEY)).toBe("300");
+});
+
+test.each([
+  ["wide", 300],
+  ["", 300],
+  ["-50", 300],
+  ["Infinity", 300],
+  ["1", 200],
+  ["99999", 640],
+])("a stored debug panel width of %j is restored as %i", async (stored, width) => {
+  localStorage.setItem(DEBUG_WIDTH_KEY, stored);
+  const { splitter } = await startDebuggingAt(1000);
+  expectDebugWidth(splitter, width);
+});
+
+test("the debug panel narrows with the window and gets its chosen width back", async () => {
+  localStorage.setItem(DEBUG_WIDTH_KEY, "500");
+  const { splitter, resizeWindow } = await startDebuggingAt(1000);
+  expect(splitter).toHaveAttribute("aria-valuemin", "200");
+  expect(splitter).toHaveAttribute("aria-valuemax", "640");
+  expectDebugWidth(splitter, 500);
+
+  // 510px: the editor keeps 280px and the splitter 1px.
+  resizeWindow(510);
+  expect(splitter).toHaveAttribute("aria-valuemax", "229");
+  expectDebugWidth(splitter, 229);
+  // Too narrow for both minimums, so both sides shrink.
+  resizeWindow(241);
+  expect(splitter).toHaveAttribute("aria-valuemin", "100");
+  expect(splitter).toHaveAttribute("aria-valuemax", "100");
+  expectDebugWidth(splitter, 100);
+
+  expect(localStorage.getItem(DEBUG_WIDTH_KEY)).toBe("500");
+  resizeWindow(1000);
+  expectDebugWidth(splitter, 500);
+
+  // Resetting in a narrow window still means the default, not the clamped width.
+  resizeWindow(510);
+  fireEvent.doubleClick(splitter);
+  expectDebugWidth(splitter, 229);
+  resizeWindow(1000);
+  expectDebugWidth(splitter, 300);
 });
 
 test.each(["paused", "running"])("Stop clears %s debug state and ignores a late pause", async (state) => {

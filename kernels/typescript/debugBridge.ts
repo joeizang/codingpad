@@ -6,6 +6,7 @@ import { createServer, type Socket } from "node:net";
 import { resolve } from "node:path";
 import { inspectorUrl, withoutBanner } from "./debugBanner.ts";
 import { SourceMap, externalScripts, sameScript } from "./debugSource.ts";
+import { Syntax } from "./debugSyntax.ts";
 
 const WINDOWS = process.platform === "win32";
 const THREAD = 1;
@@ -32,6 +33,9 @@ type Launch = {
 };
 
 type Location = { scriptId: string; lineNumber: number; columnNumber: number };
+
+/** A breakpoint that Bun has set. */
+type Breakpoint = { breakpointId: string; location: Location };
 
 type CallFrame = {
   callFrameId: string;
@@ -173,6 +177,7 @@ type Script = {
   map: SourceMap;
   /** The JavaScript that Bun runs, without the comments that it ends with. */
   lines: string[];
+  syntax: Syntax;
 };
 
 type Step = {
@@ -195,6 +200,8 @@ type Step = {
   yields: boolean;
   /** Whether to wait for the event loop to get back to the script. */
   waiting: boolean;
+  /** Functions of this step to break on too, should it be interrupted. */
+  unwatched: Frame[];
   repeats: number;
 };
 
@@ -219,7 +226,9 @@ class Bridge {
   #wanted: number[] = [];
   #breakpointIds = new Map<number, number>();
   /** By generated location, what Bun has set, or null if it refused. */
-  #applied = new Map<string, { breakpointId: string; location: Location } | null>();
+  #applied = new Map<string, Breakpoint | null>();
+  /** What Bun has set for the current step only. */
+  #watched: Breakpoint[] = [];
   /** The changes to breakpoints still being made. Nothing resumes before them. */
   #applying: Promise<void> = Promise.resolve();
 
@@ -390,9 +399,14 @@ class Bridge {
     return { id, verified: true, line: bound?.line ?? line };
   }
 
+  /** Change Bun's breakpoints once earlier changes are made. */
+  #changeBreakpoints(change: () => Promise<void>) {
+    return this.#applying = this.#applying.then(change).catch(() => { /* The kernel has exited. */ });
+  }
+
   /** Bring Bun's breakpoints in line with the wanted ones, once the script is known. */
   #applyBreakpoints() {
-    this.#applying = this.#applying.then(async () => {
+    void this.#changeBreakpoints(async () => {
       const script = this.#script;
       if (!script || !this.#firstPause) return;
       const wanted = new Map<string, { line: number; column: number }>();
@@ -409,29 +423,44 @@ class Bridge {
       for (const [key, target] of wanted) {
         // One that was refused may only have been waiting for another to go.
         if (this.#applied.get(key)) continue;
-        this.#applied.set(key, await this.#setBreakpoint(script, target));
+        this.#applied.set(key, await this.#setBreakpoint(target) ?? this.#takeWatched(target));
       }
       for (const line of new Set(this.#wanted)) {
         this.#event("breakpoint", { reason: "changed", breakpoint: this.#describeBreakpoint(line) });
       }
-    }).catch(() => { /* The kernel has exited. */ });
+    });
   }
 
-  async #setBreakpoint(script: Script, { line, column }: { line: number; column: number }) {
+  async #setBreakpoint({ line, column }: { line: number; column: number }): Promise<Breakpoint | null> {
     try {
       const { breakpointId, actualLocation } = await this.#inspector.send("Debugger.setBreakpoint", {
-        location: { scriptId: script.id, lineNumber: line, columnNumber: column },
+        location: { scriptId: this.#script!.id, lineNumber: line, columnNumber: column },
       });
-      return { breakpointId: breakpointId as string, location: actualLocation as Location };
-    } catch {
-      // Another line's breakpoint is already where Bun would move this one.
+      return { breakpointId, location: actualLocation };
+    } catch (error) {
+      if (error instanceof KernelExited) throw error;
+      // Another breakpoint is already where Bun would move this one.
       return null;
     }
   }
 
+  /** Keep what a step has set where Bun refused a breakpoint, if that is why. */
+  #takeWatched({ line, column }: { line: number; column: number }): Breakpoint | null {
+    // Bun moves a breakpoint to the next place that can have one.
+    const next = [...this.#watched, ...this.#applied.values()]
+      .filter((other) => other !== null)
+      .filter(({ location }) => location.lineNumber > line || location.lineNumber === line && location.columnNumber >= column)
+      .sort(({ location: left }, { location: right }) =>
+        left.lineNumber - right.lineNumber || left.columnNumber - right.columnNumber)[0];
+    const index = this.#watched.indexOf(next);
+    return index < 0 ? null : this.#watched.splice(index, 1)[0];
+  }
+
   #isBreakpoint({ lineNumber, columnNumber }: Location) {
-    return this.#applied.values().some((applied) =>
-      applied?.location.lineNumber === lineNumber && applied.location.columnNumber === columnNumber);
+    // Bun pauses after the brace that ends a function, where it has set it before.
+    const brace = this.#script!.lines[lineNumber]?.[columnNumber - 1] === "}";
+    return this.#applied.values().some((applied) => applied?.location.lineNumber === lineNumber
+      && (applied.location.columnNumber === columnNumber || brace && applied.location.columnNumber === columnNumber - 1));
   }
 
   // --- Pauses -----------------------------------------------------------------
@@ -449,7 +478,7 @@ class Bridge {
     this.#urls.set(scriptId, { url, sourceMapURL });
     if (this.#script || !sameScript(url, resolve(this.#launch.script), WINDOWS)) return;
     const map = SourceMap.fromUrl(sourceMapURL);
-    if (map) this.#script = { id: scriptId, map, lines: [] };
+    if (map) this.#script = { id: scriptId, map, lines: [], syntax: new Syntax("") };
   }
 
   /** The script has reached the pause that the kernel put before its first statement. */
@@ -465,6 +494,7 @@ class Bridge {
     const lines: string[] = scriptSource.split("\n");
     const end = lines.findLastIndex((line) => line.startsWith("//# sourceMappingURL="));
     script.lines = end < 0 ? lines : lines.slice(0, end);
+    script.syntax = new Syntax(script.lines.join("\n"));
     this.#applyBreakpoints();
   }
 
@@ -494,11 +524,22 @@ class Bridge {
       === locationKey(this.#firstPause.lineNumber, this.#firstPause.columnNumber)) return this.#resume("resume");
 
     const inScript = frames[0]?.script;
-    if (inScript && (reason === "Breakpoint" || this.#isBreakpoint(top))) return this.#stop("breakpoint", frames);
+    const watched = reason === "Breakpoint" && this.#watched.length > 0 && !this.#isBreakpoint(top);
+    if (inScript && !watched && (reason === "Breakpoint" || this.#isBreakpoint(top))) {
+      return this.#stop("breakpoint", frames);
+    }
     if (inScript && reason === "DebuggerStatement") return this.#stop("pause", frames);
     if (!this.#step) return this.#resume("resume");
+    if (watched && !this.#isWatched(this.#step, frames)) {
+      // This pause has ended Bun's own step.
+      if (this.#step.unwatched.length) await this.#watchFunctions(this.#step.unwatched.splice(0));
+      return this.#resume("resume");
+    }
     const next = this.#continueStep(this.#step, script, reason, frames);
-    return next === "stop" ? this.#stop("step", frames) : this.#resume(next);
+    if (next === "stop") return this.#stop("step", frames);
+    // The event loop gets back to the script by a microtask, which is a pause too.
+    if (this.#step.waiting) await this.#unwatchFunctions();
+    return this.#resume(next);
   }
 
   async #stop(reason: string, frames: Frame[]) {
@@ -601,7 +642,8 @@ class Bridge {
     const left = action === "stepOut";
     // Nothing of the script comes after its top level.
     if (left && origin.length === 1 && origin[0].key === "") return this.#resume("resume");
-    const statement = this.#statement(this.#script!, origin[0]);
+    const { lineNumber, columnNumber } = origin[0].raw.location;
+    const statement = this.#script!.syntax.statement(lineNumber, columnNumber);
     const step: Step = {
       action,
       origin: origin.map(({ key, line }) => ({ key, line })),
@@ -610,11 +652,12 @@ class Bridge {
       finished: left || origin[0].key !== "" && !origin[0].body,
       returned: false,
       // Bun's own steps over a `yield` or out of a generator miss what reads from it.
-      leaves: isGenerator(frames) && (left || /\byield\b/.test(statement)),
+      leaves: isGenerator(frames) && (left || statement.yields),
       threw: false,
-      awaits: /\bawait\b/.test(statement),
-      yields: /\byield\b/.test(statement),
+      awaits: statement.awaits,
+      yields: statement.yields,
       waiting: left && origin.length === 1,
+      unwatched: [],
       repeats: 0,
     };
     // Bun ends a step at an `await` that has to wait. The script then goes on in a
@@ -623,6 +666,13 @@ class Bridge {
     // Leaving an async function by an exception looks the same as an `await`.
     if (!step.finished && origin[0].body) {
       await this.#inspector.send("Debugger.setPauseOnExceptions", { state: "all" });
+    }
+    if (action !== "stepIn" && !step.leaves) {
+      const losing = origin.findIndex((frame) => this.#losesSteps(frame));
+      if (losing >= 0 && losing + 1 < origin.length) {
+        await this.#watchFunctions(origin.slice(losing + 1));
+        step.unwatched = origin.slice(left ? 1 : 0, losing + 1);
+      }
     }
     this.#step = step;
     if (step.waiting) return this.#resume("resume");
@@ -633,9 +683,53 @@ class Bridge {
     if (!this.#step) return;
     this.#step = undefined;
     await Promise.all([
+      this.#unwatchFunctions(),
       this.#inspector.send("Debugger.setPauseOnMicrotasks", { enabled: false }),
       this.#inspector.send("Debugger.setPauseOnExceptions", { state: "none" }),
     ]);
+  }
+
+  /**
+   * Whether Bun can lose a step when a function returns, and then runs on through
+   * whatever called it: at the end of an async function that never had to wait, at
+   * the end of a generator, and in `return call()`, which replaces the function.
+   */
+  #losesSteps({ body, raw: { location: { lineNumber, columnNumber } } }: Frame) {
+    const { syntax } = this.#script!;
+    return body || syntax.functionAt(lineNumber, columnNumber)?.async
+      || syntax.statement(lineNumber, columnNumber).tailCalls;
+  }
+
+  /** Break everywhere in the functions of some frames, until the step is done. */
+  async #watchFunctions(frames: Frame[]) {
+    const { id: scriptId, syntax, lines } = this.#script!;
+    const functions = new Set(frames.map(({ raw: { location } }) =>
+      syntax.functionAt(location.lineNumber, location.columnNumber)));
+    const { locations } = await this.#inspector.send("Debugger.getBreakpointLocations", {
+      start: { scriptId, lineNumber: 0, columnNumber: 0 },
+      end: { scriptId, lineNumber: lines.length, columnNumber: 0 },
+    }) as { locations: Location[] };
+    await this.#changeBreakpoints(async () => {
+      const watched = await Promise.all(locations
+        .filter((location) => functions.has(syntax.functionAt(location.lineNumber, location.columnNumber)))
+        .map(({ lineNumber: line, columnNumber: column }) => this.#setBreakpoint({ line, column })));
+      this.#watched.push(...watched.filter((breakpoint) => breakpoint !== null));
+    });
+  }
+
+  #unwatchFunctions() {
+    if (!this.#watched.length) return this.#applying;
+    return this.#changeBreakpoints(async () => {
+      await Promise.all(this.#watched.splice(0).map(({ breakpointId }) =>
+        this.#inspector.send("Debugger.removeBreakpoint", { breakpointId })));
+    });
+  }
+
+  /** Whether a step has got to one of the calls that it started in, and not to another of the same function. */
+  #isWatched({ action, origin }: Step, frames: Frame[]) {
+    const stack = frames.filter((frame) => frame.script && !frame.wrapper);
+    return stack.length <= origin.length - (action === "stepOut" ? 1 : 0)
+      && stack.every(({ key }, index) => key === origin[origin.length - stack.length + index].key);
   }
 
   /** The names of the async functions waiting for the current one. They aren't on the stack. */
@@ -655,20 +749,6 @@ class Bridge {
     if (key === "" || awaiting.has(name) || origin.slice(1).some((caller) => caller.key === key)) return true;
     // Bun doesn't say what reads from an async generator.
     return yields && origin.length === 1 && body;
-  }
-
-  /**
-   * The statement that a frame is at, but only the head of one with a block. Bun
-   * prints the script, so what follows on other lines is indented or closes it.
-   */
-  #statement({ lines }: Script, { raw: { location: { lineNumber } } }: Frame) {
-    const indent = (line: string) => /^ */.exec(line)![0].length;
-    const first = lines[lineNumber];
-    let end = lineNumber + 1;
-    if (!/^\s*(\} |\w+: )?(if|for|while|do|switch|try|else|catch|finally)\b/.test(first)) {
-      while (end < lines.length && indent(lines[end]) > indent(first)) end++;
-    }
-    return lines.slice(lineNumber, end).join("\n");
   }
 
   /** What to do about a pause that a step has led to. */
@@ -729,6 +809,8 @@ class Bridge {
       if (stack.length > step.origin.length) return isGenerator(frames) ? again : "stepOut";
       if (inOrigin && step.action === "stepOut") return again;
     }
+    // Bun steps into what `return` calls, as that replaces the function.
+    if (step.action === "next" && stack.length > step.origin.length) return "stepOut";
     const repeats = inOrigin && !step.returned && top.line === origin.line && stack.length <= step.origin.length;
     if (repeats && step.action !== "stepOut") {
       return ++step.repeats > MAX_REPEATS ? "stop" : again;

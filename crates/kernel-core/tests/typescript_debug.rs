@@ -1068,6 +1068,197 @@ async fn typescript_debug_pauses_in_a_script_opened_through_a_symlink() {
     supervisor.shutdown().await;
 }
 
+/// Step over from a breakpoint in `source`, and return the lines it leads to.
+async fn lines_stepped_over(
+    supervisor: &Arc<Supervisor>,
+    source: &str,
+    breakpoint: u32,
+    steps: usize,
+) -> Vec<u32> {
+    let mut session = Session::start(supervisor, "over", source, None, &[breakpoint]);
+    let mut pause = session.pause_at(breakpoint).await;
+    session.set_breakpoints(&[]).await;
+    let mut lines = Vec::new();
+    for _ in 0..steps {
+        session.step_over(&pause).await;
+        match session.pause_or_end().await {
+            Some(next) => pause = next,
+            None => return lines,
+        }
+        lines.extend(pause.line);
+    }
+    session.resume().await;
+    session.finish_ok().await;
+    lines
+}
+
+/// Bun by itself loses a step at the end of an async function or a generator, and
+/// runs on through what called it.
+#[tokio::test]
+async fn typescript_debug_steps_out_of_calls_that_nothing_awaits() {
+    if skip_without_bun("typescript_debug_steps_out_of_calls_that_nothing_awaits") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let after =
+        "console.log(\"after\");\nconsole.log(\"next\");\nawait p;\nconsole.log(\"end\");\n";
+    for (name, source, breakpoint, expected) in [
+        (
+            "return",
+            "async function f() {\n  return \"x\";\n}\nconst p = f();\n",
+            2,
+            vec![5, 6, 7, 8],
+        ),
+        (
+            "return before an await",
+            "async function f(n: number) {\n  if (n) {\n    return \"x\";\n  }\n  await n;\n}\nconst p = f(1);\n",
+            3,
+            vec![8, 9, 10, 11],
+        ),
+        (
+            "no return",
+            "async function f() {\n  let n = 1;\n}\nconst p = f();\n",
+            2,
+            vec![5, 6],
+        ),
+        (
+            "a call in return, whose callbacks aren't stepped in",
+            "async function f() {\n  return Array.from({ length: 100_000 }, (_, i) => {\n    return i;\n  });\n}\nconst p = f();\n",
+            2,
+            vec![7, 8],
+        ),
+        (
+            "an exception from further in",
+            "function g() {\n  throw new Error();\n}\nasync function f() {\n  g();\n  return 1;\n}\nconst p = f().catch(() => 1);\n",
+            5,
+            vec![9, 10],
+        ),
+        (
+            "a function that ends an async one",
+            "function g() {\n  let n = 1;\n}\nasync function f() {\n  g();\n}\nconst p = f();\n",
+            2,
+            vec![8, 9],
+        ),
+        (
+            "another call of the same function",
+            "async function f(n: number) {\n  if (n) f(n - 1);\n  return n;\n}\nconst p = f(3);\n",
+            2,
+            vec![3, 6, 7],
+        ),
+        (
+            "a generator",
+            "function* f() {\n  return \"x\";\n}\nconst p = f().next();\n",
+            2,
+            vec![5, 6],
+        ),
+        (
+            "an async generator",
+            "async function* f() {\n  return \"x\";\n}\nconst p = f().next();\n",
+            2,
+            vec![5, 6, 7, 8],
+        ),
+        (
+            "a call that replaces the function",
+            "function f(n: number) {\n  return n ? [n].map((x) => x) : [];\n}\nconst p = f(1);\n",
+            2,
+            vec![5, 6],
+        ),
+        (
+            "a call of the script's own that replaces the function",
+            "const g = (n: number) => n;\nfunction f() {\n  return g(1);\n}\nconst p = f();\n",
+            3,
+            vec![6, 7],
+        ),
+        // It goes on where the function was awaited, once it has waited itself.
+        (
+            "return of an await",
+            "async function f() {\n  return await Bun.sleep(1);\n}\nconst p = f();\n",
+            2,
+            vec![8],
+        ),
+    ] {
+        let source = format!("{source}{after}");
+        let lines = lines_stepped_over(&supervisor, &source, breakpoint, expected.len()).await;
+        assert_eq!(lines, expected, "{name}");
+    }
+
+    // The same for a step out.
+    let source = format!(
+        "async function g() {{\n  let n = 1;\n}}\nasync function f() {{\n  g();\n}}\nconst p = f();\n{after}"
+    );
+    let mut session = Session::start(&supervisor, "over", &source, None, &[2]);
+    let pause = session.pause_at(2).await;
+    let pause = session.step_out_to(&pause, 8).await;
+    session.step_over_to(&pause, 9).await;
+    session.resume().await;
+    session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+/// Where a step ends depends on the code, not on the words in its text.
+#[tokio::test]
+async fn typescript_debug_steps_ignore_await_and_yield_in_text() {
+    if skip_without_bun("typescript_debug_steps_ignore_await_and_yield_in_text") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    for value in [
+        "\"x\"",
+        "\"yield\"",
+        "\"await\" /* yield */",
+        "`await\\nyield`",
+        "/await yield/",
+        "[1].map(async (n) => await n)",
+    ] {
+        for kind in ["function", "function*", "async function", "async function*"] {
+            let read = if kind.ends_with('*') { ".next()" } else { "" };
+            let source = format!(
+                "{kind} f() {{\n  return {value};\n}}\nconst p = f(){read};\nconsole.log(5);\nconsole.log(6);\n"
+            );
+            let lines = lines_stepped_over(&supervisor, &source, 2, 2).await;
+            assert_eq!(lines, [5, 6], "{kind} returning {value}");
+        }
+    }
+    supervisor.shutdown().await;
+}
+
+/// A step over the end of an async function has breakpoints of its own where the
+/// user's belong. They don't take those over, and none stay behind.
+#[tokio::test]
+async fn typescript_debug_breakpoints_can_change_during_a_step() {
+    if skip_without_bun("typescript_debug_breakpoints_can_change_during_a_step") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "async function f() {\n",
+        "  console.log('stepping');\n", // 2
+        "  Bun.sleepSync(500);\n",      // 3
+        "  return 1;\n",                // 4
+        "}\n",
+        "const p = f();\n",
+        "for (let i = 0; i < 3; i++) {\n",
+        "  console.log(i);\n", // 8
+        "}\n",
+        "console.log('end');\n",
+    );
+    let mut session = Session::start(&supervisor, "during", source, None, &[2]);
+    let pause = session.pause_at(2).await;
+    let pause = session.step_over_to(&pause, 3).await;
+    session.step_over(&pause).await;
+    session.set_breakpoints(&[8]).await;
+    let pause = session.pause_at(4).await;
+    assert_eq!(pause.reason, "step");
+    session.resume().await;
+    for _ in 0..3 {
+        assert_eq!(session.pause_at(8).await.reason, "breakpoint");
+        session.resume().await;
+    }
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "stepping\n0\n1\n2\nend\n");
+    supervisor.shutdown().await;
+}
+
 /// Its imports and the kernel's own frames are on the stack, but aren't the script's.
 #[tokio::test]
 async fn typescript_debug_shows_only_the_scripts_frames_as_its_own() {

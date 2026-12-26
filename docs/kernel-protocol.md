@@ -973,6 +973,11 @@ measurements behind this design.
   pauses at each microtask until the same function goes on. It does the same for
   steps out of an async function or a generator. A step also leaves a line that
   Bun would pause on repeatedly, but shows a one-line loop every 1,000 repeats.
+  Bun loses a step where a function ends in `return call()`, or is async or a
+  generator, and would run on through its caller. For such a step the bridge puts
+  temporary breakpoints in the calling functions, and stops at one only with the
+  call stack that the step started from. `debugSyntax.ts` reads what a statement
+  does from the JavaScript that Bun printed, and ignores text and comments.
 - **Scope positions.** Bun 1.4 counts them from 1 and Bun 1.5 from 0. The kernel
   pauses once in a known function before the script so the bridge can measure this.
 - **After the run.** The debugger lets go before results are expanded, so a
@@ -983,6 +988,8 @@ Limits:
 - A script's own workers can't be debugged.
 - `isMainThread` and `Bun.main` differ from Run.
 - Stepping over an `await` slows the script by about 0.1 ms for each microtask.
+  Stepping in an async function that calls itself does so for each statement of
+  those calls, up to the first `await` that waits.
 - The inspector doesn't tell concurrent calls of one async function apart, so a
   step can end in another of them.
 - A breakpoint set while the script is in a busy loop applies once it yields.

@@ -1031,6 +1031,7 @@ Limits:
 - Evaluate can't tell a promise that a call makes from one that it only returns, as in
   `getPromise()`, so neither ends the run when it is rejected.
 - Evaluate can't read a private `#name`, though Variables shows it.
+- What Evaluate writes has no `"origin": "evaluate"`, so Results doesn't label it.
 - `uncaught` doesn't pause for a promise that is rejected later and never awaited.
   It does for an async function that throws before it has waited, even if only the
   promise's `catch()` handles that.

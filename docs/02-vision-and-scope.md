@@ -44,22 +44,24 @@ Builds and tests run with `just`, locally and in GitHub Actions on Linux and Win
 | M9 | C# debugger: Debug button, breakpoints, stepping, variables, call stack, conditional breakpoints, hover values, evaluate box, bundled dncdbg (D78–D84) | 0.4 |
 | M10 | Python debugger, same feature set | 0.6 |
 | M11 | Rust debugger, same feature set | 0.6 |
-| M12 | TypeScript debugger, same feature set | 0.7 |
+| M12 | TypeScript debugger, same feature set, with a debug adapter of CodingPad's own (D88) | 0.7 |
 | M7 | MCP server: `cpad mcp` over stdio for the user's own agents, dump previews with paging, agent-gated connections, `Agent` library folder (D64–D70) | 0.8 |
 | M8 | Scratchpad tools: clone, command palette, snippets, generated SQL, API samples, `bench()`, `chart()`, OAuth helper, regex tester | not assigned |
 
 1.0 is not assigned to a milestone yet; it is reserved for a weighty milestone (D76).
 
-## Debugger (D76–D82)
-C# debugging shipped in 0.4. Python and Rust debugging ship together in 0.6,
-and TypeScript debugging is planned for 0.7. SQL scripts run through the
-database connection without a kernel, so they have no debugger (D35, D76).
+## Debugger (D76–D82, D88)
+All four scripting languages have a debugger. C# debugging shipped in 0.4, Python
+and Rust debugging ship together in 0.6, and TypeScript debugging ships in 0.7.
+SQL scripts run through the database connection without a kernel, so they have no
+debugger (D35, D76).
 - A separate **Debug** button (F5); Run ignores breakpoints. Desktop app only.
 - Margin breakpoints (conditional too), step over/into/out, continue, hover values, an evaluate box.
 - Variables (built from the dump tree) and the call stack in a side panel on the right, shown only while debugging.
 - Stepping stays inside your script. Breakpoints last while the tab is open.
-- Adapters are bundled in the installer. Stop while paused ends the session at once; the debug run's own kernel is discarded and the warm Run kernel keeps its `cache()` values (D81).
-- Break on exceptions.
+- The C#, Python and Rust adapters are bundled in the installer. TypeScript's is part of CodingPad and runs on the user's Bun (D88).
+- Stop while paused ends the session at once; the debug run's own kernel is discarded and the warm Run kernel keeps its `cache()` values (D81).
+- Break on exceptions in C# and TypeScript, and on panics in Rust.
 - A watch list, kept while the tab is open.
 
 ## Later, not yet scheduled

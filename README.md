@@ -64,10 +64,10 @@ Press **Ctrl+S** (**Cmd+S** on macOS) to save your work as an ordinary source
 file. The sidebar starts with your library in `Documents/CodingPad`, and you
 can pin other folders to keep frequently used scripts on hand.
 
-## Debug a Python or C# script
+## Debug a Python, C# or TypeScript script
 
-1. In a Python or C# tab, click the editor margin beside a line to toggle a breakpoint
-   (**F9**). For a conditional breakpoint, right-click the line and choose
+1. In a Python, C# or TypeScript tab, click the editor margin beside a line to
+   toggle a breakpoint (**F9**). For a conditional breakpoint, right-click the line and choose
    **Add Conditional Breakpoint…**, or press **Shift+F9**. Enter a Boolean
    expression such as `i == 50` and click **Save**. An invalid condition is
    marked in the margin and disabled for that run. Breakpoints last until you
@@ -76,14 +76,14 @@ can pin other folders to keep frequently used scripts on hand.
    use **Continue** (**F5**), **Step over** (**F10**), **Step into** (**F11**),
    or **Step out** (**Shift+F11**). Stepping stays in your script. Click
    **External** in the **Call stack** to see library and kernel frames.
-3. To pause where an exception is thrown in C#, open **Exceptions** and choose
-   **Uncaught exceptions** or **All exceptions**. While debugging, the choices
-   are at the bottom of the side panel. In a script that uses `await`, choose
-   **All exceptions**.
+3. To pause where an exception is thrown in C# or TypeScript, open **Exceptions**
+   and choose **Uncaught exceptions** or **All exceptions**. While debugging, the
+   choices are at the bottom of the side panel. In a C# script that uses `await`,
+   choose **All exceptions**.
 4. Expand values in **Variables** and use **Show more** to page through large
    collections. Hover over a variable to look up its value. Use **Evaluate** to
-   run an expression in the selected script frame. **Results** labels output
-   written by the expression **Evaluate:**.
+   run an expression in the selected script frame. In Python and C#, **Results**
+   labels output written by the expression **Evaluate:**.
 5. Add an expression under **Watch** to see its value at every pause, in the
    selected script frame. Click it to edit it. Watches last until you close the
    tab.
@@ -91,16 +91,21 @@ can pin other folders to keep frequently used scripts on hand.
 **Stop** discards the debug kernel and preserves the warm Run kernel's cached
 values. Debugging is available in the desktop app only. The Linux and Windows
 installers bundle debugpy for Python, dncdbg for C#, and CodeLLDB for Rust.
-Python and Rust debugging ship in 0.6. TypeScript debugging is planned for 0.7.
+TypeScript debugging uses the Bun that runs your scripts and an adapter built into
+CodingPad, so there is nothing else to download. There, **Step over** follows an
+`await` to the next line, but workers that a script starts can't be debugged.
+
+Python and Rust debugging ship in 0.6, and TypeScript debugging in 0.7.
 See the debugger references for [Python](TECHNICAL_REFERENCE.md#python-debugging-m10),
-[C#](TECHNICAL_REFERENCE.md#c-debugging-m9), and
+[C#](TECHNICAL_REFERENCE.md#c-debugging-m9),
+[TypeScript](TECHNICAL_REFERENCE.md#typescript-debugging-m12), and
 [Rust](TECHNICAL_REFERENCE.md#rust-debugging-m11) for Evaluate limits and adapter setup.
 
 ## Debug a Rust script
 
 Breakpoints, **Debug** (**F5**), stepping, the **Call stack**, **Variables**,
-hover, **Watch** and **Evaluate** work as they do for Python and C#, with these
-differences:
+hover, **Watch** and **Evaluate** work as they do for the other languages, with
+these differences:
 
 - Conditions, **Watch** and **Evaluate** accept a subset of Rust that reads
   values, such as `i == 50`, `items[3].name`, `scores["ada"]` or

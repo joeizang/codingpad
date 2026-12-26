@@ -21,8 +21,11 @@ on:
       - crates/kernel-core/src/rust/codingpad_debug.py
       - crates/kernel-core/src/rust/debug_eval.rs
       - crates/kernel-core/src/rust/debugger.rs
+      - crates/kernel-core/src/typescript.rs
+      - crates/kernel-core/src/typescript_debug_eval.rs
       - justfile
       - kernels/python/kernel.py
+      - kernels/typescript/debug*.ts
       - runtimes/python/codingpad/_debug.py
       - THIRD_PARTY_NOTICES.md
       - tools/bundle_config.py

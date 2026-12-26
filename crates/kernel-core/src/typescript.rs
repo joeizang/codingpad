@@ -66,7 +66,7 @@ const KERNEL_FILES: [(&str, &str); 9] = [
     ("runtime.ts", RUNTIME),
 ];
 /// What only Debug needs besides.
-const DEBUG_FILES: [(&str, &str); 2] = [
+const DEBUG_FILES: [(&str, &str); 3] = [
     (
         "debugKernel.ts",
         include_str!("../../../kernels/typescript/debugKernel.ts"),
@@ -74,6 +74,10 @@ const DEBUG_FILES: [(&str, &str); 2] = [
     (
         "debugBridge.ts",
         include_str!("../../../kernels/typescript/debugBridge.ts"),
+    ),
+    (
+        "debugBanner.ts",
+        include_str!("../../../kernels/typescript/debugBanner.ts"),
     ),
 ];
 const RUNTIME: &str = include_str!("../../../runtimes/typescript/codingpad/index.ts");

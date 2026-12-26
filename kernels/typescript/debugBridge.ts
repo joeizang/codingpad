@@ -4,6 +4,7 @@
 import { chmodSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { resolve } from "node:path";
+import { inspectorUrl, withoutBanner } from "./debugBanner.ts";
 import { SourceMap, externalScripts, sameScript } from "./debugSource.ts";
 
 const WINDOWS = process.platform === "win32";
@@ -309,8 +310,8 @@ class Bridge {
       drain(kernel.stdout, () => {}),
       drain(kernel.stderr, (text) => {
         if (errors.length < MAX_ERROR_TEXT) errors += text;
-        const found = /^\s*(ws:\/\/127\.0\.0\.1:\d+\/[0-9a-f]+)\s*$/m.exec(errors);
-        if (found) url.resolve(found[1]);
+        const found = inspectorUrl(errors);
+        if (found) url.resolve(found);
       }),
     ]);
     const exited = kernel.exited.then(async (exitCode) => {
@@ -757,11 +758,6 @@ async function drain(stream: ReadableStream<Uint8Array>, onText: (text: string) 
 
 function locationKey(line: number, column: number) {
   return `${line}:${column}`;
-}
-
-/** Bun announces its inspector on standard error. */
-function withoutBanner(text: string) {
-  return text.replace(/^-+ Bun Inspector -+\r?\n|^(Listening( on unix:.*|:)|Inspect in browser:|\s+(ws:\/\/|https:\/\/debug\.bun\.sh).*)\r?\n/gm, "");
 }
 
 const bridge = new Bridge();

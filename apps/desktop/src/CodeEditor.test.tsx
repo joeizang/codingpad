@@ -775,7 +775,8 @@ test.each([
   ["csharp", true],
   ["rust", true],
   ["python", true],
-  ["typescript", false],
+  ["typescript", true],
+  ["sql", false],
 ])("breakpoints in a %s editor: %s", (language, debuggable) => {
   const onToggleBreakpoint = vi.fn();
   render(
@@ -804,7 +805,7 @@ test.each([
   expect(actions.includes("codingpad.toggleBreakpoint")).toBe(debuggable);
 });
 
-test.each(["csharp", "rust", "python"])("%s editor enables the glyph margin, toggles breakpoints on margin click, and highlights the paused line", (language) => {
+test.each(["csharp", "rust", "python", "typescript"])("%s editor enables the glyph margin, toggles breakpoints on margin click, and highlights the paused line", (language) => {
   const onToggleBreakpoint = vi.fn();
   const onDebug = vi.fn();
   const view = render(
@@ -922,9 +923,9 @@ test("editors without a debugger disable the glyph margin and ignore margin clic
   const onToggleBreakpoint = vi.fn();
   const view = render(
     <CodeEditor
-      id="ts-nodebug"
-      language="typescript"
-      source="console.log(1)\n"
+      id="sql-nodebug"
+      language="sql"
+      source="SELECT 1;\n"
       breakpoints={[{ line: 1 }]}
       pausedLine={1}
       onChange={vi.fn()}
@@ -940,6 +941,30 @@ test("editors without a debugger disable the glyph margin and ignore margin clic
   view.unmount();
 });
 
+test("a TypeScript editor has breakpoints without conditions, and leaves hover to the language server", () => {
+  const onEditBreakpoint = vi.fn();
+  render(
+    <CodeEditor
+      id="typescript"
+      language="typescript"
+      source="const total = 1;"
+      breakpoints={[{ line: 1 }]}
+      pausedLine={1}
+      inspection={{ scriptId: "typescript", generation: 1, frameId: 1 }}
+      onChange={vi.fn()}
+      onRun={vi.fn()}
+      onEditBreakpoint={onEditBreakpoint}
+    />,
+  );
+  const { editor, contextMenu } = mountEditor();
+  contextMenu({ event: { preventDefault: vi.fn() }, target: { type: 2, position: { lineNumber: 1 } } });
+  expect(onEditBreakpoint).not.toHaveBeenCalled();
+  const actions = editor.addAction.mock.calls.map(([action]) => action.id);
+  expect(actions).toContain("codingpad.toggleBreakpoint");
+  expect(actions).not.toContain("codingpad.editBreakpointCondition");
+  expect(actions).not.toContain("codingpad.addConditionalBreakpoint");
+  expect(invoke).not.toHaveBeenCalledWith("debug_scopes", expect.anything());
+});
 
 test.each(["csharp", "python"])("%s conditional and errored glyphs expose the expression and error while paused", (language) => {
   const onEditBreakpoint = vi.fn();

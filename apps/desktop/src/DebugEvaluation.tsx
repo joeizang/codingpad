@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
-import type { DebugLanguage } from "./debugExpression";
+import type { InspectableLanguage } from "./debugExpression";
 import { variableTree, type DapVariable, type VariableInspection } from "./DebugVariables";
 import { DumpTree, type Expand } from "./DumpTree";
 import type { DumpNode } from "./protocol";
@@ -113,7 +113,7 @@ export function EvaluateBox({
   onEvaluated,
 }: {
   inspection?: VariableInspection;
-  language?: DebugLanguage;
+  language?: InspectableLanguage;
   /** Called once any evaluation has run, which may have changed the script's state. */
   onFinished?: () => void;
   /** Called as well if the pause and frame it was asked in are still shown. */

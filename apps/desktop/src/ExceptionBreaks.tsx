@@ -18,6 +18,7 @@ const CHOICES: Record<DebugLanguage, { filter: ExceptionFilter; label: string; t
   ],
   rust: [{ filter: "rust_panic", label: "Panics", title: "Pause where the script panics, even if the panic is caught" }],
   python: [],
+  typescript: [],
 };
 
 export function breaksOnExceptions(language: DebugLanguage): boolean {

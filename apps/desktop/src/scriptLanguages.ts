@@ -1,4 +1,4 @@
-import type { DebugLanguage } from "./debugExpression";
+import type { DebugLanguage, InspectableLanguage } from "./debugExpression";
 
 export const SCRIPT_LANGUAGES = [
   { id: "python", extension: "py", name: "Python", chip: "Py", key: "P", detail: "Scripts, packages and dumps", connection: "optional", comment: "#" },
@@ -19,8 +19,13 @@ export function scriptLanguage({ path, name }: { path?: string; name: string }) 
   return SCRIPT_LANGUAGES.find((language) => language.extension === extension)?.id ?? "plaintext";
 }
 
-/** Languages with breakpoints, conditions, stepping and, at a pause, Variables, hover and Evaluate. */
+/** Languages with breakpoints, stepping and a call stack. */
 export function supportsDebugging(id: string): id is DebugLanguage {
+  return supportsInspection(id) || id === "typescript";
+}
+
+/** Languages that also have conditions and, at a pause, Variables, Watch, hover and Evaluate. */
+export function supportsInspection(id: string): id is InspectableLanguage {
   return id === "csharp" || id === "rust" || id === "python";
 }
 

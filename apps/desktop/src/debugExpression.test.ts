@@ -1,8 +1,8 @@
 import { expect, test } from "vitest";
-import { debugExpressionAt, type DebugLanguage } from "./debugExpression";
+import { debugExpressionAt, type InspectableLanguage } from "./debugExpression";
 
 /** The name under the `^` marker, which sits before the hovered character. */
-function at(marked: string, language?: DebugLanguage) {
+function at(marked: string, language?: InspectableLanguage) {
   const offset = marked.indexOf("^");
   return debugExpressionAt(marked.replace("^", ""), offset, language);
 }

@@ -5,6 +5,9 @@
 /** A function, from its parameters to the end of its body. */
 export type FunctionCode = { start: number; end: number; async: boolean };
 
+/** A name that the script declares at its top level. */
+export type Declaration = { name: string; kind: "variable" | "function" | "class" };
+
 /** What the bridge asks about the statement that a pause is at. */
 export type Statement = {
   /** Whether it can wait for something, which leaves its function for a while. */
@@ -13,6 +16,8 @@ export type Statement = {
   yields: boolean;
   /** Whether it can return what it calls, without coming back to its function in between. */
   tailCalls: boolean;
+  /** Whether it is a `throw`. */
+  throws: boolean;
 };
 
 type Open = {
@@ -20,6 +25,8 @@ type Open = {
   start: number;
   /** Of a parenthesis: whether it belongs to a statement such as `if`, not to a call or a function. */
   control: boolean;
+  /** The word before a brace, if it is one. */
+  word?: string;
   body?: FunctionCode;
   /** Of an arrow function's expression: the conditions in it whose `:` is yet to come. */
   conditions: number;
@@ -34,6 +41,50 @@ const OPERATORS = new Set([
 /** What has parentheses before a block that isn't a function's body. `await` is that of `for await`. */
 const CONTROLS = new Set(["await", "catch", "for", "if", "switch", "while", "with"]);
 const HEAD = /(?:[\p{ID_Continue}$]+: )?(?:for await|if|for|while|do|switch|try|else|catch|finally)\b/uy;
+
+/** Bun prints any other character than ASCII in a name as an escape. */
+const NAME = /(?:[\p{ID_Continue}$\u200C\u200D]|\\u\{[\da-fA-F]+\})+/uy;
+const DECLARATION = /(?<![\p{ID_Continue}$.#\\])(var|let|const|using|function\*?|class) +(?=[\p{ID_Start}$_[{\\])/gu;
+/** What can come before a declaration on its line. */
+const BEFORE_DECLARATION = /^(?:export (?:default )?)?(?:async |await )?$/;
+
+/** The name at the start of some code. */
+function nameAt(code: string, index = 0) {
+  NAME.lastIndex = index;
+  return NAME.exec(code)?.[0]
+    .replace(/\\u\{(.*?)\}/g, (_, digits: string) => String.fromCodePoint(parseInt(digits, 16)));
+}
+
+/** Where the first of some characters is that no bracket encloses, or the end if there is none. */
+function indexOutside(code: string, characters: string, index = 0) {
+  for (let depth = 0; index < code.length; index++) {
+    const character = code[index];
+    if (depth === 0 && characters.includes(character)) return index;
+    if ("([{".includes(character)) depth++;
+    else if (")]}".includes(character) && --depth < 0) return index;
+  }
+  return code.length;
+}
+
+/** The names that a declaration's target binds, which is a name or a pattern. */
+function boundNames(target: string): string[] {
+  target = target.trim().replace(/^\.\.\./, "").trimStart();
+  if (target[0] !== "{" && target[0] !== "[") {
+    const name = nameAt(target);
+    return name === undefined ? [] : [name];
+  }
+  const names: string[] = [];
+  for (let start = 1; start < target.length;) {
+    const end = indexOutside(target, ",", start);
+    const part = target.slice(start, end);
+    // `{ key: target }`, but not the default in `{ name = x ? y : z }`.
+    const colon = target[0] === "{" ? indexOutside(part, ":=") : part.length;
+    names.push(...boundNames(part[colon] === ":" ? part.slice(colon + 1) : part));
+    if (target[end] !== ",") break;
+    start = end + 1;
+  }
+  return names;
+}
 
 /** Whether a statement returns a call's result as it is. An arrow function's expression does so too. */
 function tailCalls(code: string) {
@@ -55,6 +106,10 @@ export class Syntax {
   readonly code: string;
   /** In the order of their bodies, so a function comes after the one around it. */
   readonly #functions: FunctionCode[] = [];
+  /** The blocks of each `try` that has a `catch`. */
+  readonly #tries: { start: number; end: number }[] = [];
+  /** The `static` blocks of classes, whose variables are their own. */
+  readonly #statics: { start: number; end: number }[] = [];
   readonly #lineStarts = [0];
 
   constructor(script: string) {
@@ -74,6 +129,51 @@ export class Syntax {
     return this.#functions.filter(({ start, end }) => start <= offset && offset < end).at(-1);
   }
 
+  /** Whether the function at a position catches what is thrown there. */
+  catches(line: number, column: number): boolean {
+    const offset = this.#offset(line, column);
+    const own = this.functionAt(line, column)?.start ?? 0;
+    return this.#tries.some(({ start, end }) => own <= start && start <= offset && offset < end);
+  }
+
+  /** What the top level declares, in order, though not what it imports. */
+  topLevel(): Declaration[] {
+    const { code } = this;
+    const found = new Map<string, Declaration["kind"]>();
+    let depth = 0;
+    let counted = 0;
+    for (const { 0: text, 1: keyword, index } of code.matchAll(DECLARATION)) {
+      for (; counted < index; counted++) {
+        if ("([{".includes(code[counted])) depth++;
+        else if (")]}".includes(code[counted])) depth--;
+      }
+      const inside = ({ start, end }: { start: number; end: number }) => start <= index && index < end;
+      if (this.#functions.some(inside)) continue;
+      const target = index + text.length;
+      if (keyword === "var") {
+        // It belongs to the module from inside any block but one.
+        if (this.#statics.some(inside)) continue;
+      } else if (depth > 0 || !BEFORE_DECLARATION.test(code.slice(code.lastIndexOf("\n", index) + 1, index))) {
+        // Something in a block, or an expression such as `x = class A {}`.
+        continue;
+      }
+      if (keyword === "class" || keyword.startsWith("function")) {
+        const name = nameAt(code, target);
+        // `export default class extends A {}` has none.
+        if (name && name !== "extends") found.set(name, keyword === "class" ? "class" : "function");
+        continue;
+      }
+      for (let start = target; start < code.length;) {
+        const end = indexOutside(code, "=,;", start);
+        for (const name of boundNames(code.slice(start, end))) found.set(name, "variable");
+        const next = code[end] === "=" ? indexOutside(code, ",;", end) : end;
+        if (code[next] !== ",") break;
+        start = next + 1;
+      }
+    }
+    return [...found].map(([name, kind]) => ({ name, kind }));
+  }
+
   /** The statement at a position, or only the head of one with a block. Both count from 0. */
   statement(line: number, column: number): Statement {
     const lineStart = this.#offset(line, 0);
@@ -91,7 +191,7 @@ export class Syntax {
     }
     // Bun puts a space after an operator, but none after the name of a property.
     const has = (word: string) => new RegExp(`(?<![\\p{ID_Continue}$#]|(?<!\\.\\.)\\.)${word}(?![\\p{ID_Continue}$:(])`, "u").test(code);
-    return { awaits: has("await"), yields: has("yield"), tailCalls: tailCalls(code) };
+    return { awaits: has("await"), yields: has("yield"), tailCalls: tailCalls(code), throws: /^throw\b/.test(code) };
   }
 
   /** Where a statement ends, or the head of one: after its parentheses. */
@@ -231,7 +331,7 @@ export class Syntax {
       }
       if (character === "{") {
         const body = last === "=>" || last === ")" && !closed?.control ? startBody() : undefined;
-        open.push({ text: "{", start: index, control: false, body, conditions: 0 });
+        open.push({ text: "{", start: index, control: false, word: last, body, conditions: 0 });
         keep(1, false);
         continue;
       }
@@ -245,6 +345,9 @@ export class Syntax {
           continue;
         }
         if (opened?.body) opened.body.end = index + 1;
+        const block = { start: opened?.start ?? 0, end: index + 1 };
+        if (opened?.word === "static") this.#statics.push(block);
+        else if (opened?.word === "try" && /^\s*catch\b/.test(script.slice(index + 1, index + 100))) this.#tries.push(block);
         if (character === ")") closed = opened;
         // Bun starts a new line after a block, but not to divide an object.
         keep(1, character !== "}" || script[index + 1] !== "\n");

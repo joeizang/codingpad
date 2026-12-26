@@ -148,7 +148,7 @@ export class SourceMap {
   readonly #original: Mapped[];
 
   /** `contents` is what Bun was given, with the first pause in it. */
-  constructor(mappings: string, contents: string) {
+  constructor(mappings: string, private readonly contents: string) {
     // A script that this one imports has no such pause.
     const pauseOffset = firstPauseOffset(contents);
     const hasPause = pauseOffset !== null && contents.startsWith(FIRST_PAUSE, pauseOffset);
@@ -189,6 +189,11 @@ export class SourceMap {
     } catch {
       return null;
     }
+  }
+
+  /** Whether the script has a name, which Bun would otherwise have made up. */
+  mentions(name: string) {
+    return this.contents.includes(name);
   }
 
   /** The editor position of generated code. */

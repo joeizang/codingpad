@@ -121,6 +121,11 @@ describe("the source map", () => {
     expect(map.toGenerated(line)).toEqual({ line: generated, column: 0 });
   });
 
+  test("knows the names that the script has", () => {
+    expect(["items", "Item", "extra"].map((name) => map.mentions(name))).toEqual([true, true, true]);
+    expect(["item", "_init", "ext"].map((name) => map.mentions(name))).toEqual([false, false, false]);
+  });
+
   test("has nowhere for a breakpoint after the last statement", () => {
     expect(map.toGenerated(11)).toBeNull();
   });

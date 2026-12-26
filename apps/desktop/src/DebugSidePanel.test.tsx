@@ -602,6 +602,7 @@ function exceptionPanel(props: Partial<Parameters<typeof DebugSidePanel>[0]> = {
 
 test.each<[DebugLanguage, string[]]>([
   ["csharp", ["Uncaught exceptions", "All exceptions"]],
+  ["typescript", ["Uncaught exceptions", "All exceptions"]],
   ["rust", ["Panics"]],
 ])("offers the exceptions %s can pause on, off at first", (language, labels) => {
   render(exceptionPanel({ language }));
@@ -611,16 +612,19 @@ test.each<[DebugLanguage, string[]]>([
   for (const box of boxes) expect(box).not.toBeChecked();
 });
 
-test("reports the exceptions chosen, and shows that All covers the uncaught ones", () => {
+test.each<[DebugLanguage, ExceptionFilter]>([
+  ["csharp", "user-unhandled"],
+  ["typescript", "uncaught"],
+])("reports the %s exceptions chosen, and shows that All covers the uncaught ones", (language, filter) => {
   const onExceptionBreaks = vi.fn();
   const panel = (exceptionBreaks: ExceptionFilter[]) =>
-    exceptionPanel({ language: "csharp", exceptionBreaks, onExceptionBreaks });
-  const view = render(panel(["user-unhandled"]));
+    exceptionPanel({ language, exceptionBreaks, onExceptionBreaks });
+  const view = render(panel([filter]));
   const uncaught = () => screen.getByRole("checkbox", { name: "Uncaught exceptions" });
   const all = () => screen.getByRole("checkbox", { name: "All exceptions" });
 
   fireEvent.click(all());
-  expect(onExceptionBreaks).toHaveBeenLastCalledWith(["user-unhandled", "all"]);
+  expect(onExceptionBreaks).toHaveBeenLastCalledWith([filter, "all"]);
   view.rerender(panel(["all"]));
   expect(uncaught()).toBeChecked();
   expect(uncaught()).toBeDisabled();
@@ -657,6 +661,7 @@ test("a pause on an exception says what was thrown, until the script resumes", (
 test.each<[DebugLanguage, number]>([
   ["csharp", 2],
   ["python", 2],
+  ["typescript", 2],
   // Evaluating Rust can't have changed anything.
   ["rust", 1],
 ])("evaluates watches in the selected %s frame, and again if Evaluate may have changed them", async (language, times) => {
@@ -747,4 +752,37 @@ test("keeps the watch list on screen while the script runs, and reports changes 
   expect(invoke).not.toHaveBeenCalled();
   fireEvent.click(watch.getByRole("button", { name: "Remove watch total" }));
   expect(onWatches).toHaveBeenCalledWith([]);
+});
+
+test("shows a TypeScript script's values, with its top level folded in a function", async () => {
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "debug_scopes") {
+      return [
+        { name: "Local", expensive: false, namedVariables: 4, variablesReference: 1 },
+        { name: "Top level", expensive: true, namedVariables: 1, variablesReference: 2 },
+      ];
+    }
+    return ({
+      1: [
+        { name: "name", type: "string", value: '"a\\"b"', variablesReference: 0 },
+        { name: "nothing", type: "null", value: "null", variablesReference: 0 },
+        { name: "size", type: "accessor", value: "[Accessor]", variablesReference: 0 },
+        { name: "scores", type: "Map", value: "Map(1)", variablesReference: 3, indexedVariables: 1 },
+      ],
+      2: [{ name: "rate", type: "number", value: "0.5", variablesReference: 0 }],
+      3: [{ name: '["Ada"]', type: "number", value: "7", variablesReference: 0 }],
+    } as Record<number, unknown>)[args.reference];
+  });
+  render(pausedPanel(INITIAL_GENERATION, 10, "typescript"));
+  const variables = within(screen.getByRole("region", { name: "Variables" }));
+  expect(await variables.findByText('"a\\"b"')).toHaveClass("value-string");
+  expect(variables.getByText("None")).toHaveClass("value-null");
+  expect(variables.getByText("[Accessor]")).toBeInTheDocument();
+  expect(variables.queryByText("0.5")).toBeNull();
+
+  const row = (text: string) => within(variables.getByText(text).closest("div,span,li,tr")!.parentElement!);
+  for (const [folded, value] of [["Map(1)", "7"], ["Top level", "0.5"]]) {
+    await act(async () => { fireEvent.click(row(folded).getByRole("button", { name: "Expand" })); });
+    expect(await variables.findByText(value)).toBeInTheDocument();
+  }
 });

@@ -24,6 +24,7 @@ pub mod text;
 pub mod toolchains;
 mod ts7;
 mod typescript;
+mod typescript_debug_eval;
 pub mod updates;
 #[cfg(windows)]
 mod windows_job;
@@ -1969,6 +1970,7 @@ impl Supervisor {
                                 if session.is_evaluating() {
                                     break match language {
                                         Language::Python => python_debug_eval::ENDED_WHILE_EVALUATING,
+                                        Language::Typescript => typescript_debug_eval::ENDED_WHILE_EVALUATING,
                                         _ => csharp_debug_eval::ENDED_WHILE_EVALUATING,
                                     };
                                 }
@@ -2157,7 +2159,7 @@ impl Supervisor {
 
     /// Choose which exceptions pause an active debug session, by the names its
     /// adapter gives them: `user-unhandled` and `all` for C#, `rust_panic` for
-    /// Rust. Like line breakpoints, they are queued while starting.
+    /// Rust, `uncaught` and `all` for TypeScript. Like line breakpoints, they are queued while starting.
     pub async fn debug_set_exception_breakpoints(
         &self,
         script_id: &str,
@@ -2180,7 +2182,6 @@ impl Supervisor {
         let (session, language) = self.inspected_session(script_id).await?;
         match language {
             Language::Python => python_debug_eval::scopes(&session, generation, frame_id).await,
-            Language::Typescript => Err(typescript::INSPECTION_UNAVAILABLE.into()),
             _ => session.scopes(generation, frame_id).await,
         }
     }
@@ -2199,7 +2200,6 @@ impl Supervisor {
             Language::Python => {
                 python_debug_eval::variables(&session, generation, reference, start, count).await
             }
-            Language::Typescript => Err(typescript::INSPECTION_UNAVAILABLE.into()),
             _ => session.variables(generation, reference, start, count).await,
         }
     }
@@ -2225,15 +2225,18 @@ impl Supervisor {
             Language::Rust => {
                 rust::debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
             }
-            Language::Typescript => Err(typescript::INSPECTION_UNAVAILABLE.into()),
+            Language::Typescript => {
+                typescript_debug_eval::evaluate(&session, generation, frame_id, expression, hover)
+                    .await
+            }
             _ => {
                 csharp_debug_eval::evaluate(&session, generation, frame_id, expression, hover).await
             }
         }
     }
 
-    /// Expand part of a dump returned by `debug_evaluate` in the same pause. Rust
-    /// gives values, which expand through `debug_variables`, and never dumps.
+    /// Expand part of a dump returned by `debug_evaluate` in the same pause. Rust and
+    /// TypeScript give values, which expand through `debug_variables`, and never dumps.
     pub async fn debug_evaluate_expand(
         &self,
         script_id: &str,
@@ -2249,8 +2252,9 @@ impl Supervisor {
                 python_debug_eval::expand(&session, generation, frame_id, handle, cursor, limit)
                     .await
             }
-            Language::Rust => Ok(csharp_debug_eval::error("That result cannot be expanded.")),
-            Language::Typescript => Err(typescript::INSPECTION_UNAVAILABLE.into()),
+            Language::Rust | Language::Typescript => {
+                Ok(csharp_debug_eval::error("That result cannot be expanded."))
+            }
             _ => {
                 csharp_debug_eval::expand(&session, generation, frame_id, handle, cursor, limit)
                     .await

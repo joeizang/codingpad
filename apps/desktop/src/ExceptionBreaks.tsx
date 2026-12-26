@@ -18,7 +18,18 @@ const CHOICES: Record<DebugLanguage, { filter: ExceptionFilter; label: string; t
   ],
   rust: [{ filter: "rust_panic", label: "Panics", title: "Pause where the script panics, even if the panic is caught" }],
   python: [],
-  typescript: [],
+  typescript: [
+    {
+      filter: "uncaught",
+      label: "Uncaught exceptions",
+      title: "Pause where an exception is thrown if the script doesn't catch it. In an async function that can be at the await that lets it go. To pause where it was thrown, choose All exceptions.",
+    },
+    {
+      filter: "all",
+      label: "All exceptions",
+      title: "Pause where any exception is thrown, even if it is caught",
+    },
+  ],
 };
 
 export function breaksOnExceptions(language: DebugLanguage): boolean {
@@ -43,7 +54,7 @@ export function ExceptionToggles({ language, selected, onChange }: Props) {
   return (
     <div className="exception-toggles" role="group" aria-label="Break on">
       {CHOICES[language].map(({ filter, label, title }) => {
-        const covered = all && filter === "user-unhandled";
+        const covered = all && filter !== "all";
         return (
           <label key={filter} title={title}>
             <input

@@ -4,9 +4,10 @@ use codingpad_kernel_core::{
     canonical_script_path,
     databases::{Connection, ConnectionStore, DatabaseKind, TlsMode},
     secrets::{SecretStore, Vault},
-    DebugEvent, DebugStackFrame, KernelEvent, Language, RunResult, Supervisor,
+    DebugBreakpoint, DebugEvent, DebugExceptionInfo, DebugStackFrame, KernelEvent, Language,
+    RunResult, Supervisor,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
@@ -48,6 +49,8 @@ struct Output {
     dumps: Vec<Value>,
     /// How often the adapter paused, including any pause that wasn't shown.
     stops: usize,
+    /// The breakpoints whose conditions failed, with why.
+    failed: Vec<(u32, String)>,
     ok: bool,
 }
 
@@ -76,6 +79,10 @@ impl Output {
         match event {
             DebugEvent::Kernel { event } => self.add(&event),
             DebugEvent::Dap { event, .. } if event == "stopped" => self.stops += 1,
+            DebugEvent::BreakpointError {
+                breakpoint,
+                message,
+            } => self.failed.push((breakpoint.line, message)),
             _ => {}
         }
     }
@@ -88,11 +95,13 @@ impl Output {
 #[derive(Debug)]
 struct Pause {
     thread_id: i64,
+    generation: u64,
     line: Option<u32>,
     source: Option<String>,
     reason: String,
     frames: Vec<DebugStackFrame>,
     all_frames: Vec<DebugStackFrame>,
+    exception: Option<DebugExceptionInfo>,
 }
 
 impl Pause {
@@ -122,26 +131,49 @@ impl Session {
         path: Option<&Path>,
         breakpoints: &[u32],
     ) -> Self {
+        let breakpoints: Vec<_> = breakpoints.iter().copied().map(Into::into).collect();
+        Self::start_with(supervisor, id, source, path, &breakpoints, &[])
+    }
+
+    /// `start` with conditions, and the exceptions to pause on.
+    fn start_with(
+        supervisor: &Arc<Supervisor>,
+        id: &'static str,
+        source: &str,
+        path: Option<&Path>,
+        breakpoints: &[DebugBreakpoint],
+        exceptions: &[&str],
+    ) -> Self {
         let (tx, events) = mpsc::unbounded_channel();
         let run = tokio::spawn({
             let supervisor = Arc::clone(supervisor);
             let source = source.to_owned();
             let path = path.map(|path| path.to_string_lossy().into_owned());
             let breakpoints = breakpoints.to_vec();
+            let exceptions: Vec<_> = exceptions.iter().map(ToString::to_string).collect();
             async move {
-                let result = supervisor
-                    .debug_language_at_with_data(
-                        id,
-                        &source,
-                        Language::Typescript,
-                        path.as_deref(),
-                        &breakpoints,
-                        None,
-                        move |event| {
-                            let _ = tx.send(event);
-                        },
-                    )
-                    .await;
+                let result = async {
+                    let reservation = supervisor
+                        .reserve_debug_session_with_breakpoints(
+                            id,
+                            Language::Typescript,
+                            &breakpoints,
+                            &exceptions,
+                        )
+                        .await?;
+                    supervisor
+                        .debug_reserved_language_at_with_data(
+                            reservation,
+                            &source,
+                            path.as_deref(),
+                            None,
+                            move |event| {
+                                let _ = tx.send(event);
+                            },
+                        )
+                        .await
+                }
+                .await;
                 // A run that ends early otherwise only shows as a closed channel.
                 println!("debug run {id} ended: {result:?}");
                 result
@@ -163,21 +195,23 @@ impl Session {
                 match event {
                     DebugEvent::Paused {
                         thread_id,
-                        generation: _,
+                        generation,
                         line,
                         source,
                         reason,
                         frames,
                         all_frames,
-                        exception: _,
+                        exception,
                     } => {
                         return Some(Pause {
                             thread_id,
+                            generation,
                             line,
                             source,
                             reason,
                             frames,
                             all_frames,
+                            exception,
                         })
                     }
                     event => self.output.note(event),
@@ -272,6 +306,82 @@ impl Session {
             .expect("setting breakpoints failed");
     }
 
+    async fn set_exceptions(&self, filters: &[&str]) {
+        let filters: Vec<_> = filters.iter().map(ToString::to_string).collect();
+        self.supervisor
+            .debug_set_exception_breakpoints(self.id, &filters)
+            .await
+            .expect("setting exception breakpoints failed");
+    }
+
+    async fn scopes(&self, pause: &Pause, frame: usize) -> Vec<Value> {
+        self.supervisor
+            .debug_scopes(self.id, pause.generation, pause.frames[frame].id)
+            .await
+            .expect("reading scopes failed")
+    }
+
+    async fn page(&self, pause: &Pause, of: &Value, start: u32, count: u32) -> Vec<Value> {
+        let reference = of["variablesReference"].as_i64().unwrap();
+        self.supervisor
+            .debug_variables(self.id, pause.generation, reference, start, count)
+            .await
+            .unwrap_or_else(|error| panic!("reading {of} failed: {error}"))
+    }
+
+    /// The first rows of a scope or a variable, as `name = value`.
+    async fn rows(&self, pause: &Pause, of: &Value) -> Vec<String> {
+        texts(&self.page(pause, of, 0, 100).await)
+    }
+
+    /// The scopes of a frame, each with its variables.
+    async fn variables(&self, pause: &Pause, frame: usize) -> Vec<(String, Vec<String>)> {
+        let mut found = Vec::new();
+        for scope in self.scopes(pause, frame).await {
+            let name = scope["name"].as_str().unwrap().to_owned();
+            found.push((name, self.rows(pause, &scope).await));
+        }
+        found
+    }
+
+    async fn ask(&self, pause: &Pause, frame: usize, expression: &str, hover: bool) -> Value {
+        timeout(
+            WAIT,
+            self.supervisor.debug_evaluate(
+                self.id,
+                pause.generation,
+                pause.frames[frame].id,
+                expression,
+                hover,
+            ),
+        )
+        .await
+        .expect("an evaluation never answered")
+        .unwrap_or_else(|error| panic!("evaluating {expression} failed: {error}"))
+    }
+
+    async fn evaluate(&self, pause: &Pause, expression: &str) -> Value {
+        self.ask(pause, 0, expression, false).await
+    }
+
+    async fn hover(&self, pause: &Pause, name: &str) -> Value {
+        self.ask(pause, 0, name, true).await
+    }
+
+    /// Evaluate something that has a value, and give its text.
+    async fn value(&self, pause: &Pause, expression: &str) -> String {
+        let result = self.evaluate(pause, expression).await;
+        assert_eq!(result["kind"], "value", "{expression}: {result}");
+        result["value"].as_str().unwrap().to_owned()
+    }
+
+    /// Evaluate something that fails, and give the message.
+    async fn failure(&self, pause: &Pause, expression: &str) -> String {
+        let result = self.evaluate(pause, expression).await;
+        assert_eq!(result["kind"], "error", "{expression}: {result}");
+        result["message"].as_str().unwrap().to_owned()
+    }
+
     /// The run must end by itself, without another pause.
     async fn finish(mut self) -> Output {
         if let Some(pause) = self.pause_or_end().await {
@@ -291,6 +401,23 @@ impl Session {
         let output = self.finish().await;
         assert!(output.ok, "stderr: {}", output.stderr);
         output
+    }
+}
+
+fn texts(rows: &[Value]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let text = |key: &str| row[key].as_str().unwrap().to_owned();
+            format!("{} = {}", text("name"), text("value"))
+        })
+        .collect()
+}
+
+fn when(line: u32, condition: &str) -> DebugBreakpoint {
+    DebugBreakpoint {
+        line,
+        condition: Some(condition.into()),
+        revision: Some(u64::from(line)),
     }
 }
 
@@ -1842,4 +1969,1313 @@ async fn typescript_debug_reports_a_missing_bun_like_run() {
     let session = Session::start(&supervisor, "missing", "1", None, &[]);
     assert_eq!(session.run.await.unwrap().unwrap_err(), run);
     assert!(run.starts_with("Bun was not found."), "{run}");
+}
+
+#[tokio::test]
+async fn typescript_debug_shows_local_closure_and_top_level_variables() {
+    if skip_without_bun("typescript_debug_shows_local_closure_and_top_level_variables") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"import { sep } from "node:path";
+enum Color { Red, Green = "g" }
+const o = 1;
+const Object = 2;
+const globalThis = "mine";
+let count: number = 3;
+var old = true;
+const { a, "b-c": bc, [String("k")]: k = a ? 4 : 5, ...rest } = { a: 1, "b-c": 2, z: 9 } as any;
+const [first, , third = (() => 7)(), ...[fourth]] = [1, 2, undefined, 8] as any[];
+const text = `
+const fake = 1;
+`; // const comment = 1;
+for (var index = 0; index < 1; index++) { var inBlock = index; let hidden = 1; }
+const Alias = class Inner {};
+class Point {
+  #secret = 7;
+  static origin = 0;
+  constructor(public x: number) {}
+  move(by: number) {
+    const moved = this.x + by;
+    return moved + this.#secret;
+  }
+}
+function outer(captured: number) {
+  const kept = [captured];
+  return function inner(argument: string) {
+    const count = "shadow";
+    for (const item of kept) {
+      const doubled = item * 2;
+      console.log(argument, count, doubled, captured, sep);
+    }
+  };
+}
+new Point(1).move(2);
+outer(5)("arg");
+async function later(input: number) {
+  await Bun.sleep(1);
+  const output = input + 1;
+  return output;
+}
+await later(1);
+const last = Symbol("late");
+console.log(o, Object, globalThis, count, old, bc, k, rest, first, third, fourth, text, Alias, Color, last);
+"#;
+    let lines = [
+        line_of(source, "const { a"),
+        line_of(source, "return moved"),
+        line_of(source, "console.log(argument"),
+        line_of(source, "return output"),
+        line_of(source, "console.log(o,"),
+    ];
+    let mut session = Session::start(&supervisor, "variables", source, None, &lines);
+    let scope = |name: &str, rows: &[&str]| {
+        let rows: Vec<_> = rows.iter().map(ToString::to_string).collect();
+        (name.to_owned(), rows)
+    };
+
+    // What has no value yet is left out.
+    let pause = session.pause_at(lines[0]).await;
+    let top = session.variables(&pause, 0).await;
+    assert_eq!(
+        top,
+        [scope(
+            "Top level",
+            &[
+                "Color = Object",
+                "o = 1",
+                "Object = 2",
+                r#"globalThis = "mine""#,
+                "count = 3",
+                "old = true",
+                "inBlock = undefined",
+                "index = undefined",
+                "Point = class Point",
+                "outer = ƒ outer(captured)",
+                "later = ƒ async later(input)",
+            ]
+        )]
+    );
+    session.resume().await;
+
+    let pause = session.pause_at(lines[1]).await;
+    let scopes = session.variables(&pause, 0).await;
+    assert_eq!(
+        scopes[0],
+        scope("Local", &["this = Point", "moved = 3", "by = 2"])
+    );
+    assert_eq!(scopes[1].0, "Top level", "{scopes:?}");
+    let listed = session.scopes(&pause, 0).await;
+    assert_eq!(
+        (&listed[0]["expensive"], &listed[1]["expensive"]),
+        (&json!(false), &json!(true))
+    );
+    let this = &session.page(&pause, &listed[0], 0, 1).await[0];
+    assert_eq!(session.rows(&pause, this).await, ["#secret = 7", "x = 1"]);
+    // The caller's frame has its own variables.
+    assert_eq!(session.variables(&pause, 1).await[0].0, "Top level");
+    session.resume().await;
+
+    let pause = session.pause_at(lines[2]).await;
+    let scopes = session.variables(&pause, 0).await;
+    assert_eq!(
+        scopes[..2],
+        [
+            scope(
+                "Local",
+                &[
+                    "doubled = 10",
+                    "item = 5",
+                    r#"count = "shadow""#,
+                    r#"argument = "arg""#
+                ]
+            ),
+            scope(
+                "Closure",
+                &[
+                    "inner = ƒ inner(argument)",
+                    "kept = Array(1)",
+                    "captured = 5"
+                ]
+            ),
+        ]
+    );
+    // The top level's `count` can't be seen from here.
+    assert!(!scopes[2].1.iter().any(|row| row.starts_with("count")));
+    session.resume().await;
+
+    let pause = session.pause_at(lines[3]).await;
+    let scopes = session.variables(&pause, 0).await;
+    assert_eq!(scopes[0], scope("Local", &["output = 2", "input = 1"]));
+    session.resume().await;
+
+    let pause = session.pause_at(lines[4]).await;
+    let scopes = session.variables(&pause, 0).await;
+    let names: Vec<_> = scopes[0]
+        .1
+        .iter()
+        .map(|row| row.split(" = ").next().unwrap())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    let mut expected = [
+        "Color",
+        "o",
+        "Object",
+        "globalThis",
+        "count",
+        "old",
+        "a",
+        "bc",
+        "k",
+        "rest",
+        "first",
+        "third",
+        "fourth",
+        "text",
+        "index",
+        "inBlock",
+        "Alias",
+        "Point",
+        "outer",
+        "later",
+        "last",
+    ];
+    expected.sort_unstable();
+    assert_eq!(sorted, expected, "{scopes:?}");
+    for row in [
+        "k = 4",
+        "rest = Object",
+        "third = 7",
+        "fourth = 8",
+        r#"text = "\nconst fake = 1;\n""#,
+        "Alias = class Inner",
+        "Point = class Point",
+        "last = Symbol(late)",
+    ] {
+        assert!(
+            scopes[0].1.iter().any(|other| other == row),
+            "{row}: {scopes:?}"
+        );
+    }
+    session.resume().await;
+    session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+/// The expressions are as Bun has them, whatever it does to the script's own.
+#[tokio::test]
+async fn typescript_debug_expands_values_in_pages_without_running_code() {
+    if skip_without_bun("typescript_debug_expands_values_in_pages_without_running_code") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"let ran = 0;
+class Shape { #id = 4; name = "box"; get area() { ran++; return 1; } }
+class Odd {
+  get [Symbol.toStringTag]() { ran++; return "x"; }
+  get size() { ran++; return 1; }
+  toString() { ran++; return "x"; }
+}
+class Bag extends Map<string, number> { label = "mine"; }
+const trap = () => { ran++; return undefined as any; };
+const sparse: number[] = [];
+sparse[5] = 1; sparse[250] = 2;
+const matched = "ab".match(/(?<letter>b)/)!;
+const everything = {
+  nothing: null, missing: undefined, yes: true, minus: -0, big: 12n, symbol: Symbol("s"),
+  date: new Date(5), never: new Date(NaN), pattern: /a"b/g, bytes: new Uint8Array([7, 8]),
+  error: new TypeError("bad", { cause: new RangeError("why") }), odd: new Odd(),
+  shape: new Shape(), arrow: (x: number) => x + 1, "a-b": 1, "<div>": 2, [Symbol("key")]: 3,
+  get accessor() { ran++; return 1; },
+  promise: Promise.resolve(6),
+  proxy: new Proxy({ inside: 1 }, { get: trap, ownKeys: trap, getOwnPropertyDescriptor: trap, getPrototypeOf: trap }),
+  entries: new Map([["k", 1]]).entries(),
+};
+const long = Array.from({ length: 1234 }, (_, index) => index * 2);
+const wide = Object.fromEntries(long.map((n) => [`p${n}`, n]));
+const map = new Map<unknown, unknown>([["k", 1], [2, "two"], [{ deep: 1 }, [3]]]);
+const set = new Set(long);
+const bag = new Bag([["a", 1]]);
+const huge = "x".repeat(50_000);
+console.log(ran, everything, sparse, matched, wide, map, set, bag, huge);
+"#;
+    let line = line_of(source, "console.log(ran");
+    let mut session = Session::start(&supervisor, "values", source, None, &[line]);
+    let pause = session.pause_at(line).await;
+    let scopes = session.scopes(&pause, 0).await;
+    let rows = session.page(&pause, &scopes[0], 0, 100).await;
+    let named = |name: &str| {
+        rows.iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .clone()
+    };
+
+    let everything = session.page(&pause, &named("everything"), 0, 100).await;
+    assert_eq!(
+        texts(&everything),
+        [
+            "nothing = null",
+            "missing = undefined",
+            "yes = true",
+            "minus = -0",
+            "big = 12n",
+            "symbol = Symbol(s)",
+            "date = 1970-01-01T00:00:00.005Z",
+            "never = Invalid Date",
+            "pattern = /a\"b/g",
+            "bytes = Uint8Array(2)",
+            "error = TypeError: bad",
+            "odd = Odd",
+            "shape = Shape",
+            "arrow = ƒ (x) => x + 1",
+            "\"a-b\" = 1",
+            "\"<div>\" = 2",
+            "accessor = [Accessor]",
+            "promise = Promise",
+            "proxy = Proxy",
+            "entries = Iterator",
+            "[Symbol(key)] = 3",
+        ]
+    );
+    let inside = |name: &str| everything.iter().find(|row| row["name"] == name).unwrap();
+    assert_eq!(
+        session.rows(&pause, inside("shape")).await,
+        ["#id = 4", "name = \"box\""]
+    );
+    assert_eq!(
+        session.rows(&pause, inside("promise")).await,
+        ["[[status]] = \"fulfilled\"", "[[result]] = 6"]
+    );
+    assert_eq!(
+        session.rows(&pause, inside("proxy")).await,
+        ["[[target]] = Object", "[[handler]] = Object"]
+    );
+    assert_eq!(
+        session.rows(&pause, inside("bytes")).await,
+        ["[0] = 7", "[1] = 8"]
+    );
+    let error = session.rows(&pause, inside("error")).await;
+    assert_eq!(error[..2], ["message = \"bad\"", "cause = RangeError: why"]);
+    assert!(
+        error[2].starts_with("stack = \"TypeError: bad"),
+        "{error:?}"
+    );
+    assert_eq!(error.len(), 3, "{error:?}");
+
+    // Pages have what their positions say, also where an array has holes.
+    let long = named("long");
+    assert_eq!(long["value"], "Array(1234)");
+    assert_eq!(long["indexedVariables"], 1234);
+    assert_eq!(
+        texts(&session.page(&pause, &long, 1200, 100).await)[33],
+        "[1233] = 2466"
+    );
+    assert_eq!(session.page(&pause, &long, 100, 7).await.len(), 7);
+    let sparse = named("sparse");
+    assert_eq!(
+        texts(&session.page(&pause, &sparse, 0, 100).await),
+        ["[5] = 1"]
+    );
+    assert_eq!(
+        texts(&session.page(&pause, &sparse, 100, 100).await),
+        [""; 0]
+    );
+    assert_eq!(
+        texts(&session.page(&pause, &sparse, 200, 51).await),
+        ["[250] = 2"]
+    );
+    let matched = named("matched");
+    assert_eq!(matched["namedVariables"], 3);
+    assert_eq!(
+        session.rows(&pause, &matched).await,
+        [
+            "[0] = \"b\"",
+            "[1] = \"b\"",
+            "index = 1",
+            "input = \"ab\"",
+            "groups = Object"
+        ]
+    );
+    let wide = named("wide");
+    assert_eq!(
+        texts(&session.page(&pause, &wide, 1200, 100).await)[33],
+        "p2466 = 2466"
+    );
+    assert_eq!(
+        texts(&session.page(&pause, &wide, 50, 2).await),
+        ["p100 = 100", "p102 = 102"]
+    );
+
+    let map = session.page(&pause, &named("map"), 0, 100).await;
+    assert_eq!(
+        texts(&map),
+        [
+            "[\"k\"] = 1",
+            "[2] = \"two\"",
+            "entry 2 = Object => Array(1)"
+        ]
+    );
+    let entry = session.page(&pause, &map[2], 0, 100).await;
+    assert_eq!(texts(&entry), ["key = Object", "value = Array(1)"]);
+    assert_eq!(session.rows(&pause, &entry[0]).await, ["deep = 1"]);
+    let set = named("set");
+    assert_eq!(set["indexedVariables"], 1234);
+    assert_eq!(
+        texts(&session.page(&pause, &set, 1230, 100).await),
+        [
+            "[1230] = 2460",
+            "[1231] = 2462",
+            "[1232] = 2464",
+            "[1233] = 2466"
+        ]
+    );
+    assert_eq!(
+        session.rows(&pause, &named("bag")).await,
+        ["[\"a\"] = 1", "label = \"mine\""]
+    );
+    let huge = named("huge");
+    assert_eq!(huge["length"], 50_000);
+    assert_eq!(huge["value"].as_str().unwrap().len(), 10_002);
+
+    // Reading all of this ran neither a getter nor a proxy's trap.
+    assert_eq!(session.value(&pause, "ran").await, "0");
+
+    // Nothing of a pause can be read after it.
+    session.resume().await;
+    let late = supervisor
+        .debug_variables("values", pause.generation, 1, 0, 100)
+        .await;
+    assert!(late.is_err(), "{late:?}");
+    session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_evaluates_and_hovers_in_a_frame() {
+    if skip_without_bun("typescript_debug_evaluates_and_hovers_in_a_frame") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"let calls = 0;
+const settings = { get level() { calls++; return 5; }, tags: ["a", "b"] };
+class Box {
+  size = 3;
+  grow(by: number) {
+    const next = this.size + by;
+    return next;
+  }
+}
+function fail() {
+  calls++;
+  throw new RangeError("no good");
+}
+function stopAt(n: number) {
+  return n * 2;
+}
+const box = new Box();
+box.grow(1);
+box.grow(2);
+console.log("calls", calls, settings, typeof fail, typeof stopAt);
+"#;
+    let inner = line_of(source, "return next");
+    let breakpoints = [inner.into(), line_of(source, "return n * 2").into()];
+    let mut session = Session::start_with(
+        &supervisor,
+        "evaluate",
+        source,
+        None,
+        &breakpoints,
+        &["all"],
+    );
+    let pause = session.pause_at(inner).await;
+
+    // Hover only looks names up.
+    let hovered = session.hover(&pause, "next").await;
+    assert_eq!(
+        (&hovered["kind"], &hovered["value"]),
+        (&json!("value"), &json!("4"))
+    );
+    assert_eq!(hovered["type"], "number");
+    let this = session.hover(&pause, "this").await;
+    assert_eq!(session.rows(&pause, &this).await, ["size = 3"]);
+    let hovered = session.hover(&pause, "settings").await;
+    assert_eq!(
+        session.rows(&pause, &hovered).await,
+        ["level = [Accessor]", "tags = Array(2)"]
+    );
+    for nothing in [
+        "nope",
+        "settings.level",
+        "fail()",
+        "calls++",
+        "console",
+        "arguments",
+    ] {
+        assert_eq!(
+            session.hover(&pause, nothing).await,
+            Value::Null,
+            "{nothing}"
+        );
+    }
+    assert_eq!(session.value(&pause, "calls").await, "0");
+
+    for (expression, value) in [
+        ("next + by", "5"),
+        ("this.size", "3"),
+        ("arguments[0]", "1"),
+        ("settings.level", "5"),
+        ("(next as number)! + 1;", "5"),
+        ("<any>next satisfies number // why not", "4"),
+        ("{ next, by }", "Object"),
+        ("[next, by]", "Array(2)"),
+        ("((x: number): string => `${x}!`)(next)", "\"4!\""),
+        ("undefined", "undefined"),
+        ("null", "null"),
+        ("by = 40, next", "4"),
+        ("by", "40"),
+        ("typeof nowhere", "\"undefined\""),
+        // A breakpoint in what is called doesn't count.
+        ("stopAt(4)", "8"),
+    ] {
+        assert_eq!(
+            session.value(&pause, expression).await,
+            value,
+            "{expression}"
+        );
+    }
+    let list = session.evaluate(&pause, "settings.tags").await;
+    assert_eq!(
+        (&list["type"], &list["indexedVariables"]),
+        (&json!("Array"), &json!(2))
+    );
+    assert_eq!(
+        session.rows(&pause, &list).await,
+        ["[0] = \"a\"", "[1] = \"b\""]
+    );
+    // Hover sees what an evaluation changed.
+    assert_eq!(session.hover(&pause, "by").await["value"], "40");
+
+    for (expression, message) in [
+        ("nope", "ReferenceError: nope is not defined"),
+        ("fail()", "RangeError: no good"),
+        ("(() => { throw 5 })()", "Thrown value: 5"),
+        (
+            "next = 1",
+            "TypeError: Attempted to assign to readonly property.",
+        ),
+        ("", "Type an expression to evaluate."),
+    ] {
+        assert_eq!(
+            session.failure(&pause, expression).await,
+            message,
+            "{expression}"
+        );
+    }
+    for expression in [
+        "let x = 1",
+        "a b",
+        "await fail()",
+        "1 +",
+        "}) + (() => {",
+        "return 1",
+    ] {
+        let message = session.failure(&pause, expression).await;
+        assert!(
+            message.starts_with("SyntaxError: "),
+            "{expression}: {message}"
+        );
+    }
+    // The script never handles this promise, and doesn't fail for it.
+    assert_eq!(
+        session.value(&pause, "(async () => fail())()").await,
+        "Promise"
+    );
+    assert_eq!(
+        session.value(&pause, "dump({ from: next })").await,
+        "undefined"
+    );
+
+    // The caller's frame has other variables.
+    let outer = session.ask(&pause, 1, "typeof next", false).await;
+    assert_eq!(outer["value"], "\"undefined\"");
+    let outer = session.ask(&pause, 1, "box", true).await;
+    assert_eq!(session.rows(&pause, &outer).await, ["size = 3"]);
+
+    // The pause is still there.
+    let pause = session
+        .step_over_to(&pause, line_of(source, "box.grow(2)"))
+        .await;
+    session.resume().await;
+    let pause_again = session.pause_at(inner).await;
+    let late = supervisor
+        .debug_evaluate("evaluate", pause.generation, pause.frames[0].id, "1", false)
+        .await;
+    assert!(late.is_err(), "{late:?}");
+    assert_eq!(session.value(&pause_again, "next").await, "5");
+    session.resume().await;
+    let output = session.finish_ok().await;
+    assert_eq!(output.dumps.len(), 1, "{:?}", output.dumps);
+    assert!(output.stdout.starts_with("calls 3 "), "{}", output.stdout);
+    supervisor.shutdown().await;
+}
+
+const LOOP: &str = r#"type Item = { n: number };
+let total = 0;
+for (let i = 0; i < 100; i++) {
+  const item: Item = { n: i };
+  total += item.n;
+}
+console.log("total", total);
+"#;
+
+#[tokio::test]
+async fn typescript_debug_conditional_breakpoints_pause_only_when_true() {
+    if skip_without_bun("typescript_debug_conditional_breakpoints_pause_only_when_true") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let breakpoints = [when(5, "(item as Item).n === 50 // half"), when(7, "false")];
+    let mut session = Session::start_with(
+        &supervisor,
+        "conditions",
+        LOOP,
+        None,
+        &breakpoints,
+        &["all"],
+    );
+    let pause = session.pause_at(5).await;
+    assert_eq!(pause.reason, "breakpoint");
+    assert_eq!(session.value(&pause, "i").await, "50");
+
+    // Changed while paused, together with one that has no condition.
+    let revised = DebugBreakpoint {
+        revision: Some(9),
+        ..when(5, "i >= 60")
+    };
+    supervisor
+        .debug_set_breakpoints("conditions", &[revised, 4.into()])
+        .await
+        .unwrap();
+    for (line, i) in [(4, "51"), (4, "52")] {
+        session.resume().await;
+        let pause = session.pause_at(line).await;
+        assert_eq!(session.value(&pause, "i").await, i);
+    }
+    let revised = DebugBreakpoint {
+        revision: Some(9),
+        ..when(5, "i >= 60")
+    };
+    supervisor
+        .debug_set_breakpoints("conditions", &[revised])
+        .await
+        .unwrap();
+    for i in ["60", "61"] {
+        session.resume().await;
+        let pause = session.pause_at(5).await;
+        assert_eq!(session.value(&pause, "i").await, i);
+    }
+    session.set_breakpoints(&[]).await;
+    session.resume().await;
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "total 4950\n");
+    assert_eq!(output.failed, []);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_reports_a_broken_condition_once_and_keeps_running() {
+    if skip_without_bun("typescript_debug_reports_a_broken_condition_once_and_keeps_running") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    for exceptions in [&[][..], &["all"]] {
+        for (condition, message) in [
+            ("missing > 1", "ReferenceError: missing is not defined"),
+            ("i ==", "SyntaxError: "),
+            ("const x = 1", "SyntaxError: "),
+            ("await item", "SyntaxError: "),
+            ("}) + (() => {", "SyntaxError: "),
+            ("(() => { throw 'text' })()", "Thrown value: 'text'"),
+            ("i = 3, item = 1", "TypeError: "),
+        ] {
+            let breakpoint = when(5, condition);
+            let session = Session::start_with(
+                &supervisor,
+                "broken",
+                LOOP,
+                None,
+                std::slice::from_ref(&breakpoint),
+                exceptions,
+            );
+            // Setting `i` first would never end if it was tried more than once.
+            let output = session.finish_ok().await;
+            assert_eq!(output.stops, 0, "{condition}");
+            let [(5, text)] = &output.failed[..] else {
+                panic!("{condition}: {:?}", output.failed);
+            };
+            assert!(text.starts_with(message), "{condition}: {text}");
+            assert!(
+                output
+                    .stderr
+                    .starts_with("Disabled the breakpoint on line 5"),
+                "{}",
+                output.stderr
+            );
+        }
+    }
+
+    // It holds until it fails, and the others stay as they are.
+    let breakpoints = [when(5, "i < 1 || nothing.at.all"), when(7, "total > 0")];
+    let mut session = Session::start_with(&supervisor, "broken", LOOP, None, &breakpoints, &[]);
+    session.pause_at(5).await;
+    session.resume().await;
+    let pause = session.pause_at(7).await;
+    let [(5, _)] = &session.output.failed[..] else {
+        panic!("{:?}", session.output.failed);
+    };
+    assert_eq!(session.value(&pause, "total").await, "4950");
+    session.resume().await;
+    session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_steps_pause_at_lines_whose_conditions_are_false() {
+    if skip_without_bun("typescript_debug_steps_pause_at_lines_whose_conditions_are_false") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"async function quick(n: number) {
+  const doubled = n * 2;
+  return doubled;
+}
+function direct(n: number) {
+  return Math.max(n, 1);
+}
+const first = await quick(1);
+const second = direct(2);
+const third = await quick(3);
+console.log(first, second, third);
+"#;
+    let breakpoints = [
+        2.into(),
+        when(3, "n === 3"),
+        when(6, "false"),
+        when(9, "false"),
+        when(10, "false"),
+        when(11, "first === 0"),
+    ];
+    let mut session = Session::start_with(&supervisor, "steps", source, None, &breakpoints, &[]);
+    let pause = session.pause_at(2).await;
+    let pause = session.step_over_to(&pause, 3).await;
+    assert_eq!(pause.reason, "step");
+    let pause = session.step_over_to(&pause, 9).await;
+    assert_eq!(pause.reason, "step");
+    let pause = session.step_into_to(&pause, 6).await;
+    let pause = session.step_over_to(&pause, 10).await;
+    // A step stops at a breakpoint on its way, if the condition holds.
+    session.set_breakpoints(&[]).await;
+    supervisor
+        .debug_set_breakpoints("steps", &[when(2, "n === 1"), when(3, "n === 3")])
+        .await
+        .unwrap();
+    let pause = session.step_over_to(&pause, 3).await;
+    assert_eq!(pause.reason, "breakpoint");
+    let pause = session.step_over_to(&pause, 11).await;
+    session.step_over(&pause).await;
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "2 2 6\n");
+    assert_eq!(output.failed, []);
+    supervisor.shutdown().await;
+}
+
+const THROWING: &str = r#"class Refused extends Error {}
+function parse(text: string): number {
+  const value = Number(text);
+  if (Number.isNaN(value)) {
+    throw new Refused(`not a number: ${text}`, { cause: new TypeError("inner") });
+  }
+  return value;
+}
+let caught = 0;
+for (const text of ["1", "x"]) {
+  try {
+    caught += parse(text);
+  } catch {
+    caught += 10;
+  }
+}
+console.log("caught", caught);
+parse("last");
+"#;
+
+#[tokio::test]
+async fn typescript_debug_pauses_on_exceptions_where_they_are_thrown() {
+    if skip_without_bun("typescript_debug_pauses_on_exceptions_where_they_are_thrown") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let line = line_of(THROWING, "throw new");
+    let start = |filters: &[&str]| {
+        Session::start_with(&supervisor, "exceptions", THROWING, None, &[], filters)
+    };
+    let output = start(&[]).finish().await;
+    assert!(!output.ok);
+    assert_eq!(output.stops, 0);
+
+    let thrown = |text: &str| {
+        Some(DebugExceptionInfo {
+            id: "Refused".into(),
+            description: format!("not a number: {text}"),
+            details: Some("TypeError: inner".into()),
+        })
+    };
+    let mut session = start(&["uncaught"]);
+    let pause = session.pause_at(line).await;
+    assert_eq!(pause.reason, "exception");
+    assert_eq!(pause.exception, thrown("last"));
+    assert_eq!(
+        pause.stack(),
+        [
+            ("parse", line),
+            ("<top-level>", line_of(THROWING, "parse(\"last"))
+        ]
+    );
+    // The values are those of the moment it was thrown.
+    assert_eq!(session.value(&pause, "text").await, "\"last\"");
+    assert_eq!(session.value(&pause, "caught").await, "11");
+    session.resume().await;
+    let output = session.finish().await;
+    assert!(!output.ok);
+    assert!(output.stdout.contains("caught 11"));
+
+    let mut session = start(&["all"]);
+    let pause = session.pause_at(line).await;
+    assert_eq!(pause.exception, thrown("x"));
+    // A failing evaluation is no exception of the script's.
+    assert!(session
+        .failure(&pause, "parse('evaluated')")
+        .await
+        .starts_with("Refused: not a number: evaluated"));
+    let pause = session
+        .step_over_to(&pause, line_of(THROWING, "caught += 10"))
+        .await;
+    assert_eq!((pause.reason.as_str(), &pause.exception), ("step", &None));
+    // Another choice counts from the next exception.
+    session.set_exceptions(&[]).await;
+    session.set_exceptions(&["uncaught"]).await;
+    session.resume().await;
+    let pause = session.pause_at(line).await;
+    assert_eq!(pause.exception, thrown("last"));
+    session.set_exceptions(&[]).await;
+    session.resume().await;
+    assert!(!session.finish().await.ok);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_pauses_on_exceptions_from_other_code_and_async_functions() {
+    if skip_without_bun("typescript_debug_pauses_on_exceptions_from_other_code_and_async_functions")
+    {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let folder = tempfile::tempdir().unwrap();
+    save(
+        folder.path(),
+        "helper.ts",
+        r#"export function tolerant() { try { null!.x; } catch { return 1; } }
+export function strict(): never { throw new RangeError("from helper"); }
+export function calls(back: () => void) { back(); }
+"#,
+    );
+    let source = r#"import { tolerant, strict, calls } from "./helper.ts";
+async function inner() {
+  await Bun.sleep(1);
+  throw new Error("async");
+}
+async function outer() {
+  const value = await inner();
+  return value;
+}
+tolerant();
+try { JSON.parse("{"); } catch {}
+try { strict(); } catch {}
+try { calls(() => { throw 7; }); } catch {}
+try { await outer(); } catch {}
+try { await Promise.reject(new Error("rejected")); } catch {}
+const nothing: any = null;
+try { nothing.name; } catch {}
+[1].forEach(() => { nothing(); });
+"#;
+    let path = save(folder.path(), "main.ts", source);
+    let line = |text: &str| line_of(source, text);
+    let mut session = Session::start_with(&supervisor, "other", source, Some(&path), &[], &["all"]);
+    for (text, id, description) in [
+        (
+            "JSON.parse",
+            "SyntaxError",
+            "JSON Parse error: Expected '}'",
+        ),
+        ("strict()", "RangeError", "from helper"),
+        ("throw 7", "Thrown value", "7"),
+        ("throw new Error(\"async", "Error", "async"),
+        ("await Promise.reject", "Error", "rejected"),
+        ("nothing.name", "TypeError", "null is not an object"),
+        ("nothing()", "TypeError", "nothing is not a function"),
+    ] {
+        let pause = session.pause().await;
+        let exception = pause
+            .exception
+            .as_ref()
+            .unwrap_or_else(|| panic!("{pause:?}"));
+        assert_eq!(pause.frames[0].line, Some(line(text)), "{text}");
+        assert_eq!(exception.id, id, "{text}");
+        assert!(
+            exception.description.starts_with(description),
+            "{exception:?}"
+        );
+        session.resume().await;
+    }
+    assert!(!session.finish().await.ok);
+
+    // Nothing catches the last one, and only that.
+    let mut session = Session::start_with(
+        &supervisor,
+        "other",
+        source,
+        Some(&path),
+        &[],
+        &["uncaught"],
+    );
+    let mut seen = Vec::new();
+    while let Some(pause) = session.pause_or_end().await {
+        seen.push((
+            pause.frames[0].line.unwrap(),
+            pause.exception.unwrap().description,
+        ));
+        session.resume().await;
+    }
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, line("nothing()"));
+
+    // An error that no `await` has a `catch` for shows where the script lets go of it.
+    let source = r#"async function fail(ms: number) {
+  await Bun.sleep(ms);
+  throw new Error("nobody");
+}
+async function middle() {
+  await fail(1);
+}
+console.log("before");
+await middle();
+"#;
+    for (filter, line) in [("uncaught", "await middle()"), ("all", "throw new")] {
+        let mut session = Session::start_with(&supervisor, "awaited", source, None, &[], &[filter]);
+        let mut seen = Vec::new();
+        while let Some(pause) = session.pause_or_end().await {
+            seen.push(pause.frames[0].line.unwrap());
+            session.resume().await;
+        }
+        assert_eq!(seen, [line_of(source, line)], "{filter}");
+    }
+    // Before the function has waited, its callers are still on the stack.
+    let source = source.replace("  await Bun.sleep(ms);\n", "");
+    let mut session =
+        Session::start_with(&supervisor, "awaited", &source, None, &[], &["uncaught"]);
+    session.pause_at(line_of(&source, "throw new")).await;
+    session.resume().await;
+    assert!(!session.finish().await.ok);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_results_expand_after_breaking_on_exceptions() {
+    if skip_without_bun("typescript_debug_results_expand_after_breaking_on_exceptions") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"import { dump } from "codingpad";
+function* rows() {
+  for (let i = 0; i < 300; i++) {
+    try { if (i >= 100) throw new Error("later"); } catch {}
+    yield { i };
+  }
+}
+dump(rows());
+"#;
+    let session = Session::start_with(
+        &supervisor,
+        "retained",
+        source,
+        None,
+        &[when(5, "i > 100 && missing")],
+        &["all"],
+    );
+    let output = session.finish_ok().await;
+    assert_eq!(output.stops, 0);
+    let handle = output.dumps[0]["handle"].as_str().unwrap();
+    let page = timeout(
+        WAIT,
+        supervisor.expand("retained", handle, Some("100"), None),
+    )
+    .await
+    .expect("Expanding a result paused")
+    .unwrap()
+    .node;
+    assert_eq!(page["rows"].as_array().unwrap().len(), 100);
+    assert_eq!(page["rows"][99][0]["v"], 199);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_steps_from_an_exception() {
+    if skip_without_bun("typescript_debug_steps_from_an_exception") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"async function load(text: string) {
+  await Bun.sleep(1);
+  return JSON.parse(text);
+}
+function guarded(text: string) {
+  try {
+    JSON.parse(text);
+  } catch (error) {
+    return "bad";
+  }
+  return "good";
+}
+const one = guarded("{");
+let two = "";
+try {
+  two = await load("{");
+} catch {
+  two = "failed";
+}
+console.log(one, two);
+"#;
+    let line = |text: &str| line_of(source, text);
+    for step_out in [false, true] {
+        let mut session = Session::start_with(&supervisor, "from", source, None, &[], &["all"]);
+        let pause = session.pause().await;
+        assert_eq!(pause.stack()[0], ("guarded", line("    JSON.parse")));
+        assert_eq!(pause.exception.as_ref().unwrap().id, "SyntaxError");
+        if step_out {
+            session.step_out(&pause).await;
+        } else {
+            session.step_over(&pause).await;
+        }
+        let pause = session.pause_at(line("return \"bad\"")).await;
+        let pause = session.step_over_to(&pause, line("let two")).await;
+        let pause = session.step_over_to(&pause, line("two = await")).await;
+        // Stepping over what throws shows the exception.
+        session.step_over(&pause).await;
+        let pause = session.pause().await;
+        assert_eq!(pause.reason, "exception");
+        assert_eq!(pause.stack()[0], ("load", line("return JSON.parse")));
+        let pause = session.step_over_to(&pause, line("two = await")).await;
+        assert_eq!(pause.reason, "step");
+        session.step_over_to(&pause, line("two = \"failed\"")).await;
+        session.resume().await;
+        let output = session.finish_ok().await;
+        assert_eq!(output.stdout, "bad failed\n");
+    }
+
+    // An ordinary step out of an async function doesn't show what nobody asked for.
+    let mut session = Session::start_with(
+        &supervisor,
+        "from",
+        source,
+        None,
+        &[line("return JSON.parse").into()],
+        &["uncaught"],
+    );
+    let pause = session.pause_at(line("return JSON.parse")).await;
+    let pause = session.step_over_to(&pause, line("two = await")).await;
+    assert_eq!(pause.reason, "step");
+    session.step_over_to(&pause, line("two = \"failed\"")).await;
+    session.resume().await;
+    session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_evaluations_that_never_answer_can_be_stopped() {
+    if skip_without_bun("typescript_debug_evaluations_that_never_answer_can_be_stopped") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let mut session = Session::start(&supervisor, "endless", LOOP, None, &[5]);
+    let pause = session.pause_at(5).await;
+    let evaluation = tokio::spawn({
+        let supervisor = Arc::clone(&supervisor);
+        let (generation, frame) = (pause.generation, pause.frames[0].id);
+        async move {
+            supervisor
+                .debug_evaluate(
+                    "endless",
+                    generation,
+                    frame,
+                    "(() => { for (;;); })()",
+                    false,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    supervisor.stop("endless").await;
+    let result = timeout(WAIT, session.run).await.unwrap().unwrap();
+    assert!(result.is_err() || result.is_ok_and(|result| result.stopped));
+    let answer = timeout(WAIT, evaluation).await.unwrap().unwrap();
+    assert!(
+        answer.is_err() || answer.is_ok_and(|answer| answer["kind"] == "error"),
+        "stopping gave a value"
+    );
+
+    // Ending the process ends the run.
+    let mut session = Session::start(&supervisor, "endless", LOOP, None, &[5]);
+    let pause = session.pause_at(5).await;
+    let answer = timeout(
+        WAIT,
+        supervisor.debug_evaluate(
+            "endless",
+            pause.generation,
+            pause.frames[0].id,
+            "process.exit(3)",
+            false,
+        ),
+    )
+    .await
+    .expect("the evaluation never answered");
+    assert!(answer.is_err() || answer.is_ok_and(|answer| answer["kind"] == "error"));
+    let result = timeout(WAIT, session.run).await.unwrap().unwrap();
+    assert!(!result.is_ok_and(|result| result.ok));
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_exceptions_can_be_chosen_while_running() {
+    if skip_without_bun("typescript_debug_exceptions_can_be_chosen_while_running") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"console.log("started");
+for (;;) {
+  await Bun.sleep(5);
+  try { throw new Error("again"); } catch {}
+}
+"#;
+    let mut session = Session::start(&supervisor, "chosen", source, None, &[]);
+    session
+        .wait_for_output(|output| output.stdout.contains("started"))
+        .await;
+    session.set_exceptions(&["uncaught"]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    session.set_exceptions(&["all"]).await;
+    let pause = session.pause_at(4).await;
+    assert_eq!(pause.exception.unwrap().description, "again");
+    session.resume().await;
+    session.pause_at(4).await;
+    supervisor.stop("chosen").await;
+    let _ = timeout(WAIT, session.run).await.unwrap();
+    supervisor.shutdown().await;
+}
+
+/// Evaluate and Watch must not handle a rejection for the script.
+#[tokio::test]
+async fn typescript_debug_evaluating_a_promise_leaves_its_rejection_to_the_script() {
+    if skip_without_bun("typescript_debug_evaluating_a_promise_leaves_its_rejection_to_the_script")
+    {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"const p = Promise.reject(new Error("boom"));
+const kept = { p, all: [p] };
+const yes = () => true;
+await Bun.sleep(20);
+console.log("after", kept, yes);
+"#;
+    for expression in [
+        None,
+        Some("p"),
+        Some("(p as Promise<never>)!"),
+        Some("kept.p"),
+        Some("kept.all[Number(false)]"),
+        Some("yes() && p"),
+        Some("yes() ? p : null"),
+        Some("(yes(), p)"),
+    ] {
+        let mut session = Session::start(&supervisor, "rejected", source, None, &[4]);
+        let pause = session.pause_at(4).await;
+        if let Some(expression) = expression {
+            assert_eq!(session.value(&pause, expression).await, "Promise");
+        }
+        session.resume().await;
+        let output = session.finish().await;
+        assert!(!output.ok, "{expression:?}");
+        assert!(output.stderr.contains("boom"), "{expression:?}");
+        assert_eq!(output.stdout, "", "{expression:?}");
+    }
+
+    // One that the evaluation makes is nobody else's to handle.
+    let source = source.replace("Promise.reject(new Error(\"boom\"))", "Promise.resolve()");
+    let mut session = Session::start(&supervisor, "rejected", &source, None, &[4]);
+    let pause = session.pause_at(4).await;
+    for expression in [
+        "Promise.reject(1)",
+        "new Promise((_, reject) => reject(2))",
+        "p.then(() => { throw 3; })",
+        "null ?? (async () => { throw 4; })()",
+    ] {
+        assert_eq!(session.value(&pause, expression).await, "Promise");
+    }
+    session.resume().await;
+    let output = session.finish_ok().await;
+    assert!(output.stdout.starts_with("after"), "{}", output.stdout);
+    supervisor.shutdown().await;
+}
+
+/// Each exception pauses, even if the script throws the same value again. Only what
+/// passes one on doesn't pause for it once more.
+#[tokio::test]
+async fn typescript_debug_pauses_on_every_exception_with_the_same_value() {
+    if skip_without_bun("typescript_debug_pauses_on_every_exception_with_the_same_value") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"const shared = new Error("shared");
+for (let i = 0; i < 3; i++) {
+  try { await Promise.reject("same"); } catch {}
+  try { await Promise.reject(42); } catch {}
+  try { await Promise.reject(shared); } catch {}
+}
+async function rejects() {
+  await Promise.reject(shared);
+}
+async function passes() {
+  try { await rejects(); } finally { await 1; }
+}
+for (let i = 0; i < 2; i++) {
+  try { await passes(); } catch {}
+}
+for (let i = 0; i < 2; i++) {
+  await passes().catch(() => {});
+}
+async function recursive(depth: number) {
+  await Bun.sleep(1);
+  if (depth === 0) throw shared;
+  await recursive(depth - 1);
+}
+for (let i = 0; i < 2; i++) {
+  try { await recursive(14); } catch {}
+}
+function* generator() {
+  yield 1;
+  throw shared;
+}
+for (let i = 0; i < 2; i++) {
+  try { for (const _ of generator()) {} } catch {}
+}
+for (let i = 0; i < 2; i++) {
+  try { await new Promise(() => { throw shared; }); } catch {}
+}
+Error.prepareStackTrace = () => { console.log("ran the script's code"); };
+try { await rejects(); } catch {}
+console.log("done", Error.stackTraceLimit);
+"#;
+    let line = |text: &str| line_of(source, text);
+    let mut expected = Vec::new();
+    for _ in 0..3 {
+        expected.extend([
+            line("reject(\"same\")"),
+            line("reject(42)"),
+            line("reject(shared); }"),
+        ]);
+    }
+    let rejects = line("  await Promise.reject(shared);");
+    expected.extend([rejects; 4]);
+    expected.extend([line("if (depth === 0)"); 2]);
+    expected.extend([line("  throw shared;"); 2]);
+    expected.extend([line("new Promise(() =>"); 2]);
+    expected.push(rejects);
+
+    let mut session = Session::start_with(&supervisor, "same", source, None, &[], &["all"]);
+    let mut seen = Vec::new();
+    while let Some(pause) = session.pause_or_end().await {
+        assert_eq!(pause.reason, "exception");
+        seen.push(pause.frames[0].line.unwrap());
+        session.resume().await;
+    }
+    assert_eq!(seen, expected);
+    assert_eq!(session.finish_ok().await.stdout, "done 10\n");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn typescript_debug_hides_what_bun_adds_for_decorators_in_a_function() {
+    if skip_without_bun("typescript_debug_hides_what_bun_adds_for_decorators_in_a_function") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"function dec(..._: any[]): any {}
+function f() {
+  const _init$9 = "mine", $1 = 1, a$2 = 2;
+  @dec
+  class A {
+    @dec method() {}
+    @dec accessor size = 1;
+    @dec static #hidden = 2;
+  }
+  const after = 1;
+  const inner = () => {
+    console.log(after, A, _init$9, $1, a$2);
+  };
+  inner();
+}
+f();
+"#;
+    let lines = [line_of(source, "inner();"), line_of(source, "console.log")];
+    let mut session = Session::start(&supervisor, "decorators", source, None, &lines);
+    for (line, scope) in lines.into_iter().zip(["Local", "Closure"]) {
+        let pause = session.pause_at(line).await;
+        let scopes = session.variables(&pause, 0).await;
+        assert_eq!(scopes[0].0, scope);
+        let mut names: Vec<_> = scopes[0]
+            .1
+            .iter()
+            .map(|row| row.split(" = ").next().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["$1", "A", "_init$9", "a$2", "after", "inner"]);
+        assert_eq!(session.hover(&pause, "_init$9").await["value"], "\"mine\"");
+        session.resume().await;
+    }
+    session.finish_ok().await;
+    supervisor.shutdown().await;
+}
+
+/// The bridge puts these in code of its own.
+#[tokio::test]
+async fn typescript_debug_conditions_can_have_any_text() {
+    if skip_without_bun("typescript_debug_conditions_can_have_any_text") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let odd = "</script> \u{2028}\u{2029} \\ \" ' ` ${1} */ //";
+    let failing = format!("missing({})", json!(odd));
+    let invalid = format!("{} +", json!(odd));
+    let breakpoints = [when(4, &failing), when(5, &invalid)];
+    let mut session = Session::start_with(&supervisor, "odd", LOOP, None, &breakpoints, &[]);
+    assert!(session.pause_or_end().await.is_none());
+    let output = session.finish_ok().await;
+    assert_eq!(output.stdout, "total 4950\n");
+    assert_eq!(output.failed.len(), 2, "{:?}", output.failed);
+    assert_eq!(output.failed[0].0, 4);
+    assert!(output.failed[0].1.starts_with("ReferenceError: "));
+    assert_eq!(output.failed[1].0, 5);
+    assert!(output.failed[1].1.starts_with("SyntaxError: "));
+    supervisor.shutdown().await;
 }

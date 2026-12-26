@@ -3,6 +3,7 @@ import { type FormEvent, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Glasses, X } from "lucide-react";
 import { EvaluationResult, type DebugEvaluation } from "./DebugEvaluation";
+import type { DebugLanguage } from "./debugExpression";
 import type { VariableInspection } from "./DebugVariables";
 
 export type WatchExpression = { id: number; expression: string };
@@ -113,6 +114,7 @@ function WatchEditor({
 function WatchItem({
   expression,
   inspection,
+  language,
   evaluated,
   editing,
   onEditing,
@@ -121,6 +123,7 @@ function WatchItem({
 }: {
   expression: string;
   inspection?: VariableInspection;
+  language: DebugLanguage;
   evaluated?: Evaluated;
   editing: boolean;
   onEditing: (editing: boolean) => void;
@@ -177,7 +180,12 @@ function WatchItem({
       {!inspection ? (
         <p className="debug-empty">Available while paused.</p>
       ) : evaluated ? (
-        <EvaluationResult key={evaluated.pass} inspection={inspection} result={evaluated.result} />
+        <EvaluationResult
+          key={evaluated.pass}
+          inspection={inspection}
+          language={language}
+          result={evaluated.result}
+        />
       ) : (
         <p className="debug-empty">Evaluating…</p>
       )}
@@ -190,11 +198,13 @@ export function DebugWatch({
   watches,
   onChange,
   inspection,
+  language = "csharp",
   evaluations,
 }: {
   watches: WatchExpression[];
   onChange: (watches: WatchExpression[]) => void;
   inspection?: VariableInspection;
+  language?: DebugLanguage;
   /** Counts what Evaluate has run, as any of it may have changed a watched value. */
   evaluations: number;
 }) {
@@ -257,6 +267,7 @@ export function DebugWatch({
                 key={watch.id}
                 expression={watch.expression}
                 inspection={inspection}
+                language={language}
                 evaluated={evaluated(watch)}
                 editing={watch.id === editingId}
                 onEditing={(editing) => setEditingId(editing ? watch.id : undefined)}

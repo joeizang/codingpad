@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
-import type { InspectableLanguage } from "./debugExpression";
+import type { DebugLanguage } from "./debugExpression";
 import { variableTree, type DapVariable, type VariableInspection } from "./DebugVariables";
 import { DumpTree, type Expand } from "./DumpTree";
 import type { DumpNode } from "./protocol";
@@ -8,7 +8,7 @@ import { languageLabel } from "./scriptLanguages";
 
 /** The host's answer to `debug_evaluate` and `debug_evaluate_expand`. */
 export type DebugEvaluation =
-  /** A hovered local or a Rust Evaluate result, read by the debug adapter; expands through DAP variables. */
+  /** A hovered local or a Rust or TypeScript Evaluate result, read by the debug adapter; expands through DAP variables. */
   | (Omit<DapVariable, "name" | "variablesReference"> & {
       kind: "value";
       variablesReference?: number;
@@ -20,15 +20,23 @@ export type DebugEvaluation =
 
 type ValueEvaluation = Extract<DebugEvaluation, { kind: "value" }>;
 
-const COLLECTION = new RegExp(
-  [
-    /^System\.Collections\.Generic\.List<|\]$/,
-    /^(Vec|VecDeque|BinaryHeap|HashMap|HashSet|BTreeMap|BTreeSet)</,
-    /^(list|tuple|set|frozenset|deque|dict)$/,
-  ].map((pattern) => pattern.source).join("|"),
-);
+/** The types whose items show at once. Another language's names can be those of a script's own types. */
+const COLLECTIONS: Record<DebugLanguage, RegExp> = {
+  csharp: /^System\.Collections\.Generic\.List<|\]$/,
+  rust: /^(Vec|VecDeque|BinaryHeap|HashMap|HashSet|BTreeMap|BTreeSet)<|\]$/,
+  python: /^(list|tuple|set|frozenset|deque|dict)$/,
+  typescript: /^(Array|(Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|BigInt64|BigUint64|Float16|Float32|Float64)Array|Buffer|Map|Set)$/,
+};
 
-function Value({ inspection, result }: { inspection: VariableInspection; result: ValueEvaluation }) {
+function Value({
+  inspection,
+  language,
+  result,
+}: {
+  inspection: VariableInspection;
+  language: DebugLanguage;
+  result: ValueEvaluation;
+}) {
   const { scriptId, generation, frameId } = inspection;
   const [tree, setTree] = useState<{ node: DumpNode; expand: Expand }>();
   const [error, setError] = useState<string>();
@@ -45,7 +53,7 @@ function Value({ inspection, result }: { inspection: VariableInspection; result:
     });
     // Show a list's items at once. Objects wait for a click: reading the
     // members of a C# object runs property getters.
-    const shown = node.kind === "lazy" && COLLECTION.test(type)
+    const shown = node.kind === "lazy" && COLLECTIONS[language].test(type)
       ? source.expand(node.handle, null)
       : Promise.resolve(node);
     void shown.then(
@@ -57,7 +65,7 @@ function Value({ inspection, result }: { inspection: VariableInspection; result:
       },
     );
     return () => controller.abort();
-  }, [scriptId, generation, frameId, result]);
+  }, [scriptId, generation, frameId, language, result]);
 
   return (
     <>
@@ -73,9 +81,11 @@ function Value({ inspection, result }: { inspection: VariableInspection; result:
 
 export function EvaluationResult({
   inspection,
+  language,
   result,
 }: {
   inspection: VariableInspection;
+  language: DebugLanguage;
   result: DebugEvaluation;
 }) {
   const expand: Expand = async (handle, cursor) => {
@@ -91,7 +101,7 @@ export function EvaluationResult({
 
   switch (result.kind) {
     case "value":
-      return <Value inspection={inspection} result={result} />;
+      return <Value inspection={inspection} language={language} result={result} />;
     case "dump":
       return (
         <div className="dump debug-variables-tree">
@@ -113,7 +123,7 @@ export function EvaluateBox({
   onEvaluated,
 }: {
   inspection?: VariableInspection;
-  language?: InspectableLanguage;
+  language?: DebugLanguage;
   /** Called once any evaluation has run, which may have changed the script's state. */
   onFinished?: () => void;
   /** Called as well if the pause and frame it was asked in are still shown. */
@@ -171,7 +181,12 @@ export function EvaluateBox({
         ) : pending ? (
           <p className="debug-empty" role="status">Evaluating…</p>
         ) : current?.result ? (
-          <EvaluationResult key={current.serial} inspection={inspection} result={current.result} />
+          <EvaluationResult
+            key={current.serial}
+            inspection={inspection}
+            language={language}
+            result={current.result}
+          />
         ) : entry ? (
           <p className="debug-empty">
             The last result was for an earlier pause or frame. Press Enter to evaluate again.

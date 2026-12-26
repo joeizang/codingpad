@@ -3,6 +3,7 @@
 // never used for another run. Its results can be expanded until it is closed.
 import { once } from "node:events";
 import { createConnection } from "node:net";
+import { debugHelper } from "./debugHelper.ts";
 import { missingHandle, type PageRequest } from "./dump.ts";
 import { encodeMessage, exitedEarly } from "./message.ts";
 import { run, type KernelPort, type Script } from "./run.ts";
@@ -15,7 +16,7 @@ type Reply = { ok: boolean } | { id: number } | { disposed: true } | { method: s
 // A process that the script forks inherits these, and would wait for a debugger.
 process.execArgv = process.execArgv.filter((argument) => !argument.startsWith("--inspect"));
 
-const { port, token } = JSON.parse(await Bun.stdin.text()) as { port: number; token: string };
+const { port, token, helper } = JSON.parse(await Bun.stdin.text()) as { port: number; token: string; helper: string };
 const socket = createConnection({ host: "127.0.0.1", port });
 await once(socket, "connect");
 socket.setNoDelay(true);
@@ -37,6 +38,8 @@ function send(message: object) {
 function notify(method: string, params: object) {
   if (runId !== undefined) send({ method, params: { runId, ...params } });
 }
+
+Object.defineProperty(globalThis, helper, { value: debugHelper((failure) => notify("breakpoint_error", failure)) });
 
 function finish(ok: boolean) {
   const id = runId;

@@ -109,7 +109,7 @@ export type DebugBreakpoint = {
 };
 
 /** What the debug adapters call the exceptions they can break on. */
-export type ExceptionFilter = "user-unhandled" | "all" | "rust_panic";
+export type ExceptionFilter = "user-unhandled" | "uncaught" | "all" | "rust_panic";
 
 export type DebugExceptionInfo = {
   id: string;

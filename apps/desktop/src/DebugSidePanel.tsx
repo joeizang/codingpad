@@ -6,7 +6,6 @@ import { DebugVariables, type VariableInspection } from "./DebugVariables";
 import { DebugWatch, type WatchExpression } from "./DebugWatch";
 import { ExceptionToggles, breaksOnExceptions } from "./ExceptionBreaks";
 import type { DebugExceptionInfo, DebugStackFrame, ExceptionFilter } from "./protocol";
-import { supportsInspection } from "./scriptLanguages";
 
 export type DebugSidePanelProps = {
   state: "starting" | "running" | "paused";
@@ -110,44 +109,46 @@ export function DebugSidePanel({
         </div>
       )}
       <div className="debug-panel-sections">
-        {supportsInspection(language) && (
-          <>
-            <section className="debug-section debug-variables" aria-label="Variables">
-              <div className="debug-section-header">
-                <h3 className="debug-section-title">
-                  <Braces size={13} strokeWidth={1.8} aria-hidden="true" />
-                  <span>Variables</span>
-                </h3>
-              </div>
-              <div className="debug-section-body">
-                {inspected ? (
-                  <DebugVariables
-                    key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId, reloads])}
-                    {...inspected}
-                  />
-                ) : (
-                  <p className="debug-empty">Variables not available.</p>
-                )}
-              </div>
-            </section>
-            <DebugWatch watches={watches} onChange={onWatches} inspection={inspected} evaluations={evaluations} />
-            <section className="debug-section debug-evaluate" aria-label="Evaluate">
-              <div className="debug-section-header">
-                <h3 className="debug-section-title">
-                  <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
-                  <span>Evaluate</span>
-                </h3>
-              </div>
-              <EvaluateBox
-                inspection={inspected}
-                language={language}
-                // Evaluating Rust only reads memory, so what Variables and Watch show still holds.
-                onFinished={language === "rust" ? undefined : () => setReloads((count) => count + 1)}
-                onEvaluated={language === "rust" ? undefined : () => setEvaluations((count) => count + 1)}
+        <section className="debug-section debug-variables" aria-label="Variables">
+          <div className="debug-section-header">
+            <h3 className="debug-section-title">
+              <Braces size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>Variables</span>
+            </h3>
+          </div>
+          <div className="debug-section-body">
+            {inspected ? (
+              <DebugVariables
+                key={JSON.stringify([inspected.scriptId, inspected.generation, inspected.frameId, reloads])}
+                {...inspected}
               />
-            </section>
-          </>
-        )}
+            ) : (
+              <p className="debug-empty">Variables not available.</p>
+            )}
+          </div>
+        </section>
+        <DebugWatch
+          watches={watches}
+          onChange={onWatches}
+          inspection={inspected}
+          language={language}
+          evaluations={evaluations}
+        />
+        <section className="debug-section debug-evaluate" aria-label="Evaluate">
+          <div className="debug-section-header">
+            <h3 className="debug-section-title">
+              <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>Evaluate</span>
+            </h3>
+          </div>
+          <EvaluateBox
+            inspection={inspected}
+            language={language}
+            // Evaluating Rust only reads memory, so what Variables and Watch show still holds.
+            onFinished={language === "rust" ? undefined : () => setReloads((count) => count + 1)}
+            onEvaluated={language === "rust" ? undefined : () => setEvaluations((count) => count + 1)}
+          />
+        </section>
         <section className="debug-section debug-call-stack" aria-label="Call stack">
           <div className="debug-section-header">
             <h3 className="debug-section-title">

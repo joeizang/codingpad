@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import type { InspectableLanguage } from "./debugExpression";
+import type { DebugLanguage } from "./debugExpression";
 import type { EditorBreakpoint } from "./protocol";
 import { languageLabel } from "./scriptLanguages";
 
@@ -11,7 +11,7 @@ export function BreakpointConditionEditor({
   onRemove,
 }: {
   breakpoint: EditorBreakpoint;
-  language?: InspectableLanguage;
+  language?: DebugLanguage;
   onClose: () => void;
   onSave: (condition: string) => void;
   /** Absent while the breakpoint has not been created yet. */
@@ -59,7 +59,7 @@ export function BreakpointConditionEditor({
           id="breakpoint-condition"
           autoFocus
           spellCheck={false}
-          placeholder="i == 50"
+          placeholder={language === "typescript" ? "i === 50" : "i == 50"}
           value={condition}
           aria-invalid={Boolean(breakpoint.error)}
           aria-describedby={breakpoint.error ? "breakpoint-condition-error" : undefined}

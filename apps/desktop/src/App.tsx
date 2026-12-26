@@ -91,7 +91,6 @@ import type { Sample } from "./samples";
 import {
   SCRIPT_LANGUAGES, languageLabel, scriptLanguage, scriptLanguageDetails, type ScriptLanguage,
   supportsDebugging,
-  supportsInspection,
 } from "./scriptLanguages";
 import {
   formatResultsText,
@@ -2497,7 +2496,7 @@ export default function App() {
         <BreakpointConditionEditor
           key={`${active.id}:${editingBreakpoint.line}`}
           breakpoint={editingBreakpoint}
-          language={supportsInspection(language) ? language : undefined}
+          language={debugLanguage}
           onClose={closeConditionEditor}
           onSave={(expression) => {
             const revision = ++breakpointRevision.current;

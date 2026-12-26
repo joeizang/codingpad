@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 
+import { bunToEditor, editorLines } from "./debugSource.ts";
 import { MAX_TEXT } from "./dumpString.ts";
 
 export function inspectValue(value: unknown) {
@@ -16,8 +17,10 @@ export function errorDetails(
   path: string,
   source: string,
   insertion?: { line: number; column: number; length: number; endLine: number; endColumn: number },
+  pause?: { line: number; length: number },
 ) {
-  const lines = source.split(/\r\n|[\n\r\u2028\u2029]/);
+  const lines = editorLines(source);
+  const toEditor = bunToEditor(source);
   const frames = [];
   function frame(file: string, line: number, column: number, name = "") {
     if (file.startsWith("file:")) {
@@ -26,9 +29,14 @@ export function errorDetails(
     const samePath = process.platform === "win32"
       ? resolve(file).toLowerCase() === path.toLowerCase()
       : resolve(file) === path;
+    if (samePath && pause && line === pause.line) column = Math.max(1, column - pause.length);
     if (samePath && insertion) {
       if (line === insertion.endLine && column > insertion.endColumn) column = Math.max(insertion.endColumn, column - 2);
       if (line === insertion.line && column > insertion.column) column = Math.max(insertion.column + 1, column - insertion.length);
+    }
+    if (samePath && line >= 1 && column >= 1) {
+      ({ line, column } = toEditor({ line, column: column - 1 }));
+      column++;
     }
     const script = samePath && line >= 1 && line <= lines.length;
     return { file, line, column, function: name, text: script ? lines[line - 1].slice(0, MAX_TEXT) : "", script };

@@ -2264,6 +2264,7 @@ test.each([
   ["Python", "python"],
   ["C#", "csharp"],
   ["Rust", "rust"],
+  ["TypeScript", "typescript"],
 ] as const)("%s scripts pause at breakpoints, continue with F5/button, and Run ignores breakpoints", async (name, language) => {
   let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
   let resolveDebug: ((value: { ok: boolean }) => void) | undefined;
@@ -2288,12 +2289,12 @@ test.each([
   render(<App />);
 
   // Debug is disabled with a tooltip for a language that has no debugger yet.
-  createScript("TypeScript");
+  createScript("SQL");
   const unsupportedDebug = screen.getByRole("button", { name: /^Debug/ });
   expect(unsupportedDebug).toBeDisabled();
   expect(unsupportedDebug).toHaveAttribute(
     "title",
-    "Debugging is currently available for Python, C# and Rust scripts",
+    "Debugging is currently available for Python, C#, Rust and TypeScript scripts",
   );
 
   createScript(name);
@@ -2302,10 +2303,11 @@ test.each([
   expect(debugButton).toHaveAttribute("title", "Debug script (F5)");
 
   // Toggle breakpoints on lines 2 and 4; breakpoints are kept in memory only (not persisted).
+  const stored = JSON.stringify(localStorage);
   fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 4" }));
   fireEvent.click(screen.getByRole("button", { name: "Toggle breakpoint line 2" }));
   expect(screen.getByTestId("editor-breakpoints")).toHaveTextContent("2,4");
-  expect(localStorage.length).toBe(0);
+  expect(JSON.stringify(localStorage)).toBe(stored);
 
   // Run still ignores breakpoints and invokes run_script (never debug_script).
   fireEvent.click(screen.getByRole("button", { name: /^Run/ }));
@@ -2395,6 +2397,55 @@ test.each([
   expect(screen.getByTestId("editor-paused-line")).toHaveTextContent("");
   expect(screen.getByRole("button", { name: /^Debug/ })).toBeEnabled();
   expect(within(screen.getByRole("region", { name: "Results" })).getByRole("status")).toHaveTextContent("Finished");
+});
+
+test("a paused TypeScript script steps and shows its call stack, and isn't asked for its values", async () => {
+  let debugChannel: { onmessage: (event: DebugEvent) => void } | undefined;
+  invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "debug_script") {
+      debugChannel = args?.onEvent as typeof debugChannel;
+      return await new Promise(() => {});
+    }
+    return undefined;
+  });
+
+  render(<App />);
+  createScript("TypeScript");
+  expect(screen.queryByRole("button", { name: "Exceptions" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /^Debug/ }));
+  await waitFor(() => expect(debugChannel).toBeDefined());
+  const frame = { column: 1, source: "/work/a+b/script.ts", script: true };
+  const pause = (generation: number, line: number) => act(() => debugChannel?.onmessage({
+    kind: "paused",
+    generation,
+    threadId: 1,
+    line,
+    source: frame.source,
+    reason: "step",
+    frames: [{ id: 1, name: "inner", line, ...frame }, { id: 2, name: "<top-level>", line: 9, ...frame }],
+  }));
+  pause(1, 3);
+
+  const panel = screen.getByRole("complementary", { name: "Debugger" });
+  expect(within(panel).getByRole("button", { name: /inner.*Ln 3/ })).toBeInTheDocument();
+  fireEvent.click(within(panel).getByRole("button", { name: /<top-level>/ }));
+  expect(within(panel).getByRole("button", { name: /<top-level>/ })).toHaveAttribute("aria-current", "true");
+  for (const name of ["Variables", "Watch", "Evaluate", "Exceptions"]) {
+    expect(within(panel).queryByRole("region", { name })).not.toBeInTheDocument();
+  }
+
+  let generation = 1;
+  for (const [key, shiftKey, command] of [
+    ["F10", false, "debug_step_over"],
+    ["F11", false, "debug_step_into"],
+    ["F11", true, "debug_step_out"],
+  ] as const) {
+    fireEvent.keyDown(window, { key, shiftKey });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(command, expect.objectContaining({ threadId: 1 })));
+    pause(++generation, 3 + generation);
+  }
+  const asked = invoke.mock.calls.map(([command]) => command);
+  for (const command of ["debug_scopes", "debug_variables", "debug_evaluate"]) expect(asked).not.toContain(command);
 });
 
 test("a paused Python script can be inspected like a C# one", async () => {

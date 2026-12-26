@@ -8,7 +8,7 @@ import "monaco-editor/languages/definitions/csharp/register.js";
 import "monaco-editor/languages/definitions/sql/register.js";
 import "monaco-editor/languages/definitions/typescript/register.js";
 import "monaco-editor/languages/definitions/rust/register.js";
-import { scriptLanguageDetails, supportsDebugging } from "./scriptLanguages";
+import { scriptLanguageDetails, supportsDebugging, supportsInspection } from "./scriptLanguages";
 import { createSqlCompletions } from "./sqlCompletions";
 import { editorOptionsForLanguage } from "./editorOptions";
 import type { ConnectionSchema } from "./schema";
@@ -243,9 +243,9 @@ export default function CodeEditor({
   pausedLineRef.current = pausedLine;
   const inspectedLineRef = useRef(inspectedLine);
   inspectedLineRef.current = inspectedLine;
-  const debugLanguage = supportsDebugging(language) ? language : undefined;
-  const debuggable = debugLanguage !== undefined;
-  const inspectionKey = inspection && debuggable
+  const debuggable = supportsDebugging(language);
+  const inspectable = supportsInspection(language) ? language : undefined;
+  const inspectionKey = inspection && inspectable
     ? JSON.stringify([inspection.scriptId, inspection.generation, inspection.frameId])
     : null;
   const debugLookup = useMemo(
@@ -689,7 +689,7 @@ export default function CodeEditor({
         };
         const contextMenu = editor.onContextMenu?.((event) => {
           const line = event.target.position?.lineNumber;
-          if (debuggable && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
+          if (inspectable && event.target.type === glyphTarget && line && hasBreakpoint(line)) {
             event.event.preventDefault();
             onEditBreakpointRef.current?.(line);
           }
@@ -704,6 +704,8 @@ export default function CodeEditor({
               if (position) onToggleBreakpointRef.current?.(position.lineNumber);
             },
           }),
+        ] : [];
+        if (inspectable) breakpointActions.push(
           editor.addAction({
             id: "codingpad.editBreakpointCondition",
             label: "Edit Breakpoint Condition…",
@@ -720,7 +722,7 @@ export default function CodeEditor({
             contextMenuGroupId: "debug",
             run: editBreakpoint,
           }),
-        ] : [];
+        );
         const suggest = editor.addAction({
           id: "codingpad.triggerSuggest",
           label: "Trigger Suggestions",
@@ -889,7 +891,7 @@ export default function CodeEditor({
             // While paused, a name with a value shows the value hover instead.
             const lookup = debugLookupRef.current;
             const expression = lookup && debugExpressionAt(
-              model.getValue(), model.getOffsetAt(position), debugLanguage,
+              model.getValue(), model.getOffsetAt(position), inspectable,
             );
             if (lookup && expression && !expression.member && await lookup(expression.text)) return null;
             const hovered = (docs?: string) => {
@@ -936,7 +938,7 @@ export default function CodeEditor({
       <DebugHover
         key={inspectionKey}
         editor={editorRef}
-        language={debugLanguage}
+        language={inspectable}
         inspection={inspection}
         lookup={debugLookup}
       />

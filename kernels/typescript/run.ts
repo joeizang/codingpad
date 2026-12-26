@@ -7,6 +7,10 @@ import { cache, db, dump, html, image, live, secret, setDumpSink, setRunHelpers 
 import { Dumps, type PageRequest } from "./dump.ts";
 import { errorDetails } from "./errors.ts";
 import { databaseSession, type Connection } from "./database.ts";
+import {
+  FINAL_DUMP_MODULE, FINAL_DUMP_PREFIX as prefix, FIRST_PAUSE, bunPosition, escapeRegExp, firstPauseLine,
+  withFirstPause,
+} from "./debugSource.ts";
 import { parentPort, workerData } from "node:worker_threads";
 
 type Credentials = {
@@ -20,19 +24,32 @@ export type Script = {
   runId: number;
   source: string;
   path: string | null;
+  /** For Debug, where an unsaved script is taken to be. */
+  source_path?: string;
+  /** Set for Debug. Bun takes a script that uses `require` for CommonJS, unless told otherwise. */
+  debug?: { uses_require: boolean };
   final_expression: { start: number; end: number; append: boolean } | null;
 } & Credentials;
 
 type WorkerScript = Omit<Script, keyof Credentials> & { credentials: Credentials };
 
-const port = parentPort!;
+/** What the kernel is told about the run, and what it asks of its results. */
+export type KernelPort = {
+  postMessage(message: object): void;
+  on(event: "message", listener: (message: { method: "dispose" } | {
+    id: number; method: "expand" | "export_rows"; params: PageRequest;
+  }) => void): unknown;
+};
 
-const FINAL_DUMP_MODULE = "codingpad:internal";
-
-async function run({
-  runId, source, path: scriptPath, final_expression: finalExpression,
+export async function run(port: KernelPort, {
+  runId, source, path: scriptPath, source_path: sourcePath, final_expression: finalExpression, debug,
   credentials: { connection, sql_server_driver: sqlServerDriver, secrets, secret_errors: secretErrors },
 }: WorkerScript) {
+  // Bun refuses a shebang after a byte order mark in what a plugin gives it.
+  if (source.startsWith("\uFEFF")) {
+    source = source.slice(1);
+    finalExpression &&= { ...finalExpression, start: finalExpression.start - 1, end: finalExpression.end - 1 };
+  }
   let running = true;
   const notify = (method: string, params: object) => {
     if (running) port.postMessage({ method, params });
@@ -71,14 +88,10 @@ async function run({
   });
 
   const windows = process.platform === "win32";
-  const resolvedPath = resolve(scriptPath ?? "scratch.ts");
+  const resolvedPath = resolve(scriptPath ?? sourcePath ?? "scratch.ts");
   // Bun can normalize the drive letter when resolving a file URL.
   const path = windows ? resolvedPath.replace(/^[A-Z]:/, (drive) => drive.toLowerCase()) : resolvedPath;
-  const prefix = `;(await import("${FINAL_DUMP_MODULE}")).dumpFinal((`;
-  const location = (offset: number) => {
-    const lines = source.slice(0, offset).split(/\r\n|[\n\r\u2028\u2029]/);
-    return { line: lines.length, column: lines.at(-1)!.length };
-  };
+  const location = (offset: number) => bunPosition(source, offset);
   const insertion = finalExpression && !finalExpression.append
     ? {
       ...location(finalExpression.start),
@@ -88,19 +101,25 @@ async function run({
         + (location(finalExpression.end).line === location(finalExpression.start).line ? prefix.length : 0),
     }
     : undefined;
-  const dumps = new Dumps(runId, notify, (error) => errorDetails(error, path, source, insertion));
+  const pauseLine = debug ? firstPauseLine(source) : null;
+  const pause = pauseLine === null ? undefined : { line: pauseLine, length: FIRST_PAUSE.length };
+  const dumps = new Dumps(runId, notify, (error) => errorDetails(error, path, source, insertion, pause));
   setDumpSink((value) => dumps.dump(value));
-  const contents = finalExpression
+  let contents = finalExpression
     ? withFinalDump(source, finalExpression, prefix)
     : source;
+  if (debug) {
+    contents = withFirstPause(contents);
+    // Its first pause would never be reached as CommonJS.
+    if (debug.uses_require) contents += "\nexport {};";
+  }
   const database = databaseSession(connection, sqlServerDriver);
   setRunHelpers({ db: database.db, secrets, secretErrors });
   Object.assign(globalThis, { db, secret });
 
   // Match only the editor snapshot. Bun's runtime onLoad expects a result
   // for every match, so unrelated files must fall through before the hook.
-  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = windows ? path.split(/[\\/]/).map(escape).join("[\\\\/]") : escape(path);
+  const pattern = windows ? path.split(/[\\/]/).map(escapeRegExp).join("[\\\\/]") : escapeRegExp(path);
   const filter = new RegExp(`^${pattern}$`, windows ? "i" : "");
   Bun.plugin({
     name: "CodingPad script",
@@ -133,9 +152,7 @@ async function run({
   running = false;
 
   if (dumps.canExpand) {
-    port.on("message", async (request: { method: "dispose" } | {
-      id: number; method: "expand" | "export_rows"; params: PageRequest;
-    }) => {
+    port.on("message", async (request) => {
       if (request.method === "dispose") {
         await dumps.dispose();
         port.postMessage({ disposed: true });
@@ -156,8 +173,10 @@ function withFinalDump(source: string, { start, end, append }: NonNullable<Scrip
     : source.slice(0, start) + wrapped + source.slice(end);
 }
 
-port.ref();
-// User modules can import workerData. Keep credentials in this run's closure.
-const { credentials, ...script } = workerData as WorkerScript;
-delete workerData.credentials;
-await run({ ...script, credentials });
+if (parentPort) {
+  parentPort.ref();
+  // User modules can import workerData. Keep credentials in this run's closure.
+  const { credentials, ...script } = workerData as WorkerScript;
+  delete workerData.credentials;
+  await run(parentPort, { ...script, credentials });
+}

@@ -91,6 +91,7 @@ import type { Sample } from "./samples";
 import {
   SCRIPT_LANGUAGES, languageLabel, scriptLanguage, scriptLanguageDetails, type ScriptLanguage,
   supportsDebugging,
+  supportsInspection,
 } from "./scriptLanguages";
 import {
   formatResultsText,
@@ -2042,7 +2043,7 @@ export default function App() {
               title={
                 debuggable
                   ? "Debug script (F5)"
-                  : "Debugging is currently available for Python, C# and Rust scripts"
+                  : "Debugging is currently available for Python, C#, Rust and TypeScript scripts"
               }
               onClick={() => void debugScript(active)}
             >
@@ -2496,7 +2497,7 @@ export default function App() {
         <BreakpointConditionEditor
           key={`${active.id}:${editingBreakpoint.line}`}
           breakpoint={editingBreakpoint}
-          language={debugLanguage}
+          language={supportsInspection(language) ? language : undefined}
           onClose={closeConditionEditor}
           onSave={(expression) => {
             const revision = ++breakpointRevision.current;

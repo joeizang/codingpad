@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { EvaluateBox } from "./DebugEvaluation";
-import type { DebugLanguage } from "./debugExpression";
+import type { InspectableLanguage } from "./debugExpression";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -74,7 +74,7 @@ test("shows a list value with its items", async () => {
   expect(screen.getByText("43")).toBeInTheDocument();
 });
 
-test.each<[DebugLanguage, string]>([
+test.each<[InspectableLanguage, string]>([
   ["csharp", "C# expression"],
   ["python", "Python expression"],
 ])("asks for an expression in the script's language: %s", (language, placeholder) => {

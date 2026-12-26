@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import type { DebugLanguage } from "./debugExpression";
+import type { InspectableLanguage } from "./debugExpression";
 import type { EditorBreakpoint } from "./protocol";
 import { languageLabel } from "./scriptLanguages";
 
@@ -11,7 +11,7 @@ export function BreakpointConditionEditor({
   onRemove,
 }: {
   breakpoint: EditorBreakpoint;
-  language?: DebugLanguage;
+  language?: InspectableLanguage;
   onClose: () => void;
   onSave: (condition: string) => void;
   /** Absent while the breakpoint has not been created yet. */

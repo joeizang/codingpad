@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type * as monaco from "monaco-editor/editor/editor.api.js";
-import type { DebugLanguage } from "./debugExpression";
+import type { InspectableLanguage } from "./debugExpression";
 import { createDebugLookup, DebugHover } from "./DebugHover";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -19,7 +19,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
-function mount(source = SOURCE, language?: DebugLanguage) {
+function mount(source = SOURCE, language?: InspectableLanguage) {
   const handlers: Record<string, (event?: unknown) => void> = {};
   const on = (name: string) => (handler: (event?: unknown) => void) => {
     handlers[name] = handler;

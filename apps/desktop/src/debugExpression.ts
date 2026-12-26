@@ -1,5 +1,8 @@
 /** A language whose scripts can be debugged. */
-export type DebugLanguage = "csharp" | "rust" | "python";
+export type DebugLanguage = InspectableLanguage | "typescript";
+
+/** A language whose values can also be read at a pause. */
+export type InspectableLanguage = "csharp" | "rust" | "python";
 
 /** The name under the pointer in a script. */
 export type HoverExpression = {
@@ -311,7 +314,7 @@ function isPythonMember(before: string, after: string): boolean {
   return false;
 }
 
-const SYNTAX: Record<Exclude<DebugLanguage, "rust">, Syntax> = {
+const SYNTAX: Record<Exclude<InspectableLanguage, "rust">, Syntax> = {
   csharp: {
     keywords: CSHARP_KEYWORDS,
     typeArguments: true,
@@ -374,7 +377,7 @@ function rustExpressionAt(source: string, offset: number, start: number, end: nu
 export function debugExpressionAt(
   source: string,
   offset: number,
-  language: DebugLanguage = "csharp",
+  language: InspectableLanguage = "csharp",
 ): HoverExpression | null {
   const identifier = language === "csharp" ? CSHARP_IDENTIFIER : IDENTIFIER;
   if (!identifier.test(source[offset] ?? "")) return null;

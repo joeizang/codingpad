@@ -940,6 +940,63 @@ dump(status);
 status.value = "Ready";
 ```
 
+### Debugging TypeScript (M12.1)
+
+Bun has no debug adapter, so CodingPad embeds one. `debugBridge.ts` speaks DAP
+on stdio to the supervisor and Bun's WebKit inspector protocol to a debug kernel,
+`debugKernel.ts`, which it starts. Both run on the same Bun as Run, so there is
+nothing to download. The [M12.0 spike](m12-typescript-debug-spike.md) has the
+measurements behind this design.
+
+- **Runtime.** Bun's inspector can't see into workers. Each debug run therefore
+  gets its own process, which runs the script on its main thread (D81). The warm
+  kernel used by Run and its `cache()` are left alone, and a debug run starts with
+  an empty cache. The kernel connects to the same authenticated channel as Run,
+  so dumps, `db`, `secret()`, the automatic dump and npm packages work, and
+  results stay expandable after the script ends.
+- **Transport.** On Linux the inspector connects to a `0600` Unix socket in a
+  `0700` temporary directory, and nothing secret is on a command line. Bun can't
+  do this on Windows, where it listens on a loopback WebSocket with a random port
+  and path. The kernel receives its port and token over stdin on both.
+- **Lines.** Bun reports lines of the JavaScript that it made from the script. The
+  bridge maps them both ways with Bun's inline source map. A breakpoint on a line
+  without code moves to the next line with code. Bun also ends a line at U+2028 and
+  U+2029. The bridge and the error frames of Run and Debug count as the editor does.
+- **Path.** Bun reports a script under its real path, so Run and Debug resolve
+  symbolic links in a saved script's path first.
+- **First breakpoints.** The staged script starts with a `debugger;` statement, on
+  the first line after any shebang. Run and Debug leave out a byte order mark,
+  because Bun refuses a shebang after one. The bridge sets the
+  breakpoints at that pause and resumes, so even line 1 is hit.
+- **Just My Code.** Frames outside the script are external, and steps skip them.
+- **Stepping.** Bun ends a step at an `await` that has to wait. The bridge then
+  pauses at each microtask until the same function goes on. It does the same for
+  steps out of an async function or a generator. A step also leaves a line that
+  Bun would pause on repeatedly, but shows a one-line loop every 1,000 repeats.
+  Bun loses a step where a function ends in `return call()`, or is async or a
+  generator, and would run on through its caller. For such a step the bridge puts
+  temporary breakpoints in the calling functions, and stops at one only with the
+  call stack that the step started from. `debugSyntax.ts` reads what a statement
+  does from the JavaScript that Bun printed, and ignores text and comments.
+- **Scope positions.** Bun 1.4 counts them from 1 and Bun 1.5 from 0. The kernel
+  pauses once in a known function before the script so the bridge can measure this.
+- **After the run.** The debugger lets go before results are expanded, so a
+  breakpoint in a getter or an iterator doesn't pause there.
+
+Limits:
+
+- A script's own workers can't be debugged.
+- `isMainThread` and `Bun.main` differ from Run.
+- Stepping over an `await` slows the script by about 0.1 ms for each microtask.
+  Stepping in an async function that calls itself does so for each statement of
+  those calls, up to the first `await` that waits.
+- The inspector doesn't tell concurrent calls of one async function apart, so a
+  step can end in another of them.
+- A breakpoint set while the script is in a busy loop applies once it yields.
+- Conditional breakpoints, exceptions, Variables, Watch, Evaluate and hover
+  aren't available for TypeScript yet. The bridge refuses a breakpoint with a
+  condition rather than pausing where it was told not to.
+
 ## Rust kernel
 
 CodingPad builds the editor snapshot in a Cargo shadow project. It uses

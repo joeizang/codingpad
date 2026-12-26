@@ -2881,6 +2881,13 @@ await middle();
         }
         assert_eq!(seen, [line_of(source, line)], "{filter}");
     }
+    // Before the function has waited, its callers are still on the stack.
+    let source = source.replace("  await Bun.sleep(ms);\n", "");
+    let mut session =
+        Session::start_with(&supervisor, "awaited", &source, None, &[], &["uncaught"]);
+    session.pause_at(line_of(&source, "throw new")).await;
+    session.resume().await;
+    assert!(!session.finish().await.ok);
     supervisor.shutdown().await;
 }
 

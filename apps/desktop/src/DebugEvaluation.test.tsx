@@ -124,6 +124,27 @@ test.each(["Array", "Uint8Array", "Map", "Set"])("shows a TypeScript %s with its
   expect(await screen.findByText("41")).toBeInTheDocument();
 });
 
+// Reading the members of a C# object runs its getters. These are names that other
+// languages have for collections, and ones that end or start like them.
+test.each(["MyArray", "Array", "Map", "Set", "Buffer", "Uint8Array", "Vec<int>", "list"])(
+  "leaves an object of a C# script's own type %s folded",
+  async (type) => {
+    invoke.mockResolvedValue({ kind: "value", type, value: `{${type}}`, variablesReference: 7 });
+    render(<EvaluateBox language="csharp" inspection={PAUSE} />);
+    await evaluate("items");
+    expect(await screen.findByRole("button", { name: "Expand" })).toBeInTheDocument();
+    expect(invoke).toHaveBeenCalledTimes(1);
+  },
+);
+
+test.each(["MyArray", "MapOfThings", "Point"])("leaves a TypeScript %s folded", async (type) => {
+  invoke.mockResolvedValue({ kind: "value", type, value: type, variablesReference: 7 });
+  render(<EvaluateBox language="typescript" inspection={PAUSE} />);
+  await evaluate("items");
+  expect(await screen.findByRole("button", { name: "Expand" })).toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
 test("evaluates Rust, showing a collection's items at once and a struct on request", async () => {
   invoke.mockImplementation(async (command, args) => {
     if (command !== "debug_evaluate") {

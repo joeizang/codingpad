@@ -153,6 +153,7 @@ export function DebugHover({
       <EvaluationResult
         key={`${shown.expression}:${shown.x}:${shown.y}`}
         inspection={inspection}
+        language={language}
         result={shown.result}
       />
     </div>

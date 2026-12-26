@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
+import type { DebugLanguage } from "./debugExpression";
 import { DebugWatch, type WatchExpression } from "./DebugWatch";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -27,10 +28,12 @@ function Watches({
   initial = [],
   inspection = PAUSE,
   evaluations = 0,
+  language,
 }: {
   initial?: string[];
   inspection?: typeof PAUSE | null;
   evaluations?: number;
+  language?: DebugLanguage;
 }) {
   const [watches, setWatches] = useState<WatchExpression[]>(() =>
     initial.map((expression, index) => ({ id: -1 - index, expression })));
@@ -40,6 +43,7 @@ function Watches({
       onChange={setWatches}
       inspection={inspection ?? undefined}
       evaluations={evaluations}
+      language={language}
     />
   );
 }
@@ -69,7 +73,7 @@ async function edit(expression: string) {
 }
 
 test("shows a value that the debugger reads, such as one of TypeScript", async () => {
-  await show(<Watches initial={["scores", "missing"]} />);
+  await show(<Watches initial={["scores", "missing"]} language="typescript" />);
   await requests[0].resolve({
     kind: "value", type: "Map", value: "Map(1)", variablesReference: 4, indexedVariables: 1,
   });
@@ -327,7 +331,7 @@ test("expands dumps through the evaluation, and values through the debugger's va
         ] } }
       : { kind: "value", type: "Vec<u32>", value: "size=1", variablesReference: 5, indexedVariables: 1 };
   });
-  await show(<Watches initial={["person", "numbers"]} />);
+  await show(<Watches initial={["person", "numbers"]} language="rust" />);
   expect(await within(rows()[1]).findByText("41")).toBeInTheDocument();
 
   fireEvent.click(within(rows()[0]).getByRole("button", { name: "Expand" }));

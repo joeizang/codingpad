@@ -127,7 +127,13 @@ export function DebugSidePanel({
             )}
           </div>
         </section>
-        <DebugWatch watches={watches} onChange={onWatches} inspection={inspected} evaluations={evaluations} />
+        <DebugWatch
+          watches={watches}
+          onChange={onWatches}
+          inspection={inspected}
+          language={language}
+          evaluations={evaluations}
+        />
         <section className="debug-section debug-evaluate" aria-label="Evaluate">
           <div className="debug-section-header">
             <h3 className="debug-section-title">

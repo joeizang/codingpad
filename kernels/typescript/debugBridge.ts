@@ -970,7 +970,9 @@ class Bridge {
       return row ? answer(await this.#values.describe(row)) : {};
     }
     const code = toJavaScript(expression);
-    const { result, wasThrown } = await this.#values.evaluate(frame.raw.callFrameId, withDump(code));
+    const { result, wasThrown } = await this.#values.evaluate(
+      frame.raw.callFrameId, `${HELPER}.evaluating(() => ${withDump(code)})`,
+    );
     // It can have changed anything.
     this.#scopes.clear();
     if (wasThrown) {

@@ -82,8 +82,8 @@ can pin other folders to keep frequently used scripts on hand.
    choose **All exceptions**.
 4. Expand values in **Variables** and use **Show more** to page through large
    collections. Hover over a variable to look up its value. Use **Evaluate** to
-   run an expression in the selected script frame. In Python and C#, **Results**
-   labels output written by the expression **Evaluate:**.
+   run an expression in the selected script frame. **Results** labels output
+   written by the expression **Evaluate:**.
 5. Add an expression under **Watch** to see its value at every pause, in the
    selected script frame. Click it to edit it. Watches last until you close the
    tab.

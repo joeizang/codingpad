@@ -960,3 +960,25 @@ dump(syncRows());
         ]
     );
 }
+
+/// JSON allows both characters in a string, but `node:readline` ends a line at them.
+#[tokio::test]
+async fn typescript_runs_scripts_with_unicode_line_separators() {
+    let supervisor = Supervisor::default();
+    let source = "const text = \"a\u{2028}b\u{2029}c\";\r\nconsole.log([...text].length);\r\ntext";
+    let Some(events) = run_dump_script(&supervisor, source).await else {
+        return;
+    };
+    assert_eq!(events[0].params["text"], "5\n");
+    let dumps: Vec<_> = dump_nodes(&events).map(|node| &node["v"]).collect();
+    assert_eq!(dumps, ["a\u{2028}b\u{2029}c"]);
+
+    // The same kernel goes on to a request that arrives in many pieces, which
+    // split some of its characters.
+    let long = "\u{2028}é🌍".repeat(50_000);
+    let source = format!("const text = \"{long}\";\n[...text].length");
+    let events = run_dump_script(&supervisor, &source).await.unwrap();
+    let dumps: Vec<_> = dump_nodes(&events).map(|node| &node["v"]).collect();
+    assert_eq!(dumps, [150_000]);
+    supervisor.shutdown().await;
+}

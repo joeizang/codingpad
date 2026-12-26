@@ -47,6 +47,8 @@ struct Output {
     stdout: String,
     stderr: String,
     dumps: Vec<Value>,
+    /// The text of each `stream` and `dump` event, with its `origin`.
+    written: Vec<(String, Option<String>)>,
     /// How often the adapter paused, including any pause that wasn't shown.
     stops: usize,
     /// The breakpoints whose conditions failed, with why.
@@ -56,6 +58,16 @@ struct Output {
 
 impl Output {
     fn add(&mut self, event: &KernelEvent) {
+        let text = match event.method.as_str() {
+            "stream" => &event.params["text"],
+            "dump" => &event.params["node"]["v"],
+            _ => &Value::Null,
+        };
+        if let Some(text) = text.as_str() {
+            let origin = event.params.get("origin");
+            let origin = origin.map(|origin| origin.as_str().unwrap().to_owned());
+            self.written.push((text.trim_end().to_owned(), origin));
+        }
         match event.method.as_str() {
             "stream" => {
                 let text = event.params["text"].as_str().unwrap();
@@ -2518,6 +2530,105 @@ console.log("calls", calls, settings, typeof fail, typeof stopAt);
     let output = session.finish_ok().await;
     assert_eq!(output.dumps.len(), 1, "{:?}", output.dumps);
     assert!(output.stdout.starts_with("calls 3 "), "{}", output.stdout);
+    supervisor.shutdown().await;
+}
+
+/// Results shows what has the label under "Evaluate:".
+#[tokio::test]
+async fn typescript_debug_labels_what_an_evaluation_writes() {
+    if skip_without_bun("typescript_debug_labels_what_an_evaluation_writes") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = r#"import { dump } from "codingpad";
+function work(n: number) {
+  Promise.resolve().then(() => console.log("script microtask", n));
+  console.log("script", n);
+  dump("script dump " + n);
+  return n;
+}
+work(1);
+console.error("script stderr");
+await Bun.sleep(5);
+console.log("script end");
+"#;
+    let inner = line_of(source, "return n");
+    let end = line_of(source, "script end");
+    let mut session = Session::start(&supervisor, "labels", source, None, &[inner, end]);
+    let pause = session.pause_at(inner).await;
+
+    session.value(&pause, r#"console.log("box log")"#).await;
+    session.value(&pause, r#"console.error("box error")"#).await;
+    session.value(&pause, r#"dump("box dump")"#).await;
+    session
+        .value(&pause, r#"process.stdout.write("box direct")"#)
+        .await;
+    // The script's own functions count too, but not what they leave for later.
+    session.value(&pause, "work(2)").await;
+    session
+        .value(
+            &pause,
+            r#"(async () => { console.log("box before"); await null; console.log("box later"); })()"#,
+        )
+        .await;
+    // One that fails must not leave the label on what comes next.
+    let failing = r#"(() => { console.log("box throws"); throw new Error("no"); })()"#;
+    assert_eq!(session.failure(&pause, failing).await, "Error: no");
+    session.failure(&pause, "nope").await;
+    session.failure(&pause, "1 +").await;
+
+    session.resume().await;
+    let pause = session.pause_at(end).await;
+    // Watches are sent one at a time, but nothing keeps two from being asked for at once.
+    tokio::join!(
+        session.value(&pause, r#"console.log("watch 1")"#),
+        session.failure(&pause, r#"(() => { console.log("watch 2"); throw 1; })()"#),
+    );
+    session.resume().await;
+    let output = session.finish_ok().await;
+
+    let (labelled, own): (Vec<_>, Vec<_>) = output
+        .written
+        .iter()
+        .partition(|(_, origin)| origin.is_some());
+    assert!(labelled
+        .iter()
+        .all(|(_, origin)| origin.as_deref() == Some("evaluate")));
+    let texts = |written: Vec<&(String, _)>| -> Vec<String> {
+        written.into_iter().map(|(text, _)| text.clone()).collect()
+    };
+    let mut labelled = texts(labelled);
+    // Either of the last two can be first.
+    labelled[8..].sort();
+    assert_eq!(
+        labelled,
+        [
+            "box log",
+            "box error",
+            "box dump",
+            "box direct",
+            "script 2",
+            "script dump 2",
+            "box before",
+            "box throws",
+            "watch 1",
+            "watch 2",
+        ]
+    );
+    let mut own = texts(own);
+    own.sort();
+    assert_eq!(
+        own,
+        [
+            "box later",
+            "script 1",
+            "script dump 1",
+            "script end",
+            "script microtask 1",
+            "script microtask 2",
+            "script stderr",
+        ]
+    );
     supervisor.shutdown().await;
 }
 

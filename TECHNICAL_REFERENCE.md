@@ -718,10 +718,10 @@ watch being evaluated, and skip the ones after it.
 
 In C#, Python and TypeScript, a watch runs its code each time, so avoid
 expressions with side effects. Variables doesn't reload after a watch, and what a
-watch writes appears in **Results** each time it runs, under **Evaluate:** in C#
-and Python. In Rust, a watch only reads memory. In C#, a watch that takes over five
-seconds is stopped, and the second time that happens the session ends. In
-TypeScript, a watch that takes over 15 seconds ends the session.
+watch writes appears in **Results** each time it runs, under **Evaluate:**. In
+Rust, a watch only reads memory. In C#, a watch that takes over five seconds is
+stopped, and the second time that happens the session ends. In TypeScript, a watch
+that takes over 15 seconds ends the session.
 
 ### Adapter and availability
 
@@ -946,9 +946,9 @@ use `dump`. Its limits:
 - It can read an import only if the script uses it, because Bun drops the others.
 - Expressions can have up to 4,000 UTF-8 bytes.
 - Nothing can interrupt it, so one that takes over 15 seconds ends the session.
-- Output appears in **Results** without the **Evaluate:** label.
 
-Neither breakpoints nor exceptions pause while it runs.
+Neither breakpoints nor exceptions pause while it runs. What it writes appears in
+**Results** under **Evaluate:**, except for what it leaves to run later.
 
 ### Built-in adapter
 

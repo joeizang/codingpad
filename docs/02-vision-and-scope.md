@@ -52,7 +52,7 @@ Builds and tests run with `just`, locally and in GitHub Actions on Linux and Win
 
 ## Debugger (D76–D82, D88)
 All four scripting languages have a debugger. C# debugging shipped in 0.4, Python
-and Rust debugging ship together in 0.6, and TypeScript debugging ships in 0.7.
+and Rust debugging shipped together in 0.6, and TypeScript debugging ships in 0.7.
 SQL scripts run through the database connection without a kernel, so they have no
 debugger (D35, D76).
 - A separate **Debug** button (F5); Run ignores breakpoints. Desktop app only.

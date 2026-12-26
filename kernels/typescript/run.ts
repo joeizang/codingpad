@@ -8,7 +8,8 @@ import { Dumps, type PageRequest } from "./dump.ts";
 import { errorDetails } from "./errors.ts";
 import { databaseSession, type Connection } from "./database.ts";
 import {
-  FINAL_DUMP_MODULE, FINAL_DUMP_PREFIX as prefix, FIRST_PAUSE, escapeRegExp, firstPauseLine, withFirstPause,
+  FINAL_DUMP_MODULE, FINAL_DUMP_PREFIX as prefix, FIRST_PAUSE, bunPosition, escapeRegExp, firstPauseLine,
+  withFirstPause,
 } from "./debugSource.ts";
 import { parentPort, workerData } from "node:worker_threads";
 
@@ -44,6 +45,11 @@ export async function run(port: KernelPort, {
   runId, source, path: scriptPath, source_path: sourcePath, final_expression: finalExpression, debug,
   credentials: { connection, sql_server_driver: sqlServerDriver, secrets, secret_errors: secretErrors },
 }: WorkerScript) {
+  // Bun refuses a shebang after a byte order mark in what a plugin gives it.
+  if (source.startsWith("\uFEFF")) {
+    source = source.slice(1);
+    finalExpression &&= { ...finalExpression, start: finalExpression.start - 1, end: finalExpression.end - 1 };
+  }
   let running = true;
   const notify = (method: string, params: object) => {
     if (running) port.postMessage({ method, params });
@@ -85,10 +91,7 @@ export async function run(port: KernelPort, {
   const resolvedPath = resolve(scriptPath ?? sourcePath ?? "scratch.ts");
   // Bun can normalize the drive letter when resolving a file URL.
   const path = windows ? resolvedPath.replace(/^[A-Z]:/, (drive) => drive.toLowerCase()) : resolvedPath;
-  const location = (offset: number) => {
-    const lines = source.slice(0, offset).split(/\r\n|[\n\r\u2028\u2029]/);
-    return { line: lines.length, column: lines.at(-1)!.length };
-  };
+  const location = (offset: number) => bunPosition(source, offset);
   const insertion = finalExpression && !finalExpression.append
     ? {
       ...location(finalExpression.start),

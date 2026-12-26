@@ -508,8 +508,10 @@ pub(crate) struct Script {
 // Reuse the syntax tree for package discovery and the final-expression range.
 // Bun still compiles the editor snapshot and reports its syntax errors.
 pub(crate) fn parse(source: &str) -> Result<Option<Script>, String> {
+    // Oxc refuses a shebang after a byte order mark.
+    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, SourceType::ts()).parse();
+    let parsed = Parser::new(&allocator, text, SourceType::ts()).parse();
     if !parsed.errors.is_empty() {
         return Ok(None);
     }
@@ -531,7 +533,15 @@ pub(crate) fn parse(source: &str) -> Result<Option<Script>, String> {
     Ok(Some(Script {
         uses_require: specifiers.uses_require,
         imports,
-        final_expression: final_expression(source, &parsed.program),
+        final_expression: final_expression(text, &parsed.program).map(|expression| {
+            // The kernel counts the byte order mark.
+            let mark = usize::from(text.len() < source.len());
+            FinalExpression {
+                start: expression.start + mark,
+                end: expression.end + mark,
+                ..expression
+            }
+        }),
     }))
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
-  FINAL_DUMP_PREFIX, SourceMap, decodeMappings, escapeRegExp, externalScripts, firstPauseLine, sameScript,
+  FINAL_DUMP_PREFIX, SourceMap, bunToEditor, decodeMappings, escapeRegExp, externalScripts, firstPauseLine, sameScript,
   withFirstPause,
 } from "../../../kernels/typescript/debugSource";
 
@@ -53,10 +53,10 @@ describe("the first pause", () => {
   test.each([
     ["let a = 1;\n", "debugger;let a = 1;\n", 1],
     ["", "debugger;", 1],
-    ["\uFEFFlet a;", "\uFEFFdebugger;let a;", 1],
     ["#!/usr/bin/env bun\nlet a;", "#!/usr/bin/env bun\ndebugger;let a;", 2],
     ["#!/usr/bin/env bun\r\nlet a;", "#!/usr/bin/env bun\r\ndebugger;let a;", 2],
-    ["\uFEFF#!/usr/bin/env bun\nlet a;", "\uFEFF#!/usr/bin/env bun\ndebugger;let a;", 2],
+    // For Bun, U+2028 ends the shebang and its line.
+    ["#!bun\u2028let a;", "#!bun\u2028debugger;let a;", 2],
     ["#!/usr/bin/env bun\n", "#!/usr/bin/env bun\ndebugger;", 2],
     // A header is a comment, which can follow the pause.
     ["// codingpad: connection=a\nlet a;", "debugger;// codingpad: connection=a\nlet a;", 1],
@@ -146,6 +146,46 @@ describe("the source map", () => {
     expect(moved.toEditor(0, 0)).toEqual({ line: 1, column: 0 });
     expect(moved.toEditor(1, 0)).toEqual({ line: 1, column: 0 });
     expect(moved.toGenerated(1)).toEqual({ line: 1, column: 0 });
+  });
+
+  test("leaves an imported script, which has no first pause, as it is", () => {
+    // `let a = f(1);`, with a mapping for the call.
+    expect(new SourceMap("AAAA,QAAQ", "let a = f(1);").toEditor(0, 8)).toEqual({ line: 1, column: 8 });
+  });
+
+  test("counts lines as the editor does, not at U+2028 and U+2029", () => {
+    // What Bun 1.4.5 reported, which ends a line at each of those:
+    //   0 debugger;
+    //   1 const s = "a\u2028b";
+    //   2 console.log("a\u2028b");
+    //   3 console.log("a\u2028b".length);
+    //   4 console.log(3);
+    const source = 'const s = "a\u2028b"; console.log(s);\nconsole.log(s.length);\n/* \u2029 */ console.log(3);';
+    const separated = new SourceMap(
+      "AAAA;AAAS,MAAM,IAAI;AACf,QAAQ,IADO,UACF;AACjB,QAAQ,IAFW,WAEL,MAAM;AAEhB,QAAQ,IAAI,CAAC",
+      withFirstPause(source),
+    );
+    const lines = source.split("\n");
+    expect(separated.toEditor(1, 0)).toEqual({ line: 1, column: 0 });
+    expect(separated.toEditor(2, 0)).toEqual({ line: 1, column: lines[0].indexOf("console") });
+    expect(separated.toEditor(3, 0)).toEqual({ line: 2, column: 0 });
+    expect(separated.toEditor(4, 0)).toEqual({ line: 3, column: lines[2].indexOf("console") });
+    expect([1, 2, 3, 4].map((line) => separated.toGenerated(line)?.line)).toEqual([1, 3, 4, undefined]);
+  });
+
+  test("finds the place of code after U+2028 in the editor's line", () => {
+    const toEditor = bunToEditor("a\u2028bc\u2029d\r\ne\n\u2028f");
+    expect([[1, 0], [2, 1], [3, 0], [4, 0], [5, 0], [6, 0], [7, 2]].map(([line, column]) => toEditor({ line, column })))
+      .toEqual([
+        { line: 1, column: 0 },
+        { line: 1, column: 3 },
+        { line: 1, column: 5 },
+        { line: 2, column: 0 },
+        { line: 3, column: 0 },
+        { line: 3, column: 1 },
+        // Past the end, where the kernel adds lines.
+        { line: 4, column: 2 },
+      ]);
   });
 
   test("decodes values of any size and sign, and drops what Bun repeats", () => {

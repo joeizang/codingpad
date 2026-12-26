@@ -32,15 +32,49 @@ export function sameScript(left: string, right: string, windows: boolean) {
   return first === second;
 }
 
+/** What ends a line for Bun, which counts U+2028 and U+2029 as JavaScript does. */
+const BUN_LINE_END = /\r\n|[\n\r\u2028\u2029]/g;
+
+/** A place in a source as Bun reports it. */
+export function bunPosition(source: string, offset: number): Position {
+  const lines = source.slice(0, offset).split(BUN_LINE_END);
+  return { line: lines.length, column: lines.at(-1)!.length };
+}
+
+/** A script's lines as the editor shows them, with U+2028 and U+2029 inside a line. */
+export function editorLines(source: string): string[] {
+  return source.split(/\r\n|[\n\r]/);
+}
+
+/** Translate Bun's positions in a source to the editor's. */
+export function bunToEditor(source: string): (position: Position) => Position {
+  // Where each of Bun's lines starts in the editor.
+  const starts: Position[] = [{ line: 1, column: 0 }];
+  let previous = 0;
+  for (const { 0: lineEnd, index } of source.matchAll(BUN_LINE_END)) {
+    const { line, column } = starts.at(-1)!;
+    const next = index + lineEnd.length;
+    starts.push(/[\u2028\u2029]/.test(lineEnd)
+      ? { line, column: column + next - previous }
+      : { line: line + 1, column: 0 });
+    previous = next;
+  }
+  return ({ line, column }) => {
+    const start = starts[line - 1];
+    // The kernel can add lines after the source.
+    if (!start) return { line: starts.at(-1)!.line + line - starts.length, column };
+    return { line: start.line, column: start.column + column };
+  };
+}
+
 /**
- * Where the first pause goes. A byte order mark and a shebang have to stay ahead
- * of it. A script that is nothing but a shebang has no such place.
+ * Where the first pause goes. A shebang has to stay ahead of it. A script that is
+ * nothing but a shebang has no such place.
  */
 function firstPauseOffset(source: string): number | null {
-  const start = source.startsWith("\uFEFF") ? 1 : 0;
-  if (!source.startsWith("#!", start)) return start;
-  const lineEnd = /\r\n|[\n\r\u2028\u2029]/g;
-  return lineEnd.exec(source) ? lineEnd.lastIndex : null;
+  if (!source.startsWith("#!")) return 0;
+  const lineEnd = source.matchAll(BUN_LINE_END).next().value;
+  return lineEnd ? lineEnd.index + lineEnd[0].length : null;
 }
 
 /**
@@ -52,10 +86,10 @@ export function withFirstPause(source: string): string {
   return offset === null ? source : source.slice(0, offset) + FIRST_PAUSE + source.slice(offset);
 }
 
-/** The line of a script's first pause, which is the same with and without it. */
+/** Bun's line of a script's first pause, which is the same with and without it. */
 export function firstPauseLine(source: string): number | null {
   const offset = firstPauseOffset(source);
-  return offset === null ? null : offset > 1 ? 2 : 1;
+  return offset === null ? null : offset > 0 ? 2 : 1;
 }
 
 type Segment = {
@@ -104,32 +138,44 @@ export function decodeMappings(mappings: string): Segment[] {
   return segments;
 }
 
+/** Generated code, and where the editor shows it. */
+type Mapped = Pick<Segment, "generatedLine" | "generatedColumn"> & Position;
+
 /** Translates between the editor's lines and the JavaScript that Bun runs. */
 export class SourceMap {
-  readonly #generated: Segment[];
+  readonly #generated: Mapped[];
   /** What a breakpoint can be put on, in the order of the source. */
-  readonly #original: Segment[];
-  readonly #firstPauseLine: number | null;
-  /** Where the kernel put the start of the call that dumps the final expression. */
-  readonly #finalDump: Position | null;
+  readonly #original: Mapped[];
 
   /** `contents` is what Bun was given, with the first pause in it. */
   constructor(mappings: string, contents: string) {
-    this.#generated = decodeMappings(mappings);
-    this.#firstPauseLine = firstPauseLine(contents);
-    // Bun doesn't count a byte order mark as a column.
-    const text = contents.replace(/^\uFEFF/, "");
-    const finalDump = text.lastIndexOf(FINAL_DUMP_PREFIX);
-    const before = text.slice(0, finalDump).split(/\r\n|[\n\r\u2028\u2029]/);
-    this.#finalDump = finalDump < 0 ? null : { line: before.length, column: before.at(-1)!.length };
-    this.#original = this.#generated
-      .filter((segment) => !this.#isFirstPause(segment))
-      .sort((left, right) => left.line - right.line || left.column - right.column
-        || left.generatedLine - right.generatedLine || left.generatedColumn - right.generatedColumn);
-  }
+    // A script that this one imports has no such pause.
+    const pauseOffset = firstPauseOffset(contents);
+    const hasPause = pauseOffset !== null && contents.startsWith(FIRST_PAUSE, pauseOffset);
+    const pauseLine = hasPause ? firstPauseLine(contents) : null;
+    // Take out what the kernel added, last first, to get the editor's text.
+    const dumpOffset = contents.lastIndexOf(FINAL_DUMP_PREFIX);
+    const dumpStart = dumpOffset < 0 ? null : bunPosition(contents, dumpOffset);
+    let source = dumpOffset < 0
+      ? contents
+      : contents.slice(0, dumpOffset) + contents.slice(dumpOffset + FINAL_DUMP_PREFIX.length);
+    if (hasPause) source = source.slice(0, pauseOffset) + source.slice(pauseOffset + FIRST_PAUSE.length);
+    const toEditor = bunToEditor(source);
 
-  #isFirstPause({ line, column }: Segment) {
-    return line + 1 === this.#firstPauseLine && column < FIRST_PAUSE.length;
+    const original: Mapped[] = [];
+    this.#generated = decodeMappings(mappings).map(({ generatedLine, generatedColumn, line: index, column }) => {
+      const line = index + 1;
+      const isFirstPause = line === pauseLine && column < FIRST_PAUSE.length;
+      if (line === dumpStart?.line && column > dumpStart.column) {
+        column = Math.max(dumpStart.column, column - FINAL_DUMP_PREFIX.length);
+      }
+      if (line === pauseLine) column = Math.max(0, column - FIRST_PAUSE.length);
+      const mapped = { generatedLine, generatedColumn, ...toEditor({ line, column }) };
+      if (!isFirstPause) original.push(mapped);
+      return mapped;
+    });
+    this.#original = original.sort((left, right) => left.line - right.line || left.column - right.column
+      || left.generatedLine - right.generatedLine || left.generatedColumn - right.generatedColumn);
   }
 
   /** From the `data:` URL that Bun reports with a script, if it can be read. */
@@ -162,19 +208,12 @@ export class SourceMap {
     // Code can start before the first segment of its line, once repeats are gone.
     const next = this.#generated[low];
     if (segment?.generatedLine !== generatedLine && next?.generatedLine === generatedLine) segment = next;
-    if (!segment) return null;
-    const line = segment.line + 1;
-    let { column } = segment;
-    if (line === this.#finalDump?.line && column > this.#finalDump.column) {
-      column = Math.max(this.#finalDump.column, column - FINAL_DUMP_PREFIX.length);
-    }
-    if (line === this.#firstPauseLine) column = Math.max(0, column - FIRST_PAUSE.length);
-    return { line, column };
+    return segment ? { line: segment.line, column: segment.column } : null;
   }
 
   /** The generated code to break on for an editor line: its own, or the next there is. */
   toGenerated(line: number): { line: number; column: number } | null {
-    const segment = this.#original.find((candidate) => candidate.line + 1 >= line);
+    const segment = this.#original.find((candidate) => candidate.line >= line);
     if (!segment) return null;
     // A statement that starts a generated line may follow punctuation of its own.
     const startsLine = !this.#generated.some((other) =>

@@ -896,6 +896,12 @@ async fn typescript_debug_breaks_on_the_first_statement_whatever_comes_before_it
         ("\u{feff}console.log(1);\n", 1, 1),
         ("#!/usr/bin/env bun\nconsole.log(1);\n", 2, 1),
         ("#!/usr/bin/env bun\r\nconsole.log(1);\r\n", 2, 1),
+        ("\u{feff}#!/usr/bin/env bun\nconsole.log(1);\n", 2, 1),
+        (
+            "\u{feff}#!/usr/bin/env bun\r\ninterface A { a: 1 }\r\n\r\nconsole.log(1);\r\n",
+            4,
+            1,
+        ),
         (
             "#!/usr/bin/env bun\n// codingpad: tag=test\ntype A = 1;\n\n  console.log(1);\n",
             5,
@@ -972,6 +978,60 @@ async fn typescript_debug_errors_and_exits_match_run() {
             assert_eq!(frames(debug), frames(plain), "{source:?}");
         }
     }
+    supervisor.shutdown().await;
+}
+
+/// A script that starts with a byte order mark and a shebang is still an ordinary one.
+#[tokio::test]
+async fn typescript_debug_dumps_after_a_byte_order_mark_and_a_shebang_like_run() {
+    if skip_without_bun("typescript_debug_dumps_after_a_byte_order_mark_and_a_shebang_like_run") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    for start in ["\u{feff}", "\u{feff}#!/usr/bin/env bun\r\n"] {
+        let source = format!("{start}const é: number = 20;\r\né * 2 + 2");
+        let line = source.matches('\n').count() as u32 + 1;
+        let plain = run(&supervisor, "mark", &source, None).await;
+        assert!(plain.ok, "{source:?}");
+        assert_eq!(plain.values(), [42], "{source:?}");
+        let mut session = Session::start(&supervisor, "mark", &source, None, &[line]);
+        let pause = session.pause_at(line).await;
+        assert_eq!(pause.frames[0].column, Some(1), "{source:?}");
+        session.resume().await;
+        assert_eq!(session.finish_ok().await.values(), [42], "{source:?}");
+    }
+    supervisor.shutdown().await;
+}
+
+/// Bun ends a line at U+2028 and U+2029, but the editor doesn't.
+#[tokio::test]
+async fn typescript_debug_counts_lines_as_the_editor_does() {
+    if skip_without_bun("typescript_debug_counts_lines_as_the_editor_does") {
+        return;
+    }
+    let supervisor = Arc::new(Supervisor::default());
+    let source = concat!(
+        "const text: string = \"a\u{2028}b\u{2029}c\"; /* \u{2028} */\n",
+        "function size() {\n",
+        "  return text.length;\n", // 3
+        "}\n",
+        "console.log(size());\n",       // 5
+        "throw new Error(\"last\");\n", // 6
+    );
+    let mut session = Session::start(&supervisor, "lines", source, None, &[1, 3, 6]);
+    session.pause_at(1).await;
+    session.resume().await;
+    let pause = session.pause_at(3).await;
+    assert_eq!(pause.stack(), [("size", 3), ("<top-level>", 5)]);
+    let pause = session.step_over_to(&pause, 5).await;
+    session.step_over_to(&pause, 6).await;
+    session.resume().await;
+    let output = session.finish().await;
+    assert_eq!(output.stdout, "5\n");
+    let frame = &output.dumps[0]["traceback"][0];
+    assert_eq!(frame["line"], 6);
+    assert_eq!(frame["text"], "throw new Error(\"last\");");
+    assert_eq!(frame["script"], true);
     supervisor.shutdown().await;
 }
 

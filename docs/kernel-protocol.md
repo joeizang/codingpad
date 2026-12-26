@@ -960,11 +960,13 @@ measurements behind this design.
   and path. The kernel receives its port and token over stdin on both.
 - **Lines.** Bun reports lines of the JavaScript that it made from the script. The
   bridge maps them both ways with Bun's inline source map. A breakpoint on a line
-  without code moves to the next line with code.
+  without code moves to the next line with code. Bun also ends a line at U+2028 and
+  U+2029. The bridge and the error frames of Run and Debug count as the editor does.
 - **Path.** Bun reports a script under its real path, so Run and Debug resolve
   symbolic links in a saved script's path first.
 - **First breakpoints.** The staged script starts with a `debugger;` statement, on
-  the first line after any byte order mark and shebang. The bridge sets the
+  the first line after any shebang. Run and Debug leave out a byte order mark,
+  because Bun refuses a shebang after one. The bridge sets the
   breakpoints at that pause and resumes, so even line 1 is hit.
 - **Just My Code.** Frames outside the script are external, and steps skip them.
 - **Stepping.** Bun ends a step at an `await` that has to wait. The bridge then
